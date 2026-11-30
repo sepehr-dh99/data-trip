@@ -221,12 +221,17 @@ pub struct Login {
 }
 
 fn too_many(wait: Duration) -> WebError {
+    let secs = wait.as_secs().max(1);
+    let when = if secs >= 120 {
+        format!("{} minutes", secs.div_ceil(60))
+    } else if secs == 1 {
+        "1 second".to_string()
+    } else {
+        format!("{secs} seconds")
+    };
     WebError::new(
         StatusCode::TOO_MANY_REQUESTS,
-        &format!(
-            "Too many sign-in attempts; try again in {} seconds",
-            wait.as_secs().max(1)
-        ),
+        &format!("Too many sign-in attempts; try again in {when}"),
     )
 }
 

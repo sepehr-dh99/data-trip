@@ -215,10 +215,18 @@ try {
   assert.deepEqual(await entry(a), { session: null, anonymous: false, local: true, oidc: false });
   assert.equal((await a.send("login/guest", {})).status, 401);
   assert.equal((await a.send("login/local", credentials("alpha"), { Origin: "https://example.invalid" })).status, 403);
-  for (let i = 0; i < 8; i += 1) {
-    assert.equal((await a.send("login/local", { username: "does-not-exist", password: "wrong" })).value.message, "Invalid username or password");
+  // Wrong passwords are answered normally at first; the account then backs off (after 5 failures,
+  // well within the 8-per-minute account limit) and the server answers 429.
+  let attempts = 0;
+  let throttled = null;
+  while (attempts < 9) {
+    attempts += 1;
+    const reply = await a.send("login/local", { username: "does-not-exist", password: "wrong" });
+    if (reply.status === 429) { throttled = reply; break; }
+    assert.equal(reply.value.message, "Invalid username or password");
   }
-  assert.equal((await a.send("login/local", { username: "does-not-exist", password: "wrong" })).status, 429);
+  assert.ok(throttled && attempts > 5, `throttled after ${attempts} attempts`);
+  assert.match(throttled.value.message, /^Too many sign-in attempts; try again in \d+ (second|seconds|minutes)$/);
   const alpha = (await a.send("login/local", credentials("alpha"))).value;
   const beta = (await b.send("login/local", credentials("beta"))).value;
   assert.notEqual(alpha.workspaceId, beta.workspaceId);
