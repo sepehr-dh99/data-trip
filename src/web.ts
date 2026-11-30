@@ -3,10 +3,16 @@ import { hasUnsavedWork } from "./platform";
 import { EventHub, SseParser, unloadTransport, workspaceStorageKeys } from "./webClient";
 import type { OpenStream } from "./webClient";
 import { createWebFiles } from "./webFiles";
+import { saveFailedCard } from "./webDialogs";
+import { SaveRetry, instanceSubtitle, signInErrorText, signInLayout } from "./webUi";
+import { h } from "./ui/dom";
+import { toast } from "./ui/toast";
 import "./styles/web.css";
 
-type BrowserSession = { workspaceId: string; binding: string; guest: boolean };
-type Entry = { session: BrowserSession | null; anonymous: boolean; local: boolean; oidc: boolean; version: string };
+type BrowserSession = { workspaceId: string; binding: string; guest: boolean; name?: string; method?: "oidc" | "local" | "guest" };
+type Entry = {
+  session: BrowserSession | null; anonymous: boolean; local: boolean; oidc: boolean; version: string; instanceName?: string | null;
+};
 
 const mount = document.getElementById("app")!;
 const entryPath = "/api/v1";
@@ -122,11 +128,23 @@ async function startWorkspace(session: BrowserSession, version: string, bootstra
     clear: (handle) => window.clearTimeout(handle as number),
   });
   events = hub;
+  // v0.19: failed background saves (workspace / settings) show the save-failed card and are retried every 10 s.
+  let renderCard = (): void => {};
+  const retry = new SaveRetry({
+    set: (run, ms) => window.setTimeout(run, ms),
+    clear: (handle) => window.clearTimeout(handle as number),
+  }, Date.now, () => renderCard());
+  renderCard = saveFailedCard(retry);
   const platform: Platform = {
     ...files,
     mode: "web",
     version,
     preferences,
+    account: { name: session.name, method: session.method, guest: session.guest },
+    saveStatus: (key, again) => {
+      if (again) retry.failed(key, again);
+      else retry.saved(key);
+    },
     async invoke<T>(name: string, args?: Record<string, unknown>): Promise<T> {
       try {
         return await files.invoke<T>(name, args);
@@ -144,7 +162,7 @@ async function startWorkspace(session: BrowserSession, version: string, bootstra
         reload("/?signedOut=1");
       }, (error) => {
         if (error.status === 401) reload("/?signedOut=1");
-        else alert("Could not sign out. Try again.");
+        else toast("Couldn’t sign out. Check your connection and try again.", "error");
       });
     },
   };
@@ -157,21 +175,13 @@ async function startWorkspace(session: BrowserSession, version: string, bootstra
     }
   };
   identity?.addEventListener("message", () => void verify());
-  window.addEventListener("dt-workspace-save-failed", () => {
-    if (document.querySelector(".web-save-failed")) return;
-    const banner = document.createElement("button");
-    banner.type = "button";
-    banner.className = "web-save-failed";
-    banner.textContent = "DataTrip could not save your workspace. Dismiss";
-    banner.onclick = () => banner.remove();
-    document.body.append(banner);
-  });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") void verify();
   });
-  // The browser's own leave-page prompt while a SQL file has unsaved changes or a job runs (not for reload()).
+  // The browser's own leave-page prompt while a SQL file has unsaved changes, a job runs or the workspace could not
+  // be saved (not for reload()).
   window.addEventListener("beforeunload", (event) => {
-    if (leaving || !hasUnsavedWork()) return;
+    if (leaving || (!hasUnsavedWork() && retry.failingCount === 0)) return;
     event.preventDefault();
     event.returnValue = "";
   });
@@ -185,17 +195,19 @@ function memoryPreferences(): Platform["preferences"] {
   return { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) };
 }
 
-function showEntry(entry: Entry, failed: boolean): void {
-  const panel = document.createElement("main");
-  panel.className = "web-entry";
-  const title = document.createElement("h1");
-  title.textContent = "DataTrip";
-  const error = document.createElement("p");
-  error.setAttribute("role", "status");
-  if (failed) error.textContent = "Sign-in failed. Try again.";
-  panel.append(title, error);
+const LOGO = '<svg width="30" height="30" viewBox="0 0 64 64" fill="none" aria-hidden="true"><path d="M14.95 52.23V6.98H31.75A22.62 22.62 0 0 1 36.46 51.74" stroke="#FF1A3C" stroke-width="9.6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="14.95" cy="52.23" r="6.8" stroke="#FF1A3C" stroke-width="5.7"/></svg>';
+
+/** v0.19 sign-in screen (board X "Web access"): only the methods the instance enables; errors under the fields. */
+function showEntry(entry: Entry, flags: { failed: boolean; signedOut: boolean }): void {
+  const layout = signInLayout(entry, flags);
+  const error = h("div", { class: "web-signin-error", role: "alert" });
+  if (flags.failed) error.textContent = "Sign-in failed. Try again.";
+  const controls: (HTMLButtonElement | HTMLInputElement)[] = [];
+  const setBusy = (busy: boolean) => {
+    for (const control of controls) control.disabled = busy;
+  };
   const submit = (path: string, args: unknown) => {
-    for (const button of panel.querySelectorAll("button")) button.disabled = true;
+    setBusy(true);
     error.textContent = "";
     void post<BrowserSession & { url?: string }>(path, args).then((result) => {
       if (result.url) location.assign(result.url);
@@ -204,59 +216,68 @@ function showEntry(entry: Entry, failed: boolean): void {
         reload();
       }
     }, (failure) => {
-      error.textContent = failure.message || "Could not reach DataTrip";
-      for (const button of panel.querySelectorAll("button")) button.disabled = false;
+      error.textContent = signInErrorText(failure);
+      setBusy(false);
     });
   };
-  if (entry.local) {
-    const form = document.createElement("form");
-    const field = (label: string, type: string, autocomplete: string) => {
-      const wrapper = document.createElement("label");
-      wrapper.textContent = label;
-      const input = document.createElement("input");
-      input.type = type;
-      input.setAttribute("autocomplete", autocomplete);
-      input.required = true;
-      wrapper.append(input);
-      form.append(wrapper);
-      return input;
+  const button = (label: string, cls: string, run?: () => void) => {
+    const b = h("button", { class: "btn " + cls, type: run ? "button" : "submit" }, label);
+    if (run) b.addEventListener("click", run);
+    controls.push(b);
+    return b;
+  };
+  const brand = h("div", { class: "web-signin-brand" }, h("span", { class: "web-signin-logo" }),
+    h("div", null, h("div", { class: "web-signin-product" }, "DataTrip"),
+      h("div", { class: "web-signin-instance" }, instanceSubtitle(entry.instanceName))));
+  brand.firstElementChild!.innerHTML = LOGO;
+  const card = h("main", { class: "web-signin-card", "aria-labelledby": "dt-signin-title" },
+    brand, h("h1", { class: "web-signin-title", id: "dt-signin-title" }, "Sign in"));
+  if (layout.sso) {
+    card.append(button("Continue with single sign-on", "primary web-signin-main", () => submit("/login/oidc", {})));
+    if (layout.divider) card.append(h("div", { class: "web-signin-divider" }, h("span"), "or with a DataTrip account", h("span")));
+  }
+  let username: HTMLInputElement | null = null;
+  if (layout.password) {
+    const input = (label: string, type: string, autocomplete: string) => {
+      const field = h("input", { class: "input web-signin-input", type, placeholder: label, "aria-label": label, autocomplete, required: true });
+      controls.push(field);
+      return field;
     };
-    const username = field("Username", "text", "username");
-    const password = field("Password", "password", "current-password");
-    const button = document.createElement("button");
-    button.textContent = "Sign in";
-    form.append(button);
-    form.onsubmit = (event) => {
+    username = input("Username", "text", "username");
+    const password = input("Password", "password", "current-password");
+    const form = h("form", { class: "web-signin-form" }, username, password, error,
+      button("Sign in", (layout.passwordPrimary ? "primary" : "") + " web-signin-main"));
+    form.addEventListener("submit", (event) => {
       event.preventDefault();
-      submit("/login/local", { username: username.value, password: password.value });
+      submit("/login/local", { username: username!.value, password: password.value });
       password.value = "";
-    };
-    panel.append(form);
+    });
+    card.append(form);
+  } else {
+    card.append(error);
   }
-  if (entry.oidc) addButton("Sign in with your identity provider", "/login/oidc");
-  if (entry.anonymous) addButton("Continue without signing in", "/login/guest");
-  mount.replaceChildren(panel);
-
-  function addButton(label: string, path: string): void {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.textContent = label;
-    button.onclick = () => submit(path, {});
-    panel.append(button);
+  if (layout.guest) {
+    card.append(h("div", { class: "web-signin-guest" },
+      button("Continue as guest", "web-signin-guest-btn", () => submit("/login/guest", {})),
+      h("div", { class: "web-signin-note" }, "Guest work is kept only until you sign out or stop using it for a while.")));
   }
+  card.append(h("div", { class: "web-signin-foot" }, "Your connections, saved passwords and query history are private to your account."));
+  mount.replaceChildren(h("div", { class: "web-signin" }, card));
+  (username ?? controls[0])?.focus();
 }
 
 async function boot(): Promise<void> {
-  const flags = new URLSearchParams(location.search);
-  const failed = flags.has("signInFailed");
+  const query = new URLSearchParams(location.search);
+  const flags = { failed: query.has("signInFailed"), signedOut: query.has("signedOut") };
   const entry = await request<Entry>("/session");
   if (entry.session) {
     await startWorkspace(entry.session, entry.version);
-  } else if (!failed && !flags.has("signedOut") && entry.anonymous && !entry.local && !entry.oidc) {
+  } else if (signInLayout(entry, flags).auto) {
+    // Guest-only instance on a fresh visit: no sign-in screen.
     const [session, bootstrap] = await Promise.all([post<BrowserSession>("/login/guest", {}), import("./bootstrap")]);
     await startWorkspace(session, entry.version, bootstrap);
   } else {
-    showEntry(entry, failed);
+    showEntry(entry, flags);
   }
 }
 

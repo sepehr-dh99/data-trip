@@ -35,7 +35,8 @@ import { Navigator } from "./navigator";
 import { openScopePicker } from "./scopePicker";
 import { store } from "./state";
 import { loadLayout, onLookChange } from "./layout";
-import { toast } from "./toast";
+import { toast, toastTitled } from "./toast";
+import { accountChip } from "./account";
 import { VAULT_TOKEN_RE, vaults } from "./vault";
 import { showTokenPastePrompt } from "./vaultChips";
 import { getSettings, onSettingsChange, updateSettings } from "./settings";
@@ -305,7 +306,8 @@ export class App {
         await this.restoreWorkspace();
       } catch (error) {
         loaded = false;
-        toast(`Could not restore your workspace. ${isDesktop() ? "Restart DataTrip" : "Reload"} to try again: ${errMsg(error)}`, "error");
+        console.warn("Could not restore the workspace:", error);
+        toastTitled("Couldn’t restore your workspace", `Your saved tabs are untouched. ${isDesktop() ? "Restart DataTrip" : "Reload"} to try again.`, "error", 12000);
       }
     }
     this.wsReady = loaded;
@@ -528,6 +530,15 @@ export class App {
       window.addEventListener("pointerup", up);
     });
     this.explorer.el.appendChild(resizer);
+    // Web: the signed-in account at the bottom of the sidebar (v0.19).
+    const account = getPlatform().account;
+    if (account) {
+      this.explorer.el.appendChild(accountChip(account, {
+        help: () => this.runCommand("help"),
+        settings: () => this.runCommand("settings"),
+        signOut: () => this.runCommand("signOut"),
+      }));
+    }
 
     this.sheetEl = sheet;
     this.strip.mount(sheet);

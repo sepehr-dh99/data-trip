@@ -5839,6 +5839,20 @@ button.kf-name {
   opacity: 0.6;
   pointer-events: none;
 }
+/* v0.19: while the save dialog is open only Save (now "Exporting…") and Copy are dimmed. */
+.export-dialog.busy .dialog-foot .btn.ex-save {
+  opacity: 0.55;
+}
+.export-dialog.busy.waiting .dialog-foot .btn.ex-cancel {
+  opacity: 1;
+}
+.export-busy-note {
+  color: var(--text-3);
+  font-size: 11.5px;
+}
+.export-busy-note:empty {
+  display: none;
+}
 
 /* ================================================================== Redis Sentinel (connection dialog) */
 .dialog .seg.redis-mode {
@@ -5985,4 +5999,16 @@ button.kf-name {
 .sent-text {
   font: 12px/18px var(--font-mono);
   overflow-wrap: anywhere;
+}
+
+/* ================================================================== titled toasts (v0.19) */
+.toast-msg.titled {
+  white-space: normal;
+}
+.toast-title {
+  display: block;
+  font-weight: 600;
+}
+.toast-sub {
+  color: var(--text-dim);
 }

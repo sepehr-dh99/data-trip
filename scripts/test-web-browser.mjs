@@ -193,11 +193,8 @@ if (process.env.DATATRIP_TEST_DEV_ORIGIN) {
               args: response.url().includes("import_preview") ? response.request().postData() : null });
           }
         });
+        // v0.19: upload consent is an in-app dialog (no browser confirm()); see below.
         let uploadConfirmed = false;
-        page.on("dialog", async (dialog) => {
-          uploadConfirmed ||= /upload.*fallback\.csv/i.test(dialog.message());
-          await dialog.accept();
-        });
         await page.evaluate(async (text) => {
             const originalClick = HTMLInputElement.prototype.click;
             HTMLInputElement.prototype.click = function () {
@@ -238,6 +235,11 @@ if (process.env.DATATRIP_TEST_DEV_ORIGIN) {
           const button = [...document.querySelectorAll("button")].find((b) => b.textContent === "Choose import fixture");
           button.click();
         });
+        // The worker is unavailable: the app asks before uploading the file for the server-side preview.
+        const consent = page.getByRole("dialog", { name: "Preview this file on the server?" });
+        await consent.getByText("fallback.csv", { exact: true }).waitFor();
+        uploadConfirmed = true;
+        await consent.getByRole("button", { name: "Upload and preview", exact: true }).evaluate((button) => button.click());
         await page.locator("button[data-preview]").waitFor({ state: "attached" });
         assert.equal(await page.locator("button[data-preview]").getAttribute("data-preview"), '[["1","fallback"]]', JSON.stringify(traffic));
         assert.equal(uploadConfirmed, true);

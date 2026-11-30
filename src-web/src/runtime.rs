@@ -117,6 +117,15 @@ impl Owner {
             Owner::Guest { .. } => "guest".to_owned(),
         }
     }
+
+    /// Sign-in method shown in the web UI's account chip.
+    pub fn method(&self) -> &'static str {
+        match self {
+            Owner::Local { .. } => "local",
+            Owner::Oidc { .. } => "oidc",
+            Owner::Guest { .. } => "guest",
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -148,6 +157,10 @@ impl Drop for Workspace {
 pub struct BrowserSession {
     pub workspace: Arc<Workspace>,
     pub binding: Uuid,
+    /// Display name of the signed-in account (user name, OIDC name or e-mail; "Guest").
+    pub account_name: String,
+    /// How the account signed in: "local", "oidc" or "guest".
+    pub method: &'static str,
     pub created: Instant,
     pub expires: Instant,
     /// Guests only: the session ends after this long without requests.
@@ -358,8 +371,10 @@ impl Runtime {
         &self,
         old: Option<Uuid>,
         owner: Owner,
+        account_name: String,
     ) -> WebResult<(Uuid, Arc<BrowserSession>)> {
         let guest = matches!(owner, Owner::Guest { .. });
+        let method = owner.method();
         let mut sessions = self.sessions.lock().await;
         if self.draining.load(std::sync::atomic::Ordering::Acquire) {
             return Err(WebError::new(
@@ -509,6 +524,8 @@ impl Runtime {
         let session = Arc::new(BrowserSession {
             workspace,
             binding: Uuid::new_v4(),
+            account_name,
+            method,
             created: now,
             expires: now + Duration::from_secs(lifetime),
             idle_limit: guest.then_some(Duration::from_secs(self.config.guest_idle_seconds)),

@@ -2,6 +2,9 @@ import type { OpenFileOptions, Platform, SaveFileOptions } from "./platform";
 import type { PreviewReply, PreviewRequest } from "./webImportWorker";
 import type { ImportPreview } from "./types";
 import { browserHandles } from "./browserHandles";
+import { confirmUpload, saveAsDialog } from "./webDialogs";
+import { saveModeChoice } from "./webUi";
+import type { UploadReason } from "./webUi";
 
 type LocalFile = { file: File; uploaded?: Promise<string> };
 type Http = <T>(path: string, options?: RequestInit) => Promise<T>;
@@ -29,7 +32,8 @@ export function createWebFiles(binding: string, workspaceId: string, guest: bool
     if (!file) return null;
     const purpose = options.purpose ?? "text";
     if (purpose === "sql" || purpose === "script" || purpose === "sqlite" || purpose === "material") {
-      if (!window.confirm(`Upload a copy of “${file.name}” to your DataTrip workspace?`)) return null;
+      const reason: UploadReason = purpose === "sql" ? "open-sql" : purpose;
+      if (!await confirmUpload(file, reason)) return null;
       return upload(file, purpose);
     }
     const id = `local/${crypto.randomUUID()}/${file.name}`;
@@ -38,19 +42,31 @@ export function createWebFiles(binding: string, workspaceId: string, guest: bool
     return id;
   }
 
+  /** v0.19: the in-app Save as dialog (file name; "Choose a folder" through the browser's picker, or Download). */
   async function save(options: SaveFileOptions): Promise<string | null> {
-    const suggested = (options.defaultPath ?? "download").split(/[\\/]/).pop() ?? "download";
-    if (options.purpose === "sql" && !options.localCopy && handles.saveAs) {
-      try {
-        return await handles.saveAs(suggested);
-      } catch (error) {
-        if (!(error instanceof DOMException && error.name === "SecurityError")) throw error;
-      }
-    }
-    const name = window.prompt(options.title ?? "Save file", suggested);
-    if (!name) return null;
-    const result = await post<{ file: string }>("/files/output", { name, purpose: options.purpose ?? "output" }, binding);
-    return result.file;
+    const suggested = (options.defaultPath ?? "download").split(/[\\/]/).pop() || "download";
+    const purpose = options.purpose ?? "output";
+    const choice = saveModeChoice(purpose, Boolean(options.localCopy), Boolean(handles.saveAs));
+    const title = purpose === "sql" && !options.localCopy ? "Save console as SQL file" : options.title ?? "Save file";
+    return saveAsDialog({
+      title,
+      suggested,
+      choice,
+      run: async (mode, name) => {
+        if (mode === "pick" && handles.saveAs) {
+          try {
+            return await handles.saveAs(name);
+          } catch (error) {
+            if (error instanceof DOMException && error.name === "SecurityError") {
+              throw new Error("This browser blocked the folder picker here. Choose Download instead.");
+            }
+            throw error;
+          }
+        }
+        const result = await post<{ file: string }>("/files/output", { name, purpose }, binding);
+        return result.file;
+      },
+    });
   }
 
   function download(file: string): void {
@@ -113,7 +129,7 @@ export function createWebFiles(binding: string, workspaceId: string, guest: bool
         return { text, bom, mtimeMs: file.lastModified, size: file.size } as T;
       }
       if (name === "run_sql_file") {
-        if (!window.confirm(`Upload “${file.name}” to run it on the DataTrip server?`)) throw new Error("No file uploaded");
+        if (!await confirmUpload(file, "run")) throw new Error("No file uploaded");
         args = { ...args, path: await upload(file, "script") };
       }
     }
@@ -142,8 +158,7 @@ export function createWebFiles(binding: string, workspaceId: string, guest: bool
         }
       }
       if (!selection.uploaded) {
-        const reason = name === "import_preview" ? "Preview could not run in this browser." : "Import runs on the DataTrip server.";
-        if (!window.confirm(`${reason} Upload “${selection.file.name}” to your workspace?`)) {
+        if (!await confirmUpload(selection.file, name === "import_preview" ? "preview" : "import")) {
           throw new Error("No file uploaded");
         }
         selection.uploaded = upload(selection.file, "import").catch((error) => {
@@ -167,7 +182,10 @@ export function createWebFiles(binding: string, workspaceId: string, guest: bool
     return result;
   };
 
-  return { open, save, download, invoke, forgetHandles: handles.forget };
+  /** Asks the browser again for write access to a browser-granted SQL file (inside a click: Grant access). */
+  const requestFileAccess = (path: string): Promise<boolean> => handles.request(path);
+
+  return { open, save, download, invoke, requestFileAccess, forgetHandles: handles.forget };
 }
 
 function pickFile(options: OpenFileOptions): Promise<File | null> {

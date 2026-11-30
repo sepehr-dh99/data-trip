@@ -323,6 +323,8 @@ export class FileBinding {
   private pending: DiskVersion | null = null;
   /** Web: the restored file's baseline could not be read without a permission prompt; read on a later check. */
   private baselineDeferred = false;
+  /** Web: "Not now" on the file-access strip (until the next page load or save attempt). */
+  private accessDismissed = false;
 
   constructor(private hooks: FileBindingHooks) {
     this.button = h("button", { class: "cap-btn ghost file-btn", type: "button", title: "File: save, open and run SQL files", "aria-haspopup": "menu", onclick: () => this.openMenu() }, "File", h("span", { class: "file-caret", "aria-hidden": "true" }, "▾"));
@@ -422,12 +424,17 @@ export class FileBinding {
     } catch (e) {
       const m = errMsg(e);
       if (isMissing(m)) this.showMissing();
-      // Browser file without permission yet: the workspace's text stays; checked again once access is granted.
-      else if (isPermissionDeferred(m)) this.baselineDeferred = true;
+      // Browser file without permission yet: the workspace's text stays; the file-access strip asks for it, and the
+      // baseline is read once access is granted (Grant access, a save or an open).
+      else if (isPermissionDeferred(m)) {
+        this.baselineDeferred = true;
+        this.showAccess();
+      }
       return;
     }
     if (this.path !== path) return;
     this.baselineDeferred = false;
+    if (this.banner.dataset.kind === "access") this.hideBanner();
     this.eol = /\r\n/.test(d.text) ? "\r\n" : "\n";
     this.bom = d.bom;
     const disk = normEol(d.text);
@@ -506,6 +513,61 @@ export class FileBinding {
       this.bannerBtn("Keep mine", "ghost", () => this.keepMine()),
       this.bannerBtn("Compare", "ghost fb-link", () => void this.compare()),
     );
+  }
+
+  /**
+   * Web (v0.19): a console bound to a browser file whose permission is "prompt" again after a reload. Grant access
+   * asks inside the click, then reads the baseline / resumes the change check; Not now hides it for this console.
+   */
+  private showAccess(): void {
+    const request = getPlatform().requestFileAccess;
+    if (!request || this.accessDismissed || !this.path || this.banner.dataset.kind === "access") return;
+    const path = this.path;
+    clear(this.banner);
+    this.banner.dataset.kind = "access";
+    this.banner.hidden = false;
+    const lock = h("span", { class: "fb-ico access", "aria-hidden": "true" });
+    lock.innerHTML = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>';
+    const title = h("b", null, `Allow DataTrip to keep saving ${this.name}`);
+    const sub = h("span", { class: "fb-sub" }, "The browser needs your OK again after the page reloaded. Your text here is safe either way.");
+    const grant = this.bannerBtn("Grant access", "primary fb-grant", () => {
+      grant.disabled = true;
+      // requestPermission runs in this click (the browser only prompts during a user action).
+      void request(path).then(
+        (ok) => (ok ? this.accessGranted(path) : this.accessRefused(path)),
+        (e) => this.accessRefused(path, e),
+      ).finally(() => {
+        grant.disabled = false;
+      });
+    });
+    const later = this.bannerBtn("Not now", "fb-later", () => {
+      this.accessDismissed = true;
+      this.hideBanner();
+    });
+    this.banner.append(lock, h("span", { class: "fb-text fb-two" }, title, sub), grant, later);
+  }
+
+  private accessGranted(path: string): void {
+    if (this.path !== path) return;
+    clear(this.banner);
+    this.banner.dataset.kind = "access-granted";
+    this.banner.hidden = false;
+    this.banner.append(
+      h("span", { class: "fb-ico access ok", "aria-hidden": "true" }, "✓"),
+      h("span", { class: "fb-text fb-two" }, h("b", null, "Access granted"),
+        h("span", { class: "fb-sub" }, "Saving goes to the same file again; changes on disk are checked as before.")),
+    );
+    window.setTimeout(() => {
+      if (this.banner.dataset.kind === "access-granted") this.hideBanner();
+    }, 2500);
+    if (this.baselineDeferred) void this.loadBaseline(this.isDirty);
+    else void this.checkDisk();
+  }
+
+  private accessRefused(path: string, e?: unknown): void {
+    if (this.path !== path) return;
+    const why = e ? `: ${errMsg(e)}` : "";
+    toast(`The browser didn’t allow access to ${baseName(path)}${why}. Your text stays here; Save as… keeps it in another file.`, "error");
   }
 
   private showMissing(): void {
@@ -589,13 +651,13 @@ export class FileBinding {
       this.hooks.view().dispatch({ effects: StateEffect.appendConfig.of([EditorState.readOnly.of(false)]) });
       this.hideBanner();
     }
-    const written = await this.writeTo(p, null);
-    if (written) getPlatform().download?.(p);
-    return written;
+    return this.writeTo(p, null);
   }
 
   private async writeTo(path: string, expected: number | null): Promise<boolean> {
     if (!path) return false;
+    // A save attempt brings a dismissed file-access strip back if access is still missing.
+    this.accessDismissed = false;
     const text = this.text();
     const out = this.eol === "\r\n" ? text.replace(/\n/g, "\r\n") : text;
     try {
@@ -612,6 +674,8 @@ export class FileBinding {
       addRecent(path);
       rememberTarget(path, { connId: this.hooks.connId(), database: this.hooks.database() });
       toast(`Saved ${baseName(path)}`, "ok", 1800);
+      // Web: a file kept in the workspace ("Download" save mode) downloads a new copy on every save.
+      getPlatform().download?.(path);
       return true;
     } catch (e) {
       const m = errMsg(e);
@@ -627,6 +691,10 @@ export class FileBinding {
           return false;
         }
         return this.writeTo(path, null);
+      }
+      if (isPermissionDeferred(m) && path === this.path && getPlatform().requestFileAccess) {
+        this.showAccess();
+        return false;
       }
       toast(`Couldn't save ${baseName(path)}: ${m}`, "error");
       return false;

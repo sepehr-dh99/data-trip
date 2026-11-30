@@ -27,6 +27,18 @@ export interface Platform {
   signOut?: () => void;
   version?: string;
   download?: (file: string) => void;
+  /** Web: the signed-in account (sidebar account chip). */
+  account?: WebAccount;
+  /** Web: a background save (workspace / settings) failed (`retry` runs it again) or succeeded (`retry` null). */
+  saveStatus?: (key: "workspace" | "settings", retry: (() => void) | null) => void;
+  /** Web: asks the browser again for write access to a browser-granted file. Call it inside a click. */
+  requestFileAccess?: (path: string) => Promise<boolean>;
+}
+
+export interface WebAccount {
+  name?: string;
+  method?: "oidc" | "local" | "guest";
+  guest: boolean;
 }
 
 let platform: Platform;

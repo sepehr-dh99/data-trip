@@ -11,6 +11,9 @@ pub struct Config {
     pub public_origin: Url,
     pub data_dir: PathBuf,
     pub assets_dir: PathBuf,
+    /// Shown under "DataTrip" on the sign-in screen (default: "Team instance").
+    #[serde(default)]
+    pub instance_name: Option<String>,
     pub auth: Auth,
     #[serde(default)]
     database_endpoints: Vec<SocketAddr>,
@@ -300,6 +303,13 @@ impl Config {
             if oidc.groups_claim.trim().is_empty() {
                 bail!("OIDC groupsClaim must not be empty");
             }
+        }
+        if config
+            .instance_name
+            .as_deref()
+            .is_some_and(|name| name.chars().count() > 80 || name.chars().any(char::is_control))
+        {
+            bail!("instanceName must be at most 80 characters without control characters");
         }
         if !config.auth.anonymous && config.auth.local.is_none() && config.auth.oidc.is_none() {
             bail!("Enable at least one authentication method");

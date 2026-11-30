@@ -21,7 +21,7 @@ const pickers = window as FilePickers;
 const fileChanged = (name: string) => new Error(`FILE_CHANGED: ${name} was changed on disk after you opened it.`);
 /** Transient user activation (a click / key press just now): browsers only show a permission prompt then. */
 const userActive = (): boolean => (navigator as Navigator & { userActivation?: { isActive: boolean } }).userActivation?.isActive ?? false;
-/** Off-gesture access to a file whose permission must be asked again: retried on the next save / open. */
+/** Off-gesture access to a file whose permission must be asked again: the file-access strip offers Grant access. */
 export const PERMISSION_DEFERRED = "PERMISSION_DEFERRED";
 
 /**
@@ -32,7 +32,7 @@ async function ensurePermission(handle: Handle, mode: "read" | "readwrite", allo
   const step = permissionStep(await handle.queryPermission({ mode }), allowRequest, userActive());
   if (step === "ok") return;
   if (step === "request" && await handle.requestPermission({ mode }) === "granted") return;
-  if (step === "defer") throw new Error(`${PERMISSION_DEFERRED}: Allow access to ${handle.name} when you next save or open it.`);
+  if (step === "defer") throw new Error(`${PERMISSION_DEFERRED}: The browser needs your OK again to use ${handle.name}.`);
   throw new Error(mode === "read" ? "Permission to read this file was denied" : "Permission to save this file was denied");
 }
 
@@ -106,6 +106,16 @@ export function browserHandles(workspaceId: string, guest: boolean) {
     return { mtimeMs: (await handle.getFile()).lastModified };
   }
 
+  /**
+   * Grant access (v0.19 file-access strip): asks for read/write access again. Only called from a click, so the browser
+   * shows its prompt; true when access is granted.
+   */
+  async function request(id: string): Promise<boolean> {
+    const handle = await get(id);
+    if (await handle.queryPermission({ mode: "readwrite" }) === "granted") return true;
+    return await handle.requestPermission({ mode: "readwrite" }) === "granted";
+  }
+
   /** Sign-out: closes and deletes this workspace's handle database (datatrip-files-<workspace>). */
   async function forget(): Promise<void> {
     memory.clear();
@@ -124,6 +134,7 @@ export function browserHandles(workspaceId: string, guest: boolean) {
     isBrowserFile,
     file,
     save,
+    request,
     forget,
     open: pickers.showOpenFilePicker && (async () => {
       try {

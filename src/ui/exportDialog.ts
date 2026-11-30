@@ -120,6 +120,8 @@ export function openExportDialog(p: ExportDialogParams): void {
   const sel = p.selection;
   let scope: Scope = p.preferSelection && sel ? "selection" : "loaded";
   let busy = false;
+  /** Save to file… is running (from the save dialog until the file is written). */
+  let savingFile = false;
 
   const overlay = h("div", { class: "overlay" });
   const options = (): ExportOptions => prefsToOptions(format, prefs, format === "sql" ? table : null);
@@ -169,8 +171,11 @@ export function openExportDialog(p: ExportDialogParams): void {
   const preview = h("div", { class: "export-prev" }, h("div", { class: "export-prev-head" }, h("span", { class: "field-label" }, "Preview"), sumEl), pre, noteEl);
 
   const btnCopy = h("button", { class: "btn ghost", type: "button", onclick: () => void doCopy() }, icon("copy", 15), "Copy to clipboard");
-  const btnSave = h("button", { class: "btn primary", type: "button", onclick: () => void doSave() }, icon("download", 15), "Save to file…");
-  const btnCancel = h("button", { class: "btn ghost", type: "button", onclick: () => close() }, "Cancel");
+  const saveLabel = h("span", null, "Save to file…");
+  const btnSave = h("button", { class: "btn primary ex-save", type: "button", onclick: () => void doSave() }, icon("download", 15), saveLabel);
+  const btnCancel = h("button", { class: "btn ghost ex-cancel", type: "button", onclick: () => close() }, "Cancel");
+  // v0.19: while the save dialog is open (native on desktop, in-app on web) the footer says so.
+  const busyNote = h("span", { class: "export-busy-note", "aria-live": "polite" });
 
   const dlg = h(
     "div",
@@ -178,7 +183,7 @@ export function openExportDialog(p: ExportDialogParams): void {
     h("div", { class: "dialog-head" }, h("div", { class: "dialog-title" }, icon("download", 18), "Export results"), h("button", { class: "icon-btn", type: "button", title: "Close", "aria-label": "Close", onclick: () => close() }, icon("x", 16))),
     h("div", { class: "export-top" }, seg),
     h("div", { class: "dialog-body export-body" }, h("div", { class: "export-opts" }, header, delimField, quoteField, nullField, leField, tableField, scopeField), preview),
-    h("div", { class: "dialog-foot" }, h("div", { class: "spacer" }), btnCancel, btnCopy, btnSave),
+    h("div", { class: "dialog-foot" }, h("div", { class: "spacer" }), busyNote, btnCancel, btnCopy, btnSave),
   );
   overlay.appendChild(dlg);
 
@@ -250,14 +255,18 @@ export function openExportDialog(p: ExportDialogParams): void {
       noteEl.textContent = d.rows.length > PREVIEW_ROWS ? `Showing the first ${PREVIEW_ROWS} of ${d.rows.length.toLocaleString()} rows` : "";
     }
     btnCopy.disabled = busy;
-    btnSave.disabled = busy;
   }
 
-  function setBusy(b: boolean): void {
+  /** `waiting`: the save dialog is open (Save shows "Exporting…", the note "Waiting for the save dialog…"). */
+  function setBusy(b: boolean, waiting = false): void {
     busy = b;
     btnCopy.disabled = b;
-    btnSave.disabled = b;
+    // Save stays an accent button while busy (dimmed by .busy); `busy` guards it against a second click.
+    btnSave.setAttribute("aria-disabled", String(b));
+    saveLabel.textContent = b && (waiting || savingFile) ? "Exporting…" : "Save to file…";
+    busyNote.textContent = b && waiting ? "Waiting for the save dialog…" : "";
     dlg.classList.toggle("busy", b);
+    dlg.classList.toggle("waiting", b && waiting);
   }
 
   async function fetchAll(): Promise<{ columns: string[]; rows: Cell[][] }> {
@@ -284,13 +293,16 @@ export function openExportDialog(p: ExportDialogParams): void {
   async function doSave(): Promise<void> {
     if (busy) return;
     const ext = FORMAT_EXT[format];
-    setBusy(true);
+    savingFile = true;
+    setBusy(true, true);
     try {
       const path = await save({ title: "Export result", defaultPath: "result." + ext, filters: [{ name: FORMAT_LABEL[format], extensions: [ext] }], purpose: "output" });
       if (!path) {
+        savingFile = false;
         setBusy(false);
         return;
       }
+      setBusy(true);
       let n: number;
       if (scope === "all") {
         n = await api.exportQueryWith(await p.getSessionId(), p.sql as string, options(), path);
@@ -303,6 +315,7 @@ export function openExportDialog(p: ExportDialogParams): void {
       close();
     } catch (e) {
       toast(`Export failed: ${errMsg(e)}`, "error");
+      savingFile = false;
       setBusy(false);
     }
   }

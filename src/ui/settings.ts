@@ -2,7 +2,7 @@
 // document (CSS variables + classes) and change notification. The frontend owns the shape; the backend stores
 // the raw JSON verbatim.
 import { api } from "../api";
-import { isDesktop } from "../platform";
+import { getPlatform, isDesktop } from "../platform";
 import { DEFAULT_THEME, TOKEN_KEYS, getTheme } from "./themes";
 import type { TokenKey } from "./themes";
 import { getDensity, setDensity } from "./prefs";
@@ -333,10 +333,14 @@ function scheduleSave(): void {
   if (saveTimer !== undefined) window.clearTimeout(saveTimer);
   saveTimer = window.setTimeout(() => {
     saveTimer = undefined;
-    api.saveSettings(current as unknown as Record<string, unknown>).catch(() => {
-      /* best effort: the next change retries */
-      if (!isDesktop()) window.dispatchEvent(new Event("dt-workspace-save-failed"));
-    });
+    const status = getPlatform().saveStatus;
+    api.saveSettings(current as unknown as Record<string, unknown>).then(
+      () => status?.("settings", null),
+      () => {
+        /* best effort: the next change retries (web: also the save-failed card, every 10 s) */
+        status?.("settings", scheduleSave);
+      },
+    );
   }, 300);
 }
 

@@ -5,6 +5,15 @@ let host: HTMLElement | null = null;
 export type ToastKind = "info" | "ok" | "error";
 
 export function toast(message: string, kind: ToastKind = "info", ms?: number): void {
+  show(h("div", { class: "toast-msg" }, message), kind, ms);
+}
+
+/** A toast with a bold title and a sub line (e.g. "Couldn’t open Table designer" / "Part of the app failed to load."). */
+export function toastTitled(title: string, sub: string, kind: ToastKind = "error", ms?: number): void {
+  show(h("div", { class: "toast-msg titled" }, h("b", { class: "toast-title" }, title), h("div", { class: "toast-sub" }, sub)), kind, ms);
+}
+
+function show(message: HTMLElement, kind: ToastKind, ms?: number): void {
   if (!host) {
     host = h("div", { class: "toasts", "aria-live": "polite" });
     document.body.appendChild(host);
@@ -13,7 +22,7 @@ export function toast(message: string, kind: ToastKind = "info", ms?: number): v
     "div",
     { class: "toast " + kind, role: kind === "error" ? "alert" : "status" },
     icon(kind === "error" ? "alert" : kind === "ok" ? "check" : "sparkle", 16),
-    h("div", { class: "toast-msg" }, message),
+    message,
   );
   const close = (): void => {
     t.classList.add("leaving");

@@ -1352,3 +1352,90 @@ Hosted runtime only; desktop commands and wire types are unchanged.
 - **Errors**: hosted connects to internal addresses fail with `… is a private, loopback or link-local network address, which this instance does not allow` (or `… is outside the instance's allowed endpoints`). Sign-in throttling answers 429 `Too many sign-in attempts; try again in N seconds`. Guest pool full: 503 `Guest session limit reached; try again later`. Hosted SQLite statements over 60 s or cancelled fail with SQLite's `interrupted` error. Hosted Vault secret paths with empty/`.`/`..` segments, `?`, `#`, `%` or `\` are rejected; a missing key no longer lists the secret's keys. Server paths never appear in hosted error messages.
 - **Operations**: request bodies must be `application/json` and are read only after authorization (10 MiB limit).
 - **Configuration** (see WEB.md): `allowPrivateNetworks`, `trustedProxies`, `maxSessions`, `guestMaxSessions`, `guestSessionSeconds`, `guestIdleSeconds`, `sqliteMemoryMib`, `maxConnections`; OIDC `allowedSubjects`, `allowedEmailDomains`, `allowedGroups`, `groupsClaim`, `allowAnyIssuerUser` (one rule required).
+
+## v0.19 — web access UI
+
+Board X "Web access". Web UI only, except the Export busy state and the two failure toasts (both builds). Pure logic
+with node tests: `src/webUi.ts` (`node scripts/test-web-ui.mjs`); DOM in `src/web.ts` (sign-in), `src/webDialogs.ts`
+(dialogs, save-failed card), `src/ui/account.ts` (account chip), `src/ui/sqlFiles.ts` (file-access strip); styles in
+`src/styles/web.css` (loaded by the web entry only) and `files.css` / `glass.css` (strip, toasts, export).
+
+### Wire / configuration (hosted server)
+- `GET /api/v1/session` entry: optional `instanceName` (string; omitted when not configured). Config key
+  `instanceName` (optional, at most 80 characters, no control characters); the sign-in screen shows it under
+  "DataTrip", else "Team instance".
+- Session description (`session` of the entry, and the replies of `POST /login/local` / `/login/guest`) gains
+  `name` (local: the user name; OIDC: the ID token's `name`, else `preferred_username`, else the e-mail, else the
+  subject — at most 64 characters, control characters removed; guest: "Guest") and `method` (`"local" | "oidc" |
+  "guest"`). Only for display; nothing authorizes on them.
+
+### Sign-in screen (`signInLayout`)
+- Logo, "DataTrip", instance subtitle, "Sign in". "Continue with single sign-on" (primary) only with OIDC, then the
+  "or with a DataTrip account" divider when local accounts are enabled too. Username / Password (`aria-label`s,
+  autocomplete) with Sign in — primary when there is no single sign-on, secondary otherwise. The error line under the
+  fields (`role="alert"`) shows the server's message (`Invalid username or password`, `Too many sign-in attempts; try
+  again in N seconds / minutes`, guest pool full …; a transport failure → "Could not reach DataTrip. Try again.";
+  `?signInFailed` → "Sign-in failed. Try again."). "Continue as guest" + note only when guest access is enabled; the
+  privacy footer line always.
+- A guest-only instance still skips the screen on a fresh visit (not after sign-out or a failed sign-in).
+
+### Account chip
+- `Platform.account?: { name?, method?, guest }` (web). Bottom of the sidebar, below the tools row: avatar initial,
+  name, method ("Single sign-on" / "DataTrip account" / "Guest"; an older server without `method`: "Private
+  workspace"). Click → menu above the chip (`showMenu` with the new `MenuOptions.head` / `className` / `width`): name,
+  "Signed in with single sign-on · private workspace" (or "… a DataTrip account …" / "Guest · …"), Help & shortcuts
+  (help binding), Settings (settings binding), Sign out (accent). Sign out stays in ⌘K and ☰ › Help. The ☰ button
+  replaces the macOS window buttons on web (unchanged).
+
+### File-access strip
+- `Platform.requestFileAccess?(path)` (web: `browserHandles.request` → `requestPermission({ mode: "readwrite" })`,
+  only from the click). When a restored console's baseline read fails with `PERMISSION_DEFERRED`, or a save of the
+  bound browser file does, the console's banner shows (`data-kind="access"`, `role="status"`): "Allow DataTrip to keep
+  saving <file>" / "The browser needs your OK again after the page reloaded. Your text here is safe either way."
+  **Grant access** → granted: "Access granted" for 2.5 s, then the baseline is read (or the change check resumes);
+  refused → error toast, strip stays. **Not now** hides it for that console until the next page load or save attempt.
+  The `PERMISSION_DEFERRED` message is now "The browser needs your OK again to use <file>." (Supersedes "no banner"
+  in v0.18 › Browser file permissions; background checks still never ask.)
+
+### Dialogs (replace the browser's `confirm()` / `prompt()` / `alert()`)
+- Web dialogs: `role="dialog"`, `aria-modal`, titled by their heading; one window capture `keydown` listener
+  (registered when `webDialogs.ts` loads, before any app dialog) gives Escape (cancel) and Tab / Shift+Tab (focus kept
+  inside) to the topmost web dialog only — e.g. Save as over Export results does not close Export. Scrim click cancels;
+  focus returns to where it was.
+- **Upload consent** (`confirmUpload(file, reason)`, `uploadConsentText`): title, file chip (type badge = extension
+  ≤ 4 characters else FILE, name, "<size> · on this computer"), explanation, Cancel / primary. Reasons: `preview`
+  ("Preview this file on the server?" / "Upload and preview" — worker preview unavailable), `import` (import of a file
+  previewed in the browser), `run` / `script` (Run SQL file), `open-sql` (no File System Access), `sqlite`,
+  `material`. Cancel → `No file uploaded` (as before). Texts say the truth about retention: import / script uploads
+  are deleted when the browser session ends (sign-out / expiry), not when the import finishes.
+- **Save as** (`saveAsDialog`, `saveModeChoice`): File name (validated like the server: not empty, ≤ 180, no `/ \ :`
+  or control characters), then the mode note and primary button: `pick` ("Choose a folder": "Choose location…" →
+  `showSaveFilePicker` from the click; cancelling the picker keeps the dialog open), `download` ("Download": the file
+  is created in the workspace and downloaded), `workspace` (new SQLite database: "Create"). The segmented control
+  appears only when both `pick` and `download` are possible (SQL file, not a local copy, browser has the picker).
+  Title for a SQL console: "Save console as SQL file", else the caller's title.
+- A console bound to a workspace SQL file (download mode) downloads a new copy on **every** successful save
+  (`FileBinding.writeTo` calls `Platform.download`; Save as no longer downloads separately).
+- Sign-out failure: error toast "Couldn’t sign out. Check your connection and try again." (was `alert`).
+
+### Save-failed card and retry
+- `Platform.saveStatus?(key: "workspace" | "settings", retry | null)` replaces the `dt-workspace-save-failed` window
+  event: `WorkspaceSaver` / settings report every background save's success (`null`) or failure (with a retry).
+  `SaveRetry` (pure): retries every failing save every 10 s while any fails, **Retry now** at once (restarting the
+  interval), `lastSaved` = last success in this page; **Dismiss** hides the card (retries go on) until all saves
+  succeeded and a new failure starts. A workspace retry with nothing to write any more (restore turned off) ends the
+  failure.
+- Card (`role="alert"`, bottom right): "Couldn’t save your workspace", "Retrying every 10 seconds · last saved
+  <relative time>" (`relativeTime`: just now / N min / hours / days ago; without a success in this page only the first
+  part), explanation, Retry now / Dismiss (and ✕). Disappears when every save succeeded. While a save is failing the
+  browser's leave-page prompt is active too.
+
+### Both builds
+- **Export results**: while the save dialog is open (native on desktop, Save as on web) Save shows "Exporting…"
+  (accent, dimmed; still guarded against a second click) and the footer note "Waiting for the save dialog…"; Copy is
+  disabled; after a path is chosen the note clears and "Exporting…" stays until the file is written.
+- Toasts with a title and a sub line (`toastTitled`): "Couldn’t restore your workspace" / "Your saved tabs are
+  untouched. Restart DataTrip to try again." (web: "Reload to try again."; the error goes to the console);
+  "Couldn’t open <thing>" / "Part of the app failed to load. Try again." when a lazily loaded dialog / tab fails to
+  load its chunk (`isModuleLoadError`; other errors: "Couldn’t open <thing>: <message>") — Settings, the connection
+  dialog, DataGrip import, Table designer, Import data.

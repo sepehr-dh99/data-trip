@@ -179,6 +179,9 @@ pub struct SessionDescription {
     workspace_id: Uuid,
     binding: Uuid,
     guest: bool,
+    /// Account chip: display name and sign-in method ("local", "oidc", "guest").
+    name: String,
+    method: &'static str,
 }
 
 impl From<&BrowserSession> for SessionDescription {
@@ -187,17 +190,22 @@ impl From<&BrowserSession> for SessionDescription {
             workspace_id: session.workspace.id,
             binding: session.binding,
             guest: session.workspace.guest,
+            name: session.account_name.clone(),
+            method: session.method,
         }
     }
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Entry {
     session: Option<SessionDescription>,
     anonymous: bool,
     local: bool,
     oidc: bool,
     version: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instance_name: Option<String>,
 }
 
 pub async fn session(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> Json<Entry> {
@@ -211,6 +219,7 @@ pub async fn session(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) ->
         local: runtime.config.auth.local.is_some(),
         oidc: runtime.oidc.is_some(),
         version: env!("CARGO_PKG_VERSION"),
+        instance_name: runtime.config.instance_name.clone(),
     })
 }
 
@@ -325,6 +334,7 @@ pub async fn login(
         Owner::Local {
             id: user.id.clone(),
         },
+        user.username.clone(),
         ip,
     )
     .await
@@ -356,19 +366,27 @@ pub async fn guest(
         );
         return Err(too_many(wait));
     }
-    enter(&runtime, &headers, Owner::Guest { id: Uuid::new_v4() }, ip).await
+    enter(
+        &runtime,
+        &headers,
+        Owner::Guest { id: Uuid::new_v4() },
+        "Guest".to_owned(),
+        ip,
+    )
+    .await
 }
 
 async fn enter(
     runtime: &Runtime,
     headers: &HeaderMap,
     owner: Owner,
+    account_name: String,
     ip: IpAddr,
 ) -> WebResult<Response> {
     let label = owner.label();
     let method = label.split(':').next().unwrap_or("guest").to_owned();
     let (token, session) = match runtime
-        .login(cookie(headers, runtime.session_cookie), owner)
+        .login(cookie(headers, runtime.session_cookie), owner, account_name)
         .await
     {
         Ok(entered) => entered,
@@ -541,6 +559,23 @@ pub async fn oidc_callback(
     response
 }
 
+/// The account chip's name of an OIDC account: `name`, `preferred_username`, e-mail, else the subject (at most 64
+/// characters, control characters removed).
+fn oidc_display_name(payload: &Value, email: Option<&str>, subject: &str) -> String {
+    let claim = |key: &str| {
+        payload
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    let name = claim("name")
+        .or_else(|| claim("preferred_username"))
+        .or(email.map(str::trim).filter(|value| !value.is_empty()))
+        .unwrap_or(subject);
+    name.chars().filter(|c| !c.is_control()).take(64).collect()
+}
+
 async fn finish_oidc(runtime: &Runtime, headers: &HeaderMap, query: Callback) -> Result<Uuid> {
     let client = runtime.oidc.as_ref().context("OIDC disabled")?;
     let key = cookie(headers, runtime.oidc_cookie).context("Missing login cookie")?;
@@ -607,13 +642,14 @@ async fn finish_oidc(runtime: &Runtime, headers: &HeaderMap, query: Callback) ->
     {
         bail!("account not allowed");
     }
+    let name = oidc_display_name(&payload, email, &subject);
     let owner = Owner::Oidc {
         issuer: claims.issuer().as_str().to_owned(),
         subject,
     };
     let label = owner.label();
     let (token, session) = runtime
-        .login(pending.session, owner)
+        .login(pending.session, owner, name)
         .await
         .map_err(|_| anyhow::anyhow!("Workspace unavailable"))?;
     audit(

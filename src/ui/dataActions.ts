@@ -1,9 +1,9 @@
 // v0.16 entry points: Show DDL (⌥⌘D), New table… / Edit table… (designer) and Import data… — from the explorer's
 // context menus, the command palette and the app menu.
 import { DdlPane } from "./ddlPane";
-import { guardOpen } from "./dialogs";
+import { guardOpen, reportOpenFailure } from "./dialogs";
 import type { DbTarget } from "./dataTools";
-import { currentTarget, dataHost, isSqlDriver, reportError } from "./dataTools";
+import { currentTarget, dataHost, isSqlDriver } from "./dataTools";
 import { store } from "./state";
 import { toast } from "./toast";
 
@@ -57,7 +57,7 @@ export function openDesigner(target: DbTarget | null | undefined, create: boolea
       }
     }
     h.addTab(new DesignerPane(editing ? t : { ...t, kind: "schema", name: undefined }, !editing));
-  }).catch((error) => reportError("Could not open table designer", error)));
+  }).catch((error) => reportOpenFailure("Table designer", error)));
 }
 
 /** Import data… into a table, or into a schema (new or chosen table). */
@@ -70,5 +70,5 @@ export function importData(target?: DbTarget | null): void {
     return;
   }
   void guardOpen("importWizard", () => import("./importWizard").then(({ openImportWizard }) => openImportWizard(t))
-    .catch((error) => reportError("Could not open import", error)));
+    .catch((error) => reportOpenFailure("Import data", error)));
 }

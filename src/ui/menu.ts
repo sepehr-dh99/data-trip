@@ -20,6 +20,12 @@ export interface MenuOptions {
   minWidth?: number;
   /** Called after the menu closed for any reason. */
   onClose?: () => void;
+  /** Non-interactive content above the items (e.g. the web account menu's name and sign-in method). */
+  head?: HTMLElement;
+  /** Extra class names of the menu element. */
+  className?: string;
+  /** Fixed width in px (e.g. the anchoring chip's). */
+  width?: number;
 }
 
 let current: HTMLElement | null = null;
@@ -41,8 +47,10 @@ export function isMenuOpen(): boolean {
 
 export function showMenu(x: number, y: number, items: MenuItem[], opts: MenuOptions = {}): void {
   closeMenu();
-  const menu = h("div", { class: "ctx-menu", role: "menu" });
+  const menu = h("div", { class: "ctx-menu" + (opts.className ? " " + opts.className : ""), role: "menu" });
   if (opts.minWidth) menu.style.minWidth = opts.minWidth + "px";
+  if (opts.width) menu.style.width = opts.width + "px";
+  if (opts.head) menu.appendChild(opts.head);
   const buttons: HTMLButtonElement[] = [];
   for (const it of items) {
     if (it.sep) {

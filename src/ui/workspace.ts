@@ -1,7 +1,7 @@
 // Restore consoles on launch: the open tabs (manual order, active tab, console text / cursor / bindings / attached
 // cross-source sources, Redis key / Kafka topic / group tabs, v0.17: Sessions & locks and Show DDL tabs) are saved to <config>/workspace.json through the
 // backend (debounced, and flushed when the window goes away) and reopened lazily on the next start.
-import { isDesktop } from "../platform";
+import { getPlatform, isDesktop } from "../platform";
 import { api } from "../api";
 import { h, icon } from "./dom";
 import { typeInfo } from "./redis";
@@ -248,28 +248,34 @@ export class WorkspaceSaver {
     this.timer = undefined;
   }
 
-  private write(): void {
+  /** Writes now: "off" when saving is off, "same" when that snapshot is already written or being written. */
+  private write(): "off" | "same" | "started" {
     let ws: Workspace | null;
     try {
       ws = this.collect();
     } catch {
-      return;
+      return "off";
     }
-    if (!ws) return;
+    if (!ws) return "off";
     const json = JSON.stringify(ws);
-    if (json === this.last) return;
+    if (json === this.last) return "same";
     this.last = json;
+    const status = getPlatform().saveStatus;
     const run = (): Promise<void> =>
       api.saveWorkspace(JSON.parse(json) as Record<string, unknown>).then(
-        () => undefined,
+        () => status?.("workspace", null),
         () => {
-          // Best effort: the next change retries.
+          // Best effort: the next change retries (web: also the save-failed card, every 10 s).
           if (this.last === json) this.last = "";
-          if (!isDesktop()) window.dispatchEvent(new Event("dt-workspace-save-failed"));
+          // A retry that has nothing to write any more (saving turned off) ends the failure.
+          status?.("workspace", () => {
+            if (this.write() === "off") status("workspace", null);
+          });
         },
       );
     // Keep writes in order (atomic rename on the backend; the newest must land last).
     this.saving = (this.saving ?? Promise.resolve()).then(run, run);
+    return "started";
   }
 }
 

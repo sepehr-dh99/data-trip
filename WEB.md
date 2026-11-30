@@ -46,7 +46,7 @@ cargo build --locked --release --manifest-path src-web/Cargo.toml
 src-web/target/release/datatrip-web --config /path/to/web.yml
 ```
 
-Set `assetsDir: dist-web` when launching from the repository root. The server serves the assets and `/api/v1` at the same origin. `npm run web:wasm` also enables the worker in dev mode. Without the worker, the browser asks permission to upload the import file for native preview. The native importer executes the import in both modes.
+Set `assetsDir: dist-web` when launching from the repository root. The server serves the assets and `/api/v1` at the same origin. `npm run web:wasm` also enables the worker in dev mode. Without the worker, DataTrip asks (in an app dialog) before it uploads the import file for native preview. The native importer executes the import in both modes.
 
 ## Instance configuration
 
@@ -88,7 +88,7 @@ vaultServers:
 trustedProxies: [10.0.0.0/8]
 ```
 
-Omit `local` or `oidc` for a single sign-in method. Register `https://datatrip.example.org/api/v1/login/oidc/callback` with the instance identity provider. OIDC discovery failure prevents startup, even with other configured modes. OIDC also needs at least one allow rule, otherwise startup fails: `allowedSubjects` (exact `sub` values), `allowedEmailDomains` (the ID token must carry `email_verified: true`), `allowedGroups` (read from the claim named by `groupsClaim`, default `groups`; a value starting with `/` is a JSON pointer into the ID token), or an explicit `allowAnyIssuerUser: true`. An account passes when any rule matches. For mixed mode add `anonymous: true` under `auth`. For guest-only mode use `auth: { anonymous: true }`; expired guests are removed. With the key omitted, anonymous access is disabled.
+Omit `local` or `oidc` for a single sign-in method. The optional `instanceName` (at most 80 characters) is shown under “DataTrip” on the sign-in screen; without it the screen says “Team instance”. Register `https://datatrip.example.org/api/v1/login/oidc/callback` with the instance identity provider. OIDC discovery failure prevents startup, even with other configured modes. OIDC also needs at least one allow rule, otherwise startup fails: `allowedSubjects` (exact `sub` values), `allowedEmailDomains` (the ID token must carry `email_verified: true`), `allowedGroups` (read from the claim named by `groupsClaim`, default `groups`; a value starting with `/` is a JSON pointer into the ID token), or an explicit `allowAnyIssuerUser: true`. An account passes when any rule matches. For mixed mode add `anonymous: true` under `auth`. For guest-only mode use `auth: { anonymous: true }`; expired guests are removed. With the key omitted, anonymous access is disabled.
 
 ### Outbound network policy
 
@@ -124,6 +124,14 @@ Set `readOnly: true` to force read-only connections for the entire hosted instan
 Each workspace keeps at most four browser sessions; a fresh sign-in ends the oldest one. Local sign-in is throttled per client address (20 attempts per minute, exponential backoff after 10 failures) and per submitted user name (8 per minute, backoff after 5 failures; unknown names are throttled like real ones). Guest sign-in allows 10 per client address per 10 minutes, and each client address may have 8 pending OIDC sign-ins. Behind an ingress, set `trustedProxies` so that limits apply per real client instead of per ingress address.
 
 Cookies use the `__Host-` prefix with `Secure; HttpOnly; SameSite=Lax` when `publicOrigin` is HTTPS (plain names on loopback HTTP development). Logout always clears the browser's cookies. File downloads use a single-use ticket valid for 60 seconds instead of putting the session binding in the URL.
+
+## Browser UI
+
+The sign-in screen shows only the methods the instance enables (single sign-on, DataTrip accounts, guest access) and the server's error under the fields, including the sign-in throttle's wait time. A guest-only instance opens the IDE directly. The signed-in account (name and sign-in method) sits at the bottom of the sidebar; its menu has Help, Settings and Sign out (Sign out is also in ⌘K).
+
+- **Saving SQL files**: Save as asks for a file name. Browsers with the File System Access API (Chromium) can “Choose a folder”: later saves go to the same file. Other browsers download a new copy on every save. After a page reload the browser needs your OK again before DataTrip may write to a chosen file; a strip above that console offers **Grant access** (your text is kept either way).
+- **Uploads** for a server-side preview, import, Run SQL file, or opening a file the browser cannot keep open are always confirmed in a dialog first. Import and script uploads are temporary and are deleted when the browser session ends.
+- **Workspace saves**: when the workspace or settings cannot be saved, a card says so and DataTrip retries every 10 seconds (or at once with **Retry now**); keep the tab open until it succeeds.
 
 ## OCI image and Kubernetes contract
 

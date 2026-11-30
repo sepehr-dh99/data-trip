@@ -1,28 +1,365 @@
-.web-entry {
-  width: min(26rem, 90vw);
-  margin: 12vh auto;
-  padding: 2rem;
-  border: 1px solid var(--line);
-  border-radius: 1rem;
-  display: grid;
-  gap: 1rem;
+/* Web build only (loaded by src/web.ts). v0.19, board X "Web access": sign-in screen, account chip, app-style
+   dialogs (upload consent, Save as) and the save-failed card. Builds on glass.css tokens. */
+
+/* ================================================================== sign-in screen */
+.web-signin {
+  position: fixed;
+  inset: 0;
+  overflow: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background:
+    radial-gradient(900px 600px at 30% 10%, rgba(255, 26, 60, 0.18), transparent),
+    radial-gradient(900px 700px at 80% 100%, rgba(94, 72, 255, 0.22), transparent),
+    var(--bg);
 }
-.web-entry form, .web-entry label {
-  display: grid;
-  gap: .5rem;
+.web-signin-card {
+  width: 380px;
+  max-width: 100%;
+  padding: 30px 30px 24px;
+  border-radius: 26px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  background: rgba(34, 33, 40, 0.82);
+  -webkit-backdrop-filter: blur(30px) saturate(160%);
+  backdrop-filter: blur(30px) saturate(160%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), inset 0 0 0 0.5px rgba(255, 255, 255, 0.08), 0 30px 90px rgba(0, 0, 0, 0.6);
 }
-.web-entry :is(input, button) {
-  font: inherit;
-  padding: .5rem .7rem;
-  border: 1px solid var(--line);
-  border-radius: .4rem;
+.web-signin-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
 }
+.web-signin-logo {
+  display: flex;
+}
+.web-signin-product {
+  font-size: 17px;
+  font-weight: 600;
+}
+.web-signin-instance {
+  color: var(--text-3);
+  font-size: 11.5px;
+}
+.web-signin-title {
+  margin: 6px 0 0;
+  font-size: 20px;
+  font-weight: 600;
+}
+.web-signin-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.web-signin .btn.web-signin-main {
+  width: 100%;
+  height: 40px;
+  font-size: 13px;
+}
+.web-signin .input.web-signin-input {
+  height: 38px;
+  border-radius: var(--r-field);
+  background: rgba(118, 118, 128, 0.2);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+}
+.web-signin .input.web-signin-input:focus {
+  box-shadow: var(--focus-ring);
+}
+.web-signin-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text-4);
+  font-size: 11.5px;
+}
+.web-signin-divider > span {
+  flex: 1;
+  height: 1px;
+  background: rgba(255, 255, 255, 0.08);
+}
+.web-signin-error {
+  color: var(--accent-text);
+  font-size: 12px;
+  line-height: 17px;
+}
+.web-signin-error:empty {
+  display: none;
+}
+.web-signin-guest {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+.web-signin .btn.web-signin-guest-btn {
+  width: 100%;
+  height: 34px;
+  background: transparent;
+  color: var(--accent-text-hover);
+  font-size: 12.5px;
+  box-shadow: inset 0 0 0 1px rgba(255, 112, 136, 0.35);
+}
+.web-signin .btn.web-signin-guest-btn:hover:not(:disabled) {
+  background: var(--accent-soft);
+}
+.web-signin-note,
+.web-signin-foot {
+  font-size: 11.5px;
+  line-height: 16px;
+  text-align: center;
+}
+.web-signin-note {
+  color: var(--text-3);
+}
+.web-signin-foot {
+  color: var(--text-4);
+}
+
+/* ================================================================== account chip (bottom of the sidebar) */
+.account-wrap {
+  flex: none;
+  padding: 0 8px 8px;
+}
+.account-chip {
+  width: 100%;
+  height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text);
+  text-align: left;
+  transition: background 0.12s;
+}
+.account-chip:hover,
+.account-chip[aria-expanded="true"] {
+  background: rgba(255, 255, 255, 0.09);
+}
+.account-chip:focus-visible {
+  box-shadow: var(--focus-ring);
+}
+.account-avatar {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(135deg, var(--accent), #5e48ff);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+}
+.account-text {
+  flex: 1;
+  min-width: 0;
+}
+.account-name,
+.account-sub {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.account-name {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.account-sub {
+  color: var(--text-3);
+  font-size: 11px;
+}
+.account-caret {
+  color: var(--text-3);
+  font-size: 10px;
+}
+.ctx-menu.account-menu {
+  padding: 6px;
+}
+.account-menu-head {
+  padding: 8px 10px 10px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  white-space: normal;
+}
+.account-menu-name {
+  font-weight: 600;
+}
+.account-menu-sub {
+  margin-top: 2px;
+  color: var(--text-3);
+  font-size: 11.5px;
+}
+.account-menu .ctx-item.danger {
+  color: var(--accent-text);
+}
+.account-menu .ctx-item > .ico {
+  display: none;
+}
+
+/* ================================================================== app-style dialogs (upload consent, Save as) */
+.dialog.web-dialog {
+  width: 520px;
+  padding: 22px 24px;
+  gap: 12px;
+  overflow: auto;
+}
+.web-dialog-title {
+  font-size: 16px;
+  font-weight: 600;
+}
+.web-dialog-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.web-dialog-text {
+  color: #d8d8de;
+  font-size: 12.5px;
+  line-height: 19px;
+}
+.web-dialog-error {
+  color: var(--accent-text);
+  font-size: 12px;
+}
+.web-dialog-error:empty {
+  display: none;
+}
+.web-dialog-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.web-dialog-foot .btn {
+  height: 34px;
+  padding: 0 16px;
+}
+.web-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--text-dim);
+  font-size: 12px;
+}
+.web-field .input {
+  height: 38px;
+  border-radius: var(--r-field);
+  background: rgba(118, 118, 128, 0.2);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+  font-size: 13px;
+}
+.web-field .input:focus {
+  box-shadow: var(--focus-ring);
+}
+.dialog .seg.web-seg {
+  display: inline-flex;
+  align-self: flex-start;
+}
+.web-file-chip {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.05);
+}
+.web-file-badge {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--ok-soft);
+  color: var(--ok-text);
+  font-size: 10.5px;
+  font-weight: 700;
+}
+.web-file-meta {
+  flex: 1;
+  min-width: 0;
+}
+.web-file-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.web-file-where {
+  color: var(--text-3);
+  font-size: 11.5px;
+}
+
+/* ================================================================== save-failed card */
 .web-save-failed {
   position: fixed;
-  z-index: 1000;
-  right: 1rem;
-  bottom: 1rem;
-  padding: .8rem 1rem;
-  border-radius: .5rem;
-  border: 1px solid currentColor;
+  z-index: 85;
+  right: 24px;
+  bottom: 24px;
+  width: 390px;
+  max-width: calc(100vw - 48px);
+  padding: 16px;
+  border-radius: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: rgba(44, 43, 50, 0.96);
+  -webkit-backdrop-filter: var(--float-blur);
+  backdrop-filter: var(--float-blur);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), inset 0 0 0 0.5px rgba(255, 255, 255, 0.08), 0 20px 60px rgba(0, 0, 0, 0.55);
+  animation: toast-in 0.26s var(--ease);
+}
+.web-card-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.web-card-ico {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 26, 60, 0.16);
+  color: var(--accent-text);
+  font-weight: 700;
+}
+.web-card-titles {
+  flex: 1;
+  min-width: 0;
+}
+.web-card-title {
+  font-weight: 600;
+}
+.web-card-sub {
+  color: var(--text-dim);
+  font-size: 11.5px;
+}
+.icon-btn.web-card-x {
+  width: 24px;
+  height: 24px;
+  color: var(--text-3);
+}
+.web-card-text {
+  color: #d8d8de;
+  font-size: 12px;
+  line-height: 18px;
+}
+.web-card-actions {
+  display: flex;
+  gap: 8px;
+}
+.web-card-actions .btn {
+  height: 34px;
+  padding: 0 16px;
 }
