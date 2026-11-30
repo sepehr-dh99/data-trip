@@ -116,6 +116,7 @@ Set `readOnly: true` to force read-only connections for the entire hosted instan
 | `guestMaxSessions` | 32 | Guest sessions (part of `maxSessions`). |
 | `guestSessionSeconds` | 3600 | Lifetime of a guest session. |
 | `guestIdleSeconds` | 900 | A guest session without requests for this long ends. |
+| `guestSignInsPerAddress` | 10 | Guest sign-ins per client address in a 10-minute window. |
 | `trustedProxies` | `[]` | IPs/CIDRs of reverse proxies whose `X-Forwarded-For` names the client. Empty: the socket peer address is the client. |
 | `maxConnections` | 1024 | Concurrent HTTP connections; further connections wait to be accepted. |
 | `sqliteMemoryMib` | 512 | Memory all SQLite connections of the process may allocate together. |

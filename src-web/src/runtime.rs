@@ -211,13 +211,13 @@ pub struct LoginLimits {
 }
 
 impl LoginLimits {
-    fn new() -> Self {
+    fn new(guest_sign_ins: u32) -> Self {
         let minute = Duration::from_secs(60);
         let backoff = Duration::from_secs(15 * 60);
         LoginLimits {
             per_ip: Limiter::new(20, minute, 10, backoff, 8192),
             per_account: Limiter::new(8, minute, 5, backoff, 8192),
-            guests: Limiter::new(10, Duration::from_secs(600), 0, minute, 8192),
+            guests: Limiter::new(guest_sign_ins, Duration::from_secs(600), 0, minute, 8192),
         }
     }
 
@@ -277,6 +277,7 @@ impl Runtime {
         eprintln!("{}", config.egress_summary());
         let (session_cookie, oidc_cookie) =
             auth::cookie_names(config.public_origin.scheme() == "https");
+        let login_limits = LoginLimits::new(config.guest_sign_ins_per_address);
         let runtime = Arc::new(Self {
             origin: config.public_origin.origin().ascii_serialization(),
             egress: Arc::new(config.database_egress()),
@@ -286,7 +287,7 @@ impl Runtime {
             key,
             oidc,
             oidc_pending: Mutex::new(HashMap::new()),
-            login_limits: Mutex::new(LoginLimits::new()),
+            login_limits: Mutex::new(login_limits),
             login_workers: Arc::new(Semaphore::new(4)),
             draining: AtomicBool::new(false),
             sessions: Mutex::new(HashMap::new()),

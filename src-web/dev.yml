@@ -6,6 +6,9 @@ workspaceKeyEnv: DATATRIP_WEB_WORKSPACE_KEY
 auth:
   anonymous: true
 
+# Local development and CI browser tests open many guest sessions from one address.
+guestSignInsPerAddress: 1000
+
 # Local development only: lets connections reach databases on this machine and private networks.
 # Hosted instances deny private, loopback and link-local destinations unless this is true.
 allowPrivateNetworks: true

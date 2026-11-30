@@ -54,6 +54,9 @@ pub struct Config {
     /// A guest session without requests for this long ends.
     #[serde(default = "guest_idle_seconds")]
     pub guest_idle_seconds: u64,
+    /// Guest sign-ins allowed per client address in a 10-minute window.
+    #[serde(default = "guest_sign_ins_per_address")]
+    pub guest_sign_ins_per_address: u32,
     /// Memory all SQLite connections of the process may use together (MiB).
     #[serde(default = "sqlite_memory_mib")]
     pub sqlite_memory_mib: u64,
@@ -77,6 +80,9 @@ fn guest_session_seconds() -> u64 {
 }
 fn guest_idle_seconds() -> u64 {
     15 * 60
+}
+fn guest_sign_ins_per_address() -> u32 {
+    10
 }
 fn sqlite_memory_mib() -> u64 {
     512
@@ -275,6 +281,7 @@ impl Config {
             || config.guest_max_sessions > config.max_sessions
             || !(16..=65_536).contains(&config.max_connections)
             || !(64..=1_048_576).contains(&config.sqlite_memory_mib)
+            || !(1..=10_000).contains(&config.guest_sign_ins_per_address)
         {
             bail!("Invalid session, connection or SQLite memory limits");
         }
