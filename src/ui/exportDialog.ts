@@ -1,5 +1,6 @@
 // Export dialog: format + options on the left, live preview on the right, Copy / Save in the footer.
 import { preferences, save } from "../platform";
+import { displayPath } from "../webClient";
 import { api } from "../api";
 import type { Cell, Driver, ExportOptions, ExportTextFormat } from "../types";
 import { clear, copyText, errMsg, h, icon } from "./dom";
@@ -298,7 +299,7 @@ export function openExportDialog(p: ExportDialogParams): void {
         await api.writeTextFile(path, formatRows(d.columns, d.rows, options(), p.driver));
         n = d.rows.length;
       }
-      toast(`Exported ${n.toLocaleString()} row${n === 1 ? "" : "s"} to ${path}`, "ok");
+      toast(`Exported ${n.toLocaleString()} row${n === 1 ? "" : "s"} to ${displayPath(path)}`, "ok");
       close();
     } catch (e) {
       toast(`Export failed: ${errMsg(e)}`, "error");

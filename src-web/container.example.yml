@@ -1,3 +1,6 @@
+# EXAMPLE ONLY: guest (anonymous) access is enabled and every visitor gets a workspace.
+# Do not deploy this file as is. For real deployments configure local or OIDC accounts
+# (see WEB.md), an HTTPS publicOrigin and explicit endpoint allowlists.
 bind: 0.0.0.0:8080
 publicOrigin: http://127.0.0.1:8080
 dataDir: /data
@@ -5,5 +8,11 @@ assetsDir: /app/dist-web
 workspaceKeyEnv: DATATRIP_WEB_WORKSPACE_KEY
 auth:
   anonymous: true
+# Guests: at most 32 sessions, 1 h lifetime, ending after 15 min without requests.
+guestMaxSessions: 32
+guestSessionSeconds: 3600
+guestIdleSeconds: 900
+# Private, loopback and link-local destinations stay denied (allowPrivateNetworks: false).
+allowPrivateNetworks: false
 restrictDatabaseEndpoint: true
 restrictVaultServer: true

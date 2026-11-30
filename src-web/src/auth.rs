@@ -1,6 +1,7 @@
 use crate::{
     config::Config,
-    runtime::{BrowserSession, Owner, Runtime, WebError, WebResult},
+    net::Peer,
+    runtime::{audit, BrowserSession, Owner, Runtime, WebError, WebResult},
 };
 use anyhow::{bail, Context, Result};
 use argon2::{
@@ -8,7 +9,7 @@ use argon2::{
     Argon2, PasswordHasher, PasswordVerifier,
 };
 use axum::{
-    extract::{Query, State},
+    extract::{ConnectInfo, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
     Json,
@@ -20,16 +21,29 @@ use openidconnect::{
     PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, TokenResponse,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
+    net::IpAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
 
-pub const SESSION: &str = "datatrip_session";
-const OIDC_COOKIE: &str = "datatrip_oidc";
 const CALLBACK: &str = "/api/v1/login/oidc/callback";
 const OIDC_TIMEOUT: u64 = 300;
+/// Pending OIDC sign-ins per client address.
+const OIDC_PENDING_PER_CLIENT: usize = 8;
+
+/// (session, OIDC) cookie names. Over HTTPS the `__Host-` prefix pins them to this origin
+/// (Secure, Path=/, no Domain); loopback HTTP development cannot use the prefix.
+pub fn cookie_names(secure: bool) -> (&'static str, &'static str) {
+    if secure {
+        ("__Host-datatrip_session", "__Host-datatrip_oidc")
+    } else {
+        ("datatrip_session", "datatrip_oidc")
+    }
+}
 
 type Provider = CoreClient<
     EndpointSet,
@@ -50,6 +64,7 @@ pub struct PendingOidc {
     nonce: Nonce,
     verifier: PkceCodeVerifier,
     session: Option<Uuid>,
+    client: IpAddr,
 }
 
 pub async fn discover(config: &Config) -> Result<Option<OidcClient>> {
@@ -188,7 +203,7 @@ pub struct Entry {
 pub async fn session(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> Json<Entry> {
     Json(Entry {
         session: runtime
-            .session(cookie(&headers, SESSION))
+            .session(cookie(&headers, runtime.session_cookie))
             .await
             .as_deref()
             .map(Into::into),
@@ -205,13 +220,52 @@ pub struct Login {
     password: String,
 }
 
+fn too_many(wait: Duration) -> WebError {
+    WebError::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        &format!(
+            "Too many sign-in attempts; try again in {} seconds",
+            wait.as_secs().max(1)
+        ),
+    )
+}
+
+/// Rate-limit key of a submitted user name. Unknown names get their own bucket, so throttling does
+/// not reveal which accounts exist.
+fn account_key(username: &str) -> String {
+    hex::encode(&Sha256::digest(username.as_bytes())[..16])
+}
+
 pub async fn login(
     State(runtime): State<Arc<Runtime>>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
     headers: HeaderMap,
     Json(login): Json<Login>,
 ) -> WebResult<Response> {
     let credentials = || WebError::new(StatusCode::UNAUTHORIZED, "Invalid username or password");
     let local = runtime.config.auth.local.as_ref().ok_or_else(credentials)?;
+    let ip = runtime.client_ip(&headers, peer.0);
+    let ip_key = ip.to_string();
+    let account = account_key(&login.username);
+    {
+        let now = Instant::now();
+        let mut limits = runtime.login_limits.lock().await;
+        let allowed = limits
+            .per_ip
+            .attempt(&ip_key, now)
+            .and_then(|()| limits.per_account.attempt(&account, now));
+        if let Err(wait) = allowed {
+            audit(
+                "sign-in",
+                &[
+                    ("method", "local"),
+                    ("result", "throttled"),
+                    ("ip", &ip_key),
+                ],
+            );
+            return Err(too_many(wait));
+        }
+    }
     if login.username.len() > 128 || login.password.len() > 1024 {
         return Err(credentials());
     }
@@ -219,24 +273,6 @@ pub async fn login(
         .users
         .iter()
         .find(|user| user.username == login.username);
-    let user_key = user.map_or("", |user| user.username.as_str());
-    {
-        let now = Instant::now();
-        let mut attempts = runtime.login_attempts.lock().await;
-        let window = attempts
-            .entry(user_key.to_owned())
-            .or_insert((now + Duration::from_secs(60), 0));
-        if now >= window.0 {
-            *window = (now + Duration::from_secs(60), 0);
-        }
-        if window.1 >= 8 || attempts.values().map(|slot| u16::from(slot.1)).sum::<u16>() >= 40 {
-            return Err(WebError::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "Too many sign-in attempts; try again in a minute",
-            ));
-        }
-        attempts.get_mut(user_key).expect("window exists").1 += 1;
-    }
     let hash = user.unwrap_or(&local.users[0]).password_hash.clone();
     let password = login.password;
     let worker = runtime
@@ -259,61 +295,150 @@ pub async fn login(
     })
     .await
     .map_err(|_| WebError::internal())?;
-    let user = user.filter(|_| valid).ok_or_else(credentials)?;
+    let user = user.filter(|_| valid);
+    {
+        let now = Instant::now();
+        let mut limits = runtime.login_limits.lock().await;
+        if user.is_some() {
+            // Only the account's own backoff resets; the address keeps its failure history.
+            limits.per_account.success(&account);
+        } else {
+            limits.per_ip.failure(&ip_key, now);
+            limits.per_account.failure(&account, now);
+        }
+    }
+    let Some(user) = user else {
+        audit(
+            "sign-in",
+            &[("method", "local"), ("result", "failure"), ("ip", &ip_key)],
+        );
+        return Err(credentials());
+    };
     enter(
         &runtime,
         &headers,
         Owner::Local {
             id: user.id.clone(),
         },
+        ip,
     )
     .await
 }
 
-pub async fn guest(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> WebResult<Response> {
+pub async fn guest(
+    State(runtime): State<Arc<Runtime>>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+) -> WebResult<Response> {
     if !runtime.config.auth.anonymous {
         return Err(WebError::unauthorized());
     }
-    enter(&runtime, &headers, Owner::Guest { id: Uuid::new_v4() }).await
+    let ip = runtime.client_ip(&headers, peer.0);
+    let limited = runtime
+        .login_limits
+        .lock()
+        .await
+        .guests
+        .attempt(&ip.to_string(), Instant::now());
+    if let Err(wait) = limited {
+        audit(
+            "sign-in",
+            &[
+                ("method", "guest"),
+                ("result", "throttled"),
+                ("ip", &ip.to_string()),
+            ],
+        );
+        return Err(too_many(wait));
+    }
+    enter(&runtime, &headers, Owner::Guest { id: Uuid::new_v4() }, ip).await
 }
 
-async fn enter(runtime: &Runtime, headers: &HeaderMap, owner: Owner) -> WebResult<Response> {
-    let (token, session) = runtime.login(cookie(headers, SESSION), owner).await?;
+async fn enter(
+    runtime: &Runtime,
+    headers: &HeaderMap,
+    owner: Owner,
+    ip: IpAddr,
+) -> WebResult<Response> {
+    let label = owner.label();
+    let method = label.split(':').next().unwrap_or("guest").to_owned();
+    let (token, session) = match runtime
+        .login(cookie(headers, runtime.session_cookie), owner)
+        .await
+    {
+        Ok(entered) => entered,
+        Err(error) => {
+            audit(
+                "sign-in",
+                &[
+                    ("method", &method),
+                    ("result", "unavailable"),
+                    ("ip", &ip.to_string()),
+                ],
+            );
+            return Err(error);
+        }
+    };
+    audit(
+        "sign-in",
+        &[
+            ("method", &method),
+            ("result", "success"),
+            ("account", &label),
+            ("workspace", &session.workspace.id.to_string()),
+            ("ip", &ip.to_string()),
+        ],
+    );
     let mut response = Json(SessionDescription::from(&*session)).into_response();
     response.headers_mut().append(
         header::SET_COOKIE,
         set_cookie(
             runtime,
-            SESSION,
+            runtime.session_cookie,
             Some(token),
-            runtime.config.session_seconds,
+            session_lifetime(runtime, &session),
         ),
     );
     Ok(response)
 }
 
-pub async fn logout(
-    State(runtime): State<Arc<Runtime>>,
-    headers: HeaderMap,
-) -> WebResult<Response> {
-    if let Some(token) = cookie(&headers, SESSION) {
-        runtime.authorized(&headers).await?;
-        runtime.logout(token).await;
+fn session_lifetime(runtime: &Runtime, session: &BrowserSession) -> u64 {
+    if session.workspace.guest {
+        runtime.config.guest_session_seconds
+    } else {
+        runtime.config.session_seconds
     }
-    if let Some(pending) = cookie(&headers, OIDC_COOKIE) {
+}
+
+/// Always clears this browser's cookies; the server session ends only with a valid binding.
+pub async fn logout(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> Response {
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    if let Some(token) = cookie(&headers, runtime.session_cookie) {
+        match runtime.authorized(&headers).await {
+            Ok(session) => {
+                runtime.logout(token).await;
+                audit(
+                    "sign-out",
+                    &[("workspace", &session.workspace.id.to_string())],
+                );
+            }
+            Err(error) => response = error.into_response(),
+        }
+    }
+    if let Some(pending) = cookie(&headers, runtime.oidc_cookie) {
         runtime.oidc_pending.lock().await.remove(&pending);
     }
-    let mut response = StatusCode::NO_CONTENT.into_response();
-    for name in [SESSION, OIDC_COOKIE] {
+    for name in [runtime.session_cookie, runtime.oidc_cookie] {
         response
             .headers_mut()
             .append(header::SET_COOKIE, set_cookie(&runtime, name, None, 0));
     }
-    Ok(response)
+    response
 }
 
 pub async fn oidc_start(
     State(runtime): State<Arc<Runtime>>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
     headers: HeaderMap,
 ) -> WebResult<Response> {
     let client = runtime.oidc.as_ref().ok_or_else(WebError::unauthorized)?;
@@ -327,11 +452,16 @@ pub async fn oidc_start(
         )
         .set_pkce_challenge(challenge)
         .url();
+    let client = runtime.client_ip(&headers, peer.0);
     let mut pending = runtime.oidc_pending.lock().await;
-    if let Some(old) = cookie(&headers, OIDC_COOKIE) {
+    if let Some(old) = cookie(&headers, runtime.oidc_cookie) {
         pending.remove(&old);
     }
-    if pending.len() >= 256 {
+    let now = Instant::now();
+    pending.retain(|_, p| p.expires > now);
+    if pending.len() >= 256
+        || pending.values().filter(|p| p.client == client).count() >= OIDC_PENDING_PER_CLIENT
+    {
         return Err(WebError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "Too many pending sign-ins",
@@ -345,13 +475,14 @@ pub async fn oidc_start(
             csrf,
             nonce,
             verifier,
-            session: cookie(&headers, SESSION),
+            session: cookie(&headers, runtime.session_cookie),
+            client,
         },
     );
     let mut response = Json(serde_json::json!({ "url": url })).into_response();
     response.headers_mut().append(
         header::SET_COOKIE,
-        set_cookie(&runtime, OIDC_COOKIE, Some(key), OIDC_TIMEOUT),
+        set_cookie(&runtime, runtime.oidc_cookie, Some(key), OIDC_TIMEOUT),
     );
     Ok(response)
 }
@@ -368,6 +499,16 @@ pub async fn oidc_callback(
     Query(query): Query<Callback>,
 ) -> Response {
     let result = finish_oidc(&runtime, &headers, query).await;
+    if let Err(error) = &result {
+        audit(
+            "sign-in",
+            &[
+                ("method", "oidc"),
+                ("result", "failure"),
+                ("reason", &error.to_string()),
+            ],
+        );
+    }
     let mut response = Redirect::to(if result.is_ok() {
         "/"
     } else {
@@ -376,7 +517,7 @@ pub async fn oidc_callback(
     .into_response();
     response.headers_mut().append(
         header::SET_COOKIE,
-        set_cookie(&runtime, OIDC_COOKIE, None, 0),
+        set_cookie(&runtime, runtime.oidc_cookie, None, 0),
     );
     response
         .headers_mut()
@@ -386,7 +527,7 @@ pub async fn oidc_callback(
             header::SET_COOKIE,
             set_cookie(
                 &runtime,
-                SESSION,
+                runtime.session_cookie,
                 Some(token),
                 runtime.config.session_seconds,
             ),
@@ -397,7 +538,7 @@ pub async fn oidc_callback(
 
 async fn finish_oidc(runtime: &Runtime, headers: &HeaderMap, query: Callback) -> Result<Uuid> {
     let client = runtime.oidc.as_ref().context("OIDC disabled")?;
-    let key = cookie(headers, OIDC_COOKIE).context("Missing login cookie")?;
+    let key = cookie(headers, runtime.oidc_cookie).context("Missing login cookie")?;
     let pending = runtime
         .oidc_pending
         .lock()
@@ -405,7 +546,7 @@ async fn finish_oidc(runtime: &Runtime, headers: &HeaderMap, query: Callback) ->
         .remove(&key)
         .context("No pending login")?;
     if pending.expires < Instant::now()
-        || pending.session != cookie(headers, SESSION)
+        || pending.session != cookie(headers, runtime.session_cookie)
         || query.state.as_ref() != Some(pending.csrf.secret())
     {
         bail!("Invalid login state");
@@ -429,13 +570,55 @@ async fn finish_oidc(runtime: &Runtime, headers: &HeaderMap, query: Callback) ->
             bail!("Invalid access token binding");
         }
     }
+    let subject = claims.subject().as_str().to_owned();
+    // The signature was verified above; read the claims the allow rules need from the payload.
+    let payload: Value = crate::policy::jwt_payload(&id.to_string())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .context("Unreadable identity token")?;
+    let oidc = runtime.config.auth.oidc.as_ref().context("OIDC disabled")?;
+    let email = payload.get("email").and_then(Value::as_str);
+    let email_verified = match payload.get("email_verified") {
+        Some(Value::Bool(verified)) => *verified,
+        Some(Value::String(verified)) => verified == "true",
+        _ => false,
+    };
+    let claim = if oidc.groups_claim.starts_with('/') {
+        payload.pointer(&oidc.groups_claim)
+    } else {
+        payload.get(&oidc.groups_claim)
+    };
+    let groups: Vec<String> = match claim {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        Some(Value::String(group)) => vec![group.clone()],
+        _ => Vec::new(),
+    };
+    if !oidc
+        .rules()
+        .allows(&subject, email, email_verified, &groups)
+    {
+        bail!("account not allowed");
+    }
     let owner = Owner::Oidc {
         issuer: claims.issuer().as_str().to_owned(),
-        subject: claims.subject().as_str().to_owned(),
+        subject,
     };
-    let (token, _) = runtime
+    let label = owner.label();
+    let (token, session) = runtime
         .login(pending.session, owner)
         .await
         .map_err(|_| anyhow::anyhow!("Workspace unavailable"))?;
+    audit(
+        "sign-in",
+        &[
+            ("method", "oidc"),
+            ("result", "success"),
+            ("account", &label),
+            ("workspace", &session.workspace.id.to_string()),
+        ],
+    );
     Ok(token)
 }

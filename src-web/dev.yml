@@ -6,15 +6,16 @@ workspaceKeyEnv: DATATRIP_WEB_WORKSPACE_KEY
 auth:
   anonymous: true
 
+# Local development only: lets connections reach databases on this machine and private networks.
+# Hosted instances deny private, loopback and link-local destinations unless this is true.
+allowPrivateNetworks: true
+
 # Set to true to allow only the numeric IP:port pairs listed below.
-# When false (the default), the list is optional and connections can use DNS hostnames.
+# When false (the default), the list is optional and connections can use DNS hostnames;
+# listed endpoints are always allowed.
 restrictDatabaseEndpoint: false
 #databaseEndpoints:
 #  - 127.0.0.1:55432
-#  - 172.25.1.75:5432
-#  - 172.25.1.75:5433
-#  - 172.25.1.75:5434
-#  - 172.25.1.35:5432
 
 # Set to true to allow only the Vault base URLs listed below.
 restrictVaultServer: false

@@ -6,7 +6,7 @@ import { confirmDialog } from "./confirm";
 import { clear, errMsg, h } from "./dom";
 import { HISTORY_CHANGED } from "./history";
 import { toast } from "./toast";
-import { ACTIONS, PRESETS, PRESET_LABELS, bindingOf, conflictFor, eventToBinding, formatBinding, setBinding } from "./keymap";
+import { ACTIONS, PRESET_LABELS, bindingOf, conflictFor, eventToBinding, formatBinding, presetBinding, setBinding } from "./keymap";
 import type { ActionId } from "./keymap";
 import { FONT_LABELS, FONT_STACKS, HIBERNATE_ROWS, IDLE_MINUTES, defaultSettings, effectiveTokenColors, getSettings, lineHeightPx, onSettingsChange, updateSettings } from "./settings";
 import type { AppSettings, EditorFont, IdleMinutes, KeymapPreset, LineHeight, PageSize } from "./settings";
@@ -526,7 +526,7 @@ class SettingsWindow {
         const dup = b ? conflictFor(a.id, b) : null;
         row.classList.toggle("conflict", dup !== null);
         const dupName = dup ? ACTIONS.find((x) => x.id === dup)?.name : "";
-        btn.title = dup ? `Also used by “${dupName}”` : PRESETS[S().keymap.preset][a.id] === b ? "" : "Default: " + (formatBinding(PRESETS[S().keymap.preset][a.id]) || "none");
+        btn.title = dup ? `Also used by “${dupName}”` : presetBinding(S().keymap.preset, a.id) === b ? "" : "Default: " + (formatBinding(presetBinding(S().keymap.preset, a.id)) || "none");
       });
       return row;
     });

@@ -1,5 +1,7 @@
 # DataTrip web
 
+> **Status: preview — do not expose to untrusted users until the v0.18 hosted hardening has passed its integration runs (CI build, `scripts/test-web-*.mjs` against live services) and an external review.** v0.18 adds default-deny egress to internal networks, single-connection SSH forwards, SQLite memory/time/size limits, per-address sign-in throttling, a separate guest pool, OIDC account allow rules and download tickets (see [Hosted hardening](#hosted-hardening)). Read-only mode remains a heuristic and history/settings are not encrypted at rest; see [Known limits](#known-limits).
+
 The headless build is a **hosted preview**. The paired workstation companion is not implemented; laptop-only network access, CLI sign-ins and native workstation file workflows therefore still require desktop. See [validation status](#validation-status) before using the web mode with real data.
 
 ## Launch
@@ -56,7 +58,7 @@ src-web/target/release/datatrip-web hash-password
 
 Replace `passwordHash` and restart. Browser sessions are process-local; every restart invalidates them. Keep the user's `id` the same to preserve the workspace on username/password changes. Removing an account revokes its login but does not delete its workspace. OIDC identities use the verified issuer and subject.
 
-Connection and profile passwords, tokens, and API keys are stored encrypted. Uploaded certificates and private-key files are workspace files and rely on volume encryption for at-rest protection.
+Connection and profile passwords, tokens, and API keys are stored encrypted. Query history, settings, workspace layout, uploaded files (including certificates and private-key files) and SQLite databases are **not** encrypted by DataTrip; they rely on volume encryption for at-rest protection.
 
 Login-required example:
 
@@ -71,6 +73,7 @@ auth:
     issuer: https://login.example.org/
     clientId: datatrip
     clientSecretEnv: DATATRIP_OIDC_CLIENT_SECRET
+    allowedEmailDomains: [example.org]
   local:
     users:
       - id: operator-1
@@ -82,19 +85,44 @@ databaseEndpoints:
 restrictVaultServer: true
 vaultServers:
   - "https://vault.example.org:8200"
+trustedProxies: [10.0.0.0/8]
 ```
 
-Omit `local` or `oidc` for a single sign-in method. Register `https://datatrip.example.org/api/v1/login/oidc/callback` with the instance identity provider. OIDC discovery failure prevents startup, even with other configured modes. For mixed mode add `anonymous: true` under `auth`. For guest-only mode use `auth: { anonymous: true }`; expired guests are removed. With the key omitted, anonymous access is disabled.
+Omit `local` or `oidc` for a single sign-in method. Register `https://datatrip.example.org/api/v1/login/oidc/callback` with the instance identity provider. OIDC discovery failure prevents startup, even with other configured modes. OIDC also needs at least one allow rule, otherwise startup fails: `allowedSubjects` (exact `sub` values), `allowedEmailDomains` (the ID token must carry `email_verified: true`), `allowedGroups` (read from the claim named by `groupsClaim`, default `groups`; a value starting with `/` is a JSON pointer into the ID token), or an explicit `allowAnyIssuerUser: true`. An account passes when any rule matches. For mixed mode add `anonymous: true` under `auth`. For guest-only mode use `auth: { anonymous: true }`; expired guests are removed. With the key omitted, anonymous access is disabled.
 
-`restrictDatabaseEndpoint` defaults to `false`, so you can omit `databaseEndpoints` and use a DNS hostname or IP address in the connection form. Set it to `true` to enforce the optional `databaseEndpoints` allowlist. Entries are exact numeric IP:port pairs, including Redis Sentinel endpoints and their advertised nodes. When restriction is enabled, an omitted or empty list denies all network database connections. SQLite uses workspace file IDs in either mode.
+### Outbound network policy
 
-`restrictVaultServer` defaults to `false`, so `vaultServers` can be omitted. Set it to `true` to enforce the list of Vault HTTP or HTTPS base URLs. With restriction enabled, an omitted or empty list denies all Vault servers. Both modes require a workspace token (Keychain or OIDC). The hosted Vault OIDC callback is `/api/v1/vault-oidc/callback` over HTTPS; workstation token files and environment credentials are desktop-only.
+Hosted instances refuse internal destinations by default. After DNS resolution every address of a database host, Redis node (including the master and replicas that sentinels advertise), Kafka bootstrap server and advertised broker, and Vault server is checked; loopback, unspecified, private (RFC 1918), shared/CGNAT `100.64.0.0/10`, link-local (including `169.254.169.254` and `fd00:ec2::254`), unique-local `fc00::/7`, multicast, broadcast/reserved, documentation ranges and IPv4-mapped/compatible, NAT64 and 6to4 forms of those are refused. The driver then connects to the checked address, so a DNS answer cannot change between check and connect. When TLS verifies the server name (PostgreSQL `verify-full`, MySQL `verify-full`/`verify-identity`, SQL Server `require` without trusting the certificate, Redis TLS) the name is kept for verification; an internal service would then also need a certificate for that name.
 
-`sshEndpoints` independently restricts SSH profiles; configure the bastion to restrict forwarded destinations. `openaiUrl` and `ollamaUrl` take a single approved base URL each. Use browser uploads for credentials that are files. Hosted AI never invokes the workstation CLI. Restrict database users' privileges at the database; UI prompts and session read-only settings are safeguards and cannot replace database grants.
+- `allowPrivateNetworks` (default `false`) lifts the internal-address rule for the whole instance. Use it only for single-tenant deployments.
+- Entries in `databaseEndpoints` are always allowed, even when they are internal. `restrictDatabaseEndpoint: true` (default `false`) additionally refuses everything that is not listed; entries are exact numeric IP:port pairs, including Redis Sentinel endpoints and their advertised nodes, and an omitted or empty list then denies all network database connections. SQLite uses workspace file IDs in either mode.
+- `vaultServers` lists trusted Vault base URLs; listed servers may be internal. `restrictVaultServer: true` (default `false`) refuses unlisted servers. Unlisted servers are resolved through the policy (also for IP-literal URLs); hosted Vault requests do not follow redirects. Both modes require a workspace token (Keychain or OIDC). Hosted secret paths must be plain `/`-separated segments (no empty, `.` or `..` segments, `?`, `#`, `%` or `\`), and a missing key is reported without listing the secret's other keys. The hosted Vault OIDC callback is `/api/v1/vault-oidc/callback` over HTTPS; workstation token files and environment credentials are desktop-only.
+- `sshEndpoints` is a mandatory allowlist for SSH servers (numeric IP:port). The database host behind a tunnel is resolved by the bastion, so configure the bastion to restrict forwarded destinations.
+- `openaiUrl` and `ollamaUrl` take a single operator-approved base URL each; users cannot choose AI endpoints. Hosted AI never invokes the workstation CLI.
+- `kafkaNetworkPolicy` defaults to `false` and keeps Kafka disabled. librdkafka connects to the brokers a cluster advertises before DataTrip can inspect them; DataTrip checks the bootstrap servers before and every advertised broker after connecting and closes the connection when one is internal, but only a deployment egress filter can stop the first connection attempt. Only enable it when deployment egress filtering is in place for **all** broker addresses. When `restrictDatabaseEndpoint` is enabled, list the Kafka bootstrap endpoints in `databaseEndpoints` as well.
 
-`kafkaNetworkPolicy` defaults to `false`. Only enable it when deployment egress filtering is in place for **all** broker addresses. When `restrictDatabaseEndpoint` is enabled, list the Kafka bootstrap endpoints in `databaseEndpoints` as well. librdkafka follows broker advertisements, so an initial-address allowlist alone does not constrain discovery. Apply default-deny egress for the runtime, including DNS, OIDC, Vault, AI, SSH and the allowed database destinations. Use trusted database servers and provider endpoints.
+The server prints one `DataTrip web egress policy: …` line at startup. Still apply default-deny egress for the runtime at the deployment level, including DNS, OIDC, Vault, AI, SSH and the allowed database destinations, and use trusted database servers and provider endpoints.
 
-Set `readOnly: true` to force read-only connections for the entire hosted instance. Provision database roles with matching grants, especially for stored functions or routines whose side effects cannot be inferred from a query.
+Use browser uploads for credentials that are files. Restrict database users' privileges at the database; UI prompts and session read-only settings are safeguards and cannot replace database grants.
+
+Set `readOnly: true` to force read-only connections for the entire hosted instance. Hosted read-only mode is a **heuristic**: statements are classified from their text (PostgreSQL/MySQL/SQL Server) or with SQLite's `query_only`, and stored functions, procedures, triggers or extensions invoked by an apparently read-only statement can still write. Provision database roles with matching grants; that is the only reliable control.
+
+### Sessions and sign-in limits
+
+| Key | Default | Meaning |
+| --- | ---: | --- |
+| `sessionSeconds` | 28800 | Lifetime of a named browser session. |
+| `maxSessions` | 256 | Browser sessions across all users. When full, a named sign-in ends the least recently used guest session; guests are refused. |
+| `guestMaxSessions` | 32 | Guest sessions (part of `maxSessions`). |
+| `guestSessionSeconds` | 3600 | Lifetime of a guest session. |
+| `guestIdleSeconds` | 900 | A guest session without requests for this long ends. |
+| `trustedProxies` | `[]` | IPs/CIDRs of reverse proxies whose `X-Forwarded-For` names the client. Empty: the socket peer address is the client. |
+| `maxConnections` | 1024 | Concurrent HTTP connections; further connections wait to be accepted. |
+| `sqliteMemoryMib` | 512 | Memory all SQLite connections of the process may allocate together. |
+
+Each workspace keeps at most four browser sessions; a fresh sign-in ends the oldest one. Local sign-in is throttled per client address (20 attempts per minute, exponential backoff after 10 failures) and per submitted user name (8 per minute, backoff after 5 failures; unknown names are throttled like real ones). Guest sign-in allows 10 per client address per 10 minutes, and each client address may have 8 pending OIDC sign-ins. Behind an ingress, set `trustedProxies` so that limits apply per real client instead of per ingress address.
+
+Cookies use the `__Host-` prefix with `Secure; HttpOnly; SameSite=Lax` when `publicOrigin` is HTTPS (plain names on loopback HTTP development). Logout always clears the browser's cookies. File downloads use a single-use ticket valid for 60 seconds instead of putting the session binding in the URL.
 
 ## OCI image and Kubernetes contract
 
@@ -109,14 +137,36 @@ docker run --name datatrip-web --read-only --tmpfs /tmp \
   -e DATATRIP_WEB_WORKSPACE_KEY datatrip-web:local
 ```
 
-Here “32 hex-encoded bytes” means **64 hex characters**; generate the value with `openssl rand -hex 32`. The example config is for local guest smoke tests.
+Here “32 hex-encoded bytes” means **64 hex characters**; generate the value with `openssl rand -hex 32`. The example config is for local guest smoke tests only: it enables guest access and must not be deployed as is.
 
 - Use one replica. Use `Recreate` or another rollout strategy that releases the old mount before the new process starts. The web process locks its own data directory.
 - Run as UID/GID `10001` with read-only root files, a writable persistent `/data` volume and separate writable `/tmp`. Mount the config read-only and inject the workspace key and any OIDC client secret through the deployment secret mechanism.
 - Terminate TLS at the ingress; configure the external HTTPS `publicOrigin`. Keep `/api/v1` and application assets same-origin. Disable proxy buffering for SSE and use upload limits consistent with the server. The image binds `8080` with the sample config; point probes to the configured internal port and set `DATATRIP_PROBE_PORT` when changing it.
 - Probe `/livez` and `/readyz` independently. Readiness becomes unavailable during drain; customer database failures are application errors. Allow `drainSeconds` (default 15) plus runtime cleanup and ingress propagation in the termination grace period.
-- Size memory, CPU and disk for the concurrent workload. The server limits database connections to 16 per browser session, regular jobs to eight per session, and long-running jobs to two per session; it closes idle connections after `idleSeconds` (default 900). Uploads are capped at 128 MiB per file, 512 MiB of file payloads per workspace. Provision additional room for SQLite growth, settings, history, temporary file writes and concurrent workspaces.
+- The server reads each request head within 15 seconds and closes HTTP/1.1 connections idle for 120 seconds. Operation and upload bodies are read only after the session is authorized (operations up to 10 MiB, other JSON requests up to 256 KiB). The ingress should still apply its own connection and request-rate limits.
+- `datatrip-web healthcheck --config <path>` probes `/readyz` on the configured bind address (loopback of the same family when bound to `0.0.0.0`/`::`). Without `--config` it uses `DATATRIP_PROBE_ADDR`, else `127.0.0.1:$DATATRIP_PROBE_PORT`.
+- Size memory, CPU and disk for the concurrent workload. The server limits database connections to 16 per browser session, regular jobs to eight per session, and long-running jobs to two per session; it closes idle connections after `idleSeconds` (default 900). Uploads are capped at 128 MiB per file, 512 MiB of file payloads per workspace and 16 SQLite databases per workspace. A workspace SQLite database may grow to the remaining quota (journal and WAL files count) when it is opened; several databases opened at the same time can each use that remainder, so the quota is approximate. Hosted SQLite statements stop after 60 seconds or on Cancel, the in-memory temp database is limited to 64 MiB, ATTACH is disabled, and all SQLite connections share `sqliteMemoryMib`. Provision additional room for SQLite growth, settings, history, temporary file writes and concurrent workspaces.
 - A session/transaction belongs to the running process. After restart, sign in again, reopen the saved console and reconnect. The web adapter does not automatically replay a SQL statement after transport loss; in-flight writes can have an unknown outcome. Long jobs have a session-scoped run ID and terminal state while that session survives.
+
+## Hosted hardening
+
+v0.18 changes, all limited to the hosted runtime (the desktop app is unchanged):
+
+- **Egress**: default-deny for internal destinations as described in [Outbound network policy](#outbound-network-policy).
+- **SSH forwards**: a hosted forward listens on `127.0.0.1` but accepts only the connections its owning browser session announced: each lease acquisition (immediately before the driver connects) allows exactly one accepted connection within 20 seconds; all other local connections are closed at once. Together with the loopback refusal above, other users cannot reach a forward through DataTrip's connectors. Drivers that accept a custom stream would avoid the listener entirely, but sqlx and redis connect by address, so the listener stays.
+- **SQLite**: per-statement time limit and cancellation through SQLite's progress handler, temp database and process heap limits, no ATTACH, size limited by the remaining quota.
+- **Sign-in**: per-address and per-account throttles with backoff, separate guest pool with idle timeout, OIDC allow rules, `__Host-` cookies.
+- **Downloads**: single-use tickets.
+- **Errors and audit**: server paths are removed from error messages. Sign-in (success, failure, throttled), sign-out, session eviction and connection test/open (driver, target host and port, direct or SSH) are written to stderr as `audit event=… key=value` lines. Passwords, tokens and SQL text are never logged.
+- **HTTP**: connection cap, request-head and idle timeouts, authentication before large bodies, healthcheck on the bound address.
+
+### Known limits
+
+- Hosted read-only mode is a heuristic (see above); database grants are the control.
+- History, settings, workspace layout, uploaded files and SQLite databases are not encrypted at rest by DataTrip.
+- Kafka depends on deployment egress filtering for the first connection to advertised brokers.
+- The SQLite quota is approximate when several databases of a workspace are open at once.
+- Sign-in throttles, sessions and download tickets are process-local and reset on restart.
 
 ## Adding shared behavior
 
@@ -148,7 +198,7 @@ DATATRIP_TEST_EXPIRY=1 node scripts/test-web-auth.mjs
 
 The operation parity check establishes registration. The fixtures above exercise representative paths, not the complete per-engine matrix from the implementation plan.
 
-Baseline: commit `2bce6e310bbf8e14b471cc6ec7d36b51e7bcaab7` passed the desktop frontend build, 71 JS checks and Linux `cargo check`, and built and launched the `.deb`. The baseline Rust suite was 79/80: JSON-flattening sorted nested keys alphabetically. The port preserves the contract's original source order, and the moved core/parser suite passed 80/80. Baseline strict desktop Clippy reported nine lints; the desktop and web entry packages now pass strict Clippy (dependency lints are reported separately when Clippy is run on the core itself).
+Baseline: commit `2bce6e310bbf8e14b471cc6ec7d36b51e7bcaab7` passed the desktop frontend build, 71 JS checks and Linux `cargo check`, and built and launched the `.deb`. The baseline Rust suite was 79/80: JSON-flattening sorted nested keys alphabetically. The port preserves the contract's original source order, and the moved core/parser suite passed 80/80. Baseline strict desktop Clippy reported nine lints; the desktop and web entry packages pass strict Clippy, and CI now also runs strict Clippy on `crates/datatrip-core` and `crates/datatrip-import-format` from their own manifests (Clippy does not lint path dependencies; see CONTRACT.md v0.18).
 
 The Linux signing smoke exposed a configuration discrepancy: the updater read the compiled-in public key, but the Tauri 2 CLI bundler also requires that key in its merged updater config. Release CI now gives the same repository public key to both. The release tag, installer matrix and signing secrets retain their existing entry points.
 
@@ -163,6 +213,8 @@ node scripts/check-operation-parity.mjs
 cargo check --locked --manifest-path src-tauri/Cargo.toml
 cargo clippy --locked --manifest-path src-tauri/Cargo.toml -- -D warnings
 cargo test --manifest-path crates/datatrip-core/Cargo.toml
+cargo clippy --manifest-path crates/datatrip-core/Cargo.toml --features desktop-keychain -- -D warnings
+cargo clippy --manifest-path crates/datatrip-import-format/Cargo.toml -- -D warnings
 cargo test --manifest-path crates/datatrip-import-format/Cargo.toml
 cargo clippy --locked --manifest-path src-web/Cargo.toml -- -D warnings
 cargo build --locked --release --manifest-path src-web/Cargo.toml

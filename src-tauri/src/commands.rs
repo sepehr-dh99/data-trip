@@ -11,14 +11,14 @@ use crate::model::{
 use crate::{vault, AppState};
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
-use datatrip_core::commands as core;
+use datatrip_core::commands as shared;
 
 macro_rules! ipc {
     ($(fn $name:ident($($args:tt)*) -> $result:ty => ($($passed:tt)*);)*) => {
         $(
             #[tauri::command]
             pub async fn $name($($args)*) -> AppResult<$result> {
-                core::$name($($passed)*).await
+                shared::$name($($passed)*).await
             }
         )*
     };
@@ -273,7 +273,7 @@ pub async fn vault_oidc_login(
     let cfg = vault::config_from_profile(&profile);
     vault::token_info(&cfg, None, Some(token), false)
         .await
-        .map_err(|e| core::token_error(e, &profile.id, &profile.name))
+        .map_err(|e| shared::token_error(e, &profile.id, &profile.name))
 }
 
 const OIDC_WINDOW: &str = "vault-oidc";

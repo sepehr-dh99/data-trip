@@ -14,6 +14,11 @@ use tokio::sync::{broadcast, watch, Mutex};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+/// Finished runs are kept this long after they started (longer than the 300 s job limit) ...
+const RUN_TTL: Duration = Duration::from_secs(15 * 60);
+/// ... and only the newest of them.
+const KEEP_FINISHED: usize = 64;
+
 #[derive(Clone, Serialize)]
 #[serde(tag = "state", rename_all = "lowercase")]
 pub enum Status {
@@ -30,7 +35,8 @@ struct Progress {
 
 pub struct Runs {
     pub stop: CancellationToken,
-    entries: Mutex<HashMap<Uuid, watch::Receiver<Status>>>,
+    /// Run status by ID, with the time it started.
+    entries: Mutex<HashMap<Uuid, (watch::Receiver<Status>, std::time::Instant)>>,
     events: broadcast::Sender<Progress>,
 }
 
@@ -73,6 +79,16 @@ where
     let (sender, mut receiver) = watch::channel(Status::Running);
     {
         let mut entries = session.runs.entries.lock().await;
+        // Finished runs stay queryable for a while; forget old ones so the limit counts live runs.
+        let now = std::time::Instant::now();
+        let finished: Vec<(Uuid, std::time::Instant)> = entries
+            .iter()
+            .filter(|(_, (status, _))| !matches!(*status.borrow(), Status::Running))
+            .map(|(id, (_, started))| (*id, *started))
+            .collect();
+        for expired in crate::policy::expired_runs(&finished, now, RUN_TTL, KEEP_FINISHED) {
+            entries.remove(&expired);
+        }
         if entries.contains_key(&id) {
             return Err(WebError::new(
                 StatusCode::CONFLICT,
@@ -82,7 +98,7 @@ where
         if entries.len() >= 128
             || entries
                 .values()
-                .filter(|status| matches!(*status.borrow(), Status::Running))
+                .filter(|(status, _)| matches!(*status.borrow(), Status::Running))
                 .count()
                 >= 2
         {
@@ -91,7 +107,7 @@ where
                 "Workspace run limit reached",
             ));
         }
-        entries.insert(id, receiver.clone());
+        entries.insert(id, (receiver.clone(), now));
     }
     tokio::spawn(async move {
         let action_session = session.clone();
@@ -143,6 +159,7 @@ async fn status(
     let result = entries
         .get(&id)
         .ok_or_else(|| WebError::new(StatusCode::NOT_FOUND, "Unknown run ID"))?
+        .0
         .borrow()
         .clone();
     Ok(Json(result))

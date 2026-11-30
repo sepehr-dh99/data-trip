@@ -21,7 +21,14 @@ async function guest() {
     assert.equal(response.status, expected, `${name}: ${JSON.stringify(value)}`);
     return value;
   };
-  return { ...session, get, post, op };
+  // Downloads are navigations authorized by a single-use ticket.
+  const download = async (file, options = {}) => {
+    const ticket = await post("/files/ticket", { file });
+    if (!ticket.ok) return ticket;
+    const { ticket: id } = await ticket.json();
+    return get(`/files/${file}?ticket=${id}`, options);
+  };
+  return { ...session, get, post, op, download };
 }
 const a = await guest();
 const b = await guest();
@@ -105,15 +112,19 @@ try {
   }
   const file = await output("results.csv", "output");
   assert.equal(await a.op("export_query_with", { sessionId, sql: "SELECT * FROM sample ORDER BY id", path: file, options: { format: "csv" } }), 2);
-  const result = await a.get(`/files/${file}?binding=${a.binding}`);
+  const result = await a.download(file);
   assert.equal(result.status, 200);
   assert.equal(await result.text(), source);
-  assert.equal((await b.get(`/files/${file}?binding=${b.binding}`)).status, 404);
+  assert.equal((await b.download(file)).status, 404);
+  const reused = await a.post("/files/ticket", { file });
+  const { ticket } = await reused.json();
+  assert.equal((await a.get(`/files/${file}?ticket=${ticket}`)).status, 200);
+  assert.equal((await a.get(`/files/${file}?ticket=${ticket}`)).status, 401, "tickets are single-use");
   for (const format of formats.slice(1)) {
     if (!desktopExports.has(format)) continue;
     const path = await output(`results.${format}`, "output");
     assert.equal(await a.op("export_query_with", { sessionId, sql: "SELECT * FROM sample ORDER BY id", path, options: { format } }), 2);
-    assert.equal(await (await a.get(`/files/${path}?binding=${a.binding}`)).text(), desktopExports.get(format));
+    assert.equal(await (await a.download(path)).text(), desktopExports.get(format));
   }
   const sqlPath = await output("update.sql", "sql");
   const options = { stopOnError: true, singleTx: true };
@@ -128,7 +139,7 @@ try {
   if (process.env.DATATRIP_TEST_SQLITE_SNAPSHOT === "1") {
     await query("BEGIN");
     await query("INSERT INTO sample VALUES (3, 'uncommitted')");
-    const downloaded = await a.get(`/files/${filePath}?binding=${a.binding}`);
+    const downloaded = await a.download(filePath);
     assert.equal(downloaded.status, 200);
     const snapshot = Buffer.from(await downloaded.arrayBuffer());
     assert.ok(snapshot.subarray(0, 16).equals(Buffer.from("SQLite format 3\0")));
@@ -178,7 +189,7 @@ try {
           sessionId: remote.sessionId, sql: "SELECT repeat('x', 1024) AS value FROM generate_series(1, 20000)",
           path: target, options: { format: "tsv", includeHeader: false },
         }), 20_000);
-        const download = await a.get(`/files/${target}?binding=${a.binding}`, { headers: { "Accept-Encoding": "identity" } });
+        const download = await a.download(target, { headers: { "Accept-Encoding": "identity" } });
         assert.equal(download.status, 200);
         assert.equal(Number(download.headers.get("content-length")), 20_000 * row.length);
         let bytes = 0;

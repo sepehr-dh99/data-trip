@@ -623,7 +623,7 @@ WHERE customer_id = :customer_id AND created_at >= :from_date;
     topic: "console",
     title: "Explain plan",
     lead: "See how the database runs a statement: the plan tree with estimated vs actual rows, time per step and an index hint.",
-    body: `1. Put the caret in a statement and press {key:explain} (or **Explain** in the console toolbar, Console › Explain plan, ⌘K).
+    body: `1. Put the caret in a statement and press {key:explain} (or **Explain** in the console toolbar, Console › Explain plan, {key:commandPalette}).
 2. The plan replaces the results: each node with its relation / index, rows estimated → actual (×N flags a misestimate), self time or share of cost, and cost. The slowest node is marked; click a node for its details.
 3. **ANALYZE** executes the statement for real timings (PostgreSQL, MySQL 8.0.18+, SQL Server); **BUFFERS** adds I/O (PostgreSQL). A write is only analyzed after you confirm, inside BEGIN … ROLLBACK (SQL Server: BEGIN TRANSACTION … ROLLBACK TRANSACTION; in a manual transaction a savepoint).
 4. **Raw** shows the text plan; **Copy plan** copies it. A full scan with a filter on a column gets a hint and **Copy CREATE INDEX**.
@@ -669,7 +669,7 @@ WHERE customer_id = :customer_id AND created_at >= :from_date;
     topic: "connect",
     title: "Production data sources",
     lead: "Mark a data source as Production in its connection dialog: a colored bar in its consoles and confirmations before writes.",
-    body: `- Connection dialog › **Production data source**: pick a color. The explorer shows a PROD tag, ⌘K results too, and its consoles a thin **PRODUCTION · name** bar.
+    body: `- Connection dialog › **Production data source**: pick a color. The explorer shows a PROD tag, {key:commandPalette} results too, and its consoles a thin **PRODUCTION · name** bar.
 - **Confirm before writes** (on by default): INSERT, UPDATE, DELETE, MERGE and DDL first show the statement kind, table, WHERE filter and estimated rows (PostgreSQL / MySQL planner estimate). UPDATE / DELETE without WHERE get a warning.
 - **Type the data source name for DROP / TRUNCATE** (on by default): an extra step for statements that remove whole tables or all rows.
 - Plain SELECTs run as usual. On production sources this confirmation replaces "Confirm risky statements" (you're never asked twice).

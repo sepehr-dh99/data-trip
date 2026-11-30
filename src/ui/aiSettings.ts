@@ -94,7 +94,7 @@ export function buildAiSettings(kit: SettingsKit): SettingsItem[] {
   const model = kit.textField("Model", () => S().ai.model, (v) => updateSettings((s) => (s.ai.model = v)), true, 240);
   const picker = modelPicker(model, () => {
     const p = S().ai.provider;
-    return { provider: p, baseUrl: p === "openai" && S().ai.baseUrl ? S().ai.baseUrl : null };
+    return { provider: p, baseUrl: isDesktop() && p === "openai" && S().ai.baseUrl ? S().ai.baseUrl : null };
   });
   kit.onSync(() => {
     const p = S().ai.provider;

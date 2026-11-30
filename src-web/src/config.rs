@@ -29,17 +29,63 @@ pub struct Config {
     pub ssh_endpoints: Vec<SocketAddr>,
     pub openai_url: Option<Url>,
     pub ollama_url: Option<Url>,
+    /// Opt-in: let users connect to private, loopback and link-local addresses (default deny).
+    #[serde(default)]
+    pub allow_private_networks: bool,
+    /// Proxies (IP or CIDR) whose `X-Forwarded-For` header names the client. Default: none.
+    #[serde(default)]
+    trusted_proxies: Vec<String>,
+    #[serde(skip)]
+    pub trusted_proxy_nets: Vec<crate::policy::Cidr>,
     #[serde(default = "session_seconds")]
     pub session_seconds: u64,
     #[serde(default = "idle_seconds")]
     pub idle_seconds: u64,
     #[serde(default = "drain_seconds")]
     pub drain_seconds: u64,
+    /// Browser sessions across all users.
+    #[serde(default = "max_sessions")]
+    pub max_sessions: usize,
+    /// Guest browser sessions (part of `max_sessions`).
+    #[serde(default = "guest_max_sessions")]
+    pub guest_max_sessions: usize,
+    #[serde(default = "guest_session_seconds")]
+    pub guest_session_seconds: u64,
+    /// A guest session without requests for this long ends.
+    #[serde(default = "guest_idle_seconds")]
+    pub guest_idle_seconds: u64,
+    /// Memory all SQLite connections of the process may use together (MiB).
+    #[serde(default = "sqlite_memory_mib")]
+    pub sqlite_memory_mib: u64,
+    /// Concurrent HTTP connections; further connections wait to be accepted.
+    #[serde(default = "max_connections")]
+    pub max_connections: usize,
     pub workspace_key_env: String,
 }
 
 fn session_seconds() -> u64 {
     8 * 60 * 60
+}
+fn max_sessions() -> usize {
+    256
+}
+fn guest_max_sessions() -> usize {
+    32
+}
+fn guest_session_seconds() -> u64 {
+    60 * 60
+}
+fn guest_idle_seconds() -> u64 {
+    15 * 60
+}
+fn sqlite_memory_mib() -> u64 {
+    512
+}
+fn max_connections() -> usize {
+    1024
+}
+fn groups_claim() -> String {
+    "groups".into()
 }
 fn drain_seconds() -> u64 {
     15
@@ -87,6 +133,35 @@ pub struct Oidc {
     pub issuer: String,
     pub client_id: String,
     pub client_secret_env: Option<String>,
+    /// Exact `sub` values that may sign in.
+    #[serde(default)]
+    pub allowed_subjects: Vec<String>,
+    /// E-mail domains that may sign in; the ID token must carry `email_verified: true`.
+    #[serde(default)]
+    pub allowed_email_domains: Vec<String>,
+    /// Group names (from `groupsClaim`) that may sign in.
+    #[serde(default)]
+    pub allowed_groups: Vec<String>,
+    #[serde(default = "groups_claim")]
+    pub groups_claim: String,
+    /// Explicitly let every account of the issuer sign in.
+    #[serde(default)]
+    pub allow_any_issuer_user: bool,
+}
+
+impl Oidc {
+    pub fn rules(&self) -> crate::policy::OidcRules {
+        crate::policy::OidcRules {
+            any: self.allow_any_issuer_user,
+            subjects: self.allowed_subjects.clone(),
+            email_domains: self
+                .allowed_email_domains
+                .iter()
+                .map(|domain| domain.trim().trim_start_matches('@').to_ascii_lowercase())
+                .collect(),
+            groups: self.allowed_groups.clone(),
+        }
+    }
 }
 
 impl Config {
@@ -98,6 +173,68 @@ impl Config {
     pub fn restricted_vault_servers(&self) -> Option<&[Url]> {
         self.restrict_vault_server
             .then_some(self.vault_servers.as_slice())
+    }
+
+    /// Database, Redis Sentinel and Kafka destinations: listed endpoints always pass; with
+    /// `restrictDatabaseEndpoint` only they do; otherwise internal addresses need `allowPrivateNetworks`.
+    pub fn database_egress(&self) -> datatrip_core::egress::EgressPolicy {
+        datatrip_core::egress::EgressPolicy {
+            allowed: self.database_endpoints.clone(),
+            restrict: self.restrict_database_endpoint,
+            allow_private: self.allow_private_networks,
+        }
+    }
+
+    /// Vault servers outside `vaultServers` (listed servers are trusted).
+    pub fn vault_egress(&self) -> datatrip_core::egress::EgressPolicy {
+        datatrip_core::egress::EgressPolicy {
+            allowed: Vec::new(),
+            restrict: false,
+            allow_private: self.allow_private_networks,
+        }
+    }
+
+    pub fn listed_vault_servers(&self) -> &[Url] {
+        &self.vault_servers
+    }
+
+    /// One startup line describing outbound network policy.
+    pub fn egress_summary(&self) -> String {
+        let database = if self.restrict_database_endpoint {
+            format!(
+                "databases: only {} listed endpoint(s)",
+                self.database_endpoints.len()
+            )
+        } else if self.allow_private_networks {
+            format!(
+                "databases: any address including private networks (allowPrivateNetworks), {} listed endpoint(s)",
+                self.database_endpoints.len()
+            )
+        } else {
+            format!(
+                "databases: public addresses plus {} listed endpoint(s); private, loopback and link-local denied",
+                self.database_endpoints.len()
+            )
+        };
+        let vault = if self.restrict_vault_server {
+            format!("Vault: only {} listed server(s)", self.vault_servers.len())
+        } else if self.allow_private_networks {
+            "Vault: any server".to_owned()
+        } else {
+            format!(
+                "Vault: {} listed server(s) plus public addresses",
+                self.vault_servers.len()
+            )
+        };
+        format!(
+            "DataTrip web egress policy: {database}; {vault}; SSH: {} listed endpoint(s) only; Kafka: {}; AI: configured URLs only",
+            self.ssh_endpoints.len(),
+            if self.kafka_network_policy {
+                "enabled (deployment egress filter required)"
+            } else {
+                "disabled"
+            }
+        )
     }
 
     pub fn load(path: &str) -> Result<(Self, [u8; 32])> {
@@ -129,8 +266,33 @@ impl Config {
         if !(30..=86_400).contains(&config.session_seconds)
             || !(30..=3600).contains(&config.idle_seconds)
             || !(1..=60).contains(&config.drain_seconds)
+            || !(30..=86_400).contains(&config.guest_session_seconds)
+            || !(30..=86_400).contains(&config.guest_idle_seconds)
         {
             bail!("Invalid session or drain lifetime");
+        }
+        if !(1..=4096).contains(&config.max_sessions)
+            || config.guest_max_sessions > config.max_sessions
+            || !(16..=65_536).contains(&config.max_connections)
+            || !(64..=1_048_576).contains(&config.sqlite_memory_mib)
+        {
+            bail!("Invalid session, connection or SQLite memory limits");
+        }
+        config.trusted_proxy_nets = config
+            .trusted_proxies
+            .iter()
+            .map(|entry| crate::policy::Cidr::parse(entry))
+            .collect::<Option<Vec<_>>>()
+            .context("trustedProxies entries must be IP addresses or CIDR networks")?;
+        if let Some(oidc) = &config.auth.oidc {
+            if oidc.rules().is_empty() {
+                bail!(
+                    "OIDC needs allowedSubjects, allowedEmailDomains or allowedGroups, or an explicit allowAnyIssuerUser: true"
+                );
+            }
+            if oidc.groups_claim.trim().is_empty() {
+                bail!("OIDC groupsClaim must not be empty");
+            }
         }
         if !config.auth.anonymous && config.auth.local.is_none() && config.auth.oidc.is_none() {
             bail!("Enable at least one authentication method");

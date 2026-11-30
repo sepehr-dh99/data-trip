@@ -67,9 +67,20 @@ jobs:
       - name: Shared operation registration
         run: node scripts/check-operation-parity.mjs
 
-      - name: cargo clippy
-        continue-on-error: true
+      # Clippy only lints the package it is run for (path dependencies are not linted), so the
+      # shared crates are linted from their own manifests. Their lockfiles are not committed
+      # (crates/*/Cargo.lock is ignored): each run is seeded from the desktop lockfile so the
+      # dependency versions match the shipped app, and shares the cached desktop target dir.
+      - name: cargo clippy (desktop)
         run: cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
+
+      - name: cargo clippy (shared crates)
+        run: |
+          cp src-tauri/Cargo.lock crates/datatrip-core/Cargo.lock
+          cp src-tauri/Cargo.lock crates/datatrip-import-format/Cargo.lock
+          cargo clippy --manifest-path crates/datatrip-core/Cargo.toml --target-dir src-tauri/target --features desktop-keychain -- -D warnings
+          cargo clippy --manifest-path crates/datatrip-core/Cargo.toml --target-dir src-tauri/target -- -D warnings
+          cargo clippy --manifest-path crates/datatrip-import-format/Cargo.toml --target-dir src-tauri/target -- -D warnings
 
   # Installers are built only when asked for: a version tag (v*, also creates the draft
   # release), a manual run (Actions › release › Run workflow), or a push whose head commit
@@ -152,20 +163,23 @@ jobs:
           KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           DATATRIP_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
         run: |
-          if [ -n "$KEY" ]; then
+          if [ -z "$KEY" ]; then
+            echo "No TAURI_SIGNING_PRIVATE_KEY secret: building without update signatures."
+          elif [ -z "$(printf '%s' "$DATATRIP_UPDATER_PUBKEY" | tr -d '[:space:]')" ]; then
+            # Same outcome as before the bundler needed the key: the installers build, the
+            # app's updater stays off, and no update bundles / latest.json are produced.
+            echo "::warning title=Updater not configured::TAURI_SIGNING_PRIVATE_KEY is set but the TAURI_UPDATER_PUBKEY repository variable is empty. Building without updater artifacts; set the variable to the matching public key to enable in-app updates."
+          else
             # The bundler reads the verification key from its merged config; the runtime
             # also receives the same key from the build environment.
             node --input-type=module <<'JS'
             import { readFileSync, writeFileSync } from "node:fs";
-            const pubkey = process.env.DATATRIP_UPDATER_PUBKEY?.trim();
-            if (!pubkey) throw new Error("TAURI_UPDATER_PUBKEY is required for signed updater artifacts");
+            const pubkey = process.env.DATATRIP_UPDATER_PUBKEY.trim();
             const config = JSON.parse(readFileSync("src-tauri/tauri.updater.conf.json", "utf8"));
             config.plugins = { updater: { pubkey } };
             writeFileSync("src-tauri/tauri.updater-ci.conf.json", JSON.stringify(config));
           JS
             echo "args=--config src-tauri/tauri.updater-ci.conf.json" >> "$GITHUB_OUTPUT"
-          else
-            echo "No TAURI_SIGNING_PRIVATE_KEY secret: building without update signatures."
           fi
 
       - name: Build and (for tags) draft release

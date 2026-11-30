@@ -29,6 +29,7 @@ docker run --detach --name "$name" --read-only --tmpfs /tmp \
 curl -fsS --retry 30 --retry-connrefused "$origin/livez"
 curl -fsS "$origin/readyz"
 docker exec "$name" datatrip-web healthcheck
+docker exec "$name" datatrip-web healthcheck --config /etc/datatrip/web.yml
 index=$(curl -fsS "$origin/")
 grep -q 'DataTrip' <<< "$index"
 test "$(docker exec "$name" id -u)" = 10001

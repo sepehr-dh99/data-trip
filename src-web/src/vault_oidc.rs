@@ -151,7 +151,7 @@ async fn callback(
 ) -> Response {
     let complete = async {
         let session = runtime
-            .session(auth::cookie(&headers, auth::SESSION))
+            .session(auth::cookie(&headers, runtime.session_cookie))
             .await?;
         let mut flow = session.vault_oidc.0.lock().await;
         let pending = flow

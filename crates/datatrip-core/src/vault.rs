@@ -144,7 +144,43 @@ fn resolve_address(cfg: &VaultConfig) -> AppResult<String> {
             "The Vault address must start with http:// or https://",
         ));
     }
+    if let Some(policy) = &cfg.egress {
+        // IP-literal hosts never reach the client's resolver.
+        crate::egress::check_url_host(policy, "Vault address", &addr)?;
+    }
     Ok(addr)
+}
+
+/// Hosted secret paths are plain segments: no empty, `.` or `..` segments, query, fragment,
+/// backslash or percent-encoding, so a path cannot address another Vault API than the one it names.
+pub fn valid_hosted_secret_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 1024
+        && path.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment != "."
+                && segment != ".."
+                && !segment
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '?' | '#' | '%' | '\\'))
+        })
+}
+
+/// `<addr>/v1/<path>` with each segment encoded by the URL parser (hosted).
+fn hosted_secret_url(addr: &str, path: &str) -> AppResult<String> {
+    if !valid_hosted_secret_path(path) {
+        return Err(AppError::new(
+            "The Vault secret path may only contain plain segments separated by /",
+        ));
+    }
+    let invalid = || AppError::new("The Vault address is not a valid URL");
+    let mut url = reqwest::Url::parse(addr).map_err(|_| invalid())?;
+    url.path_segments_mut()
+        .map_err(|_| invalid())?
+        .pop_if_empty()
+        .push("v1")
+        .extend(path.split('/'));
+    Ok(url.to_string())
 }
 
 fn normalize_path(raw: &str) -> AppResult<String> {
@@ -161,13 +197,21 @@ fn build_client(cfg: &VaultConfig) -> AppResult<reqwest::Client> {
     if cfg.hosted {
         b = b.redirect(reqwest::redirect::Policy::none()).no_proxy();
     }
+    if let Some(policy) = &cfg.egress {
+        b = b.dns_resolver(std::sync::Arc::new(crate::egress::PolicyResolver(
+            policy.clone(),
+        )));
+    }
     if let Some(p) = non_empty(&cfg.ca_cert_path) {
         let path = expand_tilde(p);
-        let bytes = std::fs::read(&path)
-            .map_err(|e| AppError::new(format!("Could not read CA certificate {}: {}", path, e)))?;
+        // Hosted CA files live in the server's workspace: never reveal their path.
+        let shown = if cfg.hosted { "file" } else { path.as_str() };
+        let bytes = std::fs::read(&path).map_err(|e| {
+            AppError::new(format!("Could not read CA certificate {}: {}", shown, e))
+        })?;
         // VERIFY: reqwest 0.12 Certificate::from_pem(&[u8]) -> Result<Certificate>
         let cert = reqwest::Certificate::from_pem(&bytes).map_err(|e| {
-            AppError::new(format!("{} is not a valid PEM certificate: {}", path, e))
+            AppError::new(format!("{} is not a valid PEM certificate: {}", shown, e))
         })?;
         b = b.add_root_certificate(cert);
     }
@@ -266,6 +310,13 @@ fn parse_secret(cfg: &VaultConfig, path: &str, body: &Value) -> AppResult<VaultS
         .filter(|s| !s.is_empty());
     let password = match values.get(pass_key).and_then(value_string) {
         Some(p) => p,
+        None if cfg.hosted => {
+            // Hosted: say only whether the requested key exists, not which keys the secret holds.
+            return Err(AppError::new(format!(
+                "The secret at {} has no \"{}\" key.",
+                path, pass_key
+            )));
+        }
         None => {
             let mut keys: Vec<&str> = values
                 .as_object()
@@ -305,7 +356,11 @@ pub fn fetch<'a>(
         let path = normalize_path(&cfg.secret_path)?;
         let token = resolve_token(cfg, keychain_token, explicit_token)?;
         let client = build_client(cfg)?;
-        let url = format!("{}/v1/{}", addr, path);
+        let url = if cfg.hosted {
+            hosted_secret_url(&addr, &path)?
+        } else {
+            format!("{}/v1/{}", addr, path)
+        };
         let mut req = client
             .get(url.as_str())
             .header("X-Vault-Token", token.as_str());
@@ -821,7 +876,7 @@ async fn accept_callback(
                 // so every connection is answered on its own task.
                 match acc {
                     Ok((stream, _)) => {
-                        tokio::spawn(handle_callback(stream, tx.clone()));
+                        crate::rt::spawn(handle_callback(stream, tx.clone()));
                     }
                     Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
                 }
@@ -936,32 +991,39 @@ pub fn oidc_login<'a>(
         let replaced = logins.cancel();
         let listener = bind_callback_port(replaced).await?;
         let cancel = logins.begin();
-        let res = oidc_flow(
-            &client,
-            &cfg,
-            &addr,
-            &mount,
-            &role,
-            listener,
-            cancel.clone(),
-            open,
-        )
-        .await;
+        let endpoint = OidcEndpoint {
+            client: &client,
+            cfg: &cfg,
+            addr: &addr,
+            mount: &mount,
+        };
+        let res = oidc_flow(endpoint, &role, listener, cancel.clone(), open).await;
         logins.finish(&cancel);
         res
     })
 }
 
+/// The Vault server and OIDC mount a desktop sign-in talks to.
+struct OidcEndpoint<'a> {
+    client: &'a reqwest::Client,
+    cfg: &'a VaultConfig,
+    addr: &'a str,
+    mount: &'a str,
+}
+
 async fn oidc_flow(
-    client: &reqwest::Client,
-    cfg: &VaultConfig,
-    addr: &str,
-    mount: &str,
+    endpoint: OidcEndpoint<'_>,
     role: &str,
     listener: TcpListener,
     cancel: Arc<Notify>,
     open: &(dyn Fn(&str) -> AppResult<()> + Send + Sync),
 ) -> AppResult<String> {
+    let OidcEndpoint {
+        client,
+        cfg,
+        addr,
+        mount,
+    } = endpoint;
     let (auth_url, nonce) =
         oidc_auth_url(client, cfg, addr, mount, role, OIDC_REDIRECT_URI).await?;
     open(&auth_url)?;
@@ -1149,5 +1211,42 @@ mod oidc_tests {
         let s = "a b/c?d=é&%";
         assert_eq!(percent_decode(&percent_encode(s)), s);
         assert_eq!(percent_decode("100%"), "100%");
+    }
+}
+
+#[cfg(test)]
+mod hosted_path_tests {
+    use super::{hosted_secret_url, valid_hosted_secret_path};
+
+    #[test]
+    fn hosted_secret_paths_are_plain_segments() {
+        assert!(valid_hosted_secret_path("secret/data/app"));
+        assert!(valid_hosted_secret_path("database/creds/read only"));
+        for bad in [
+            "",
+            "secret//app",
+            "secret/../sys/health",
+            "./secret",
+            "secret/app?list=true",
+            "secret/app#x",
+            "secret/%2e%2e/sys",
+            "secret\\..\\sys",
+            "secret/\napp",
+        ] {
+            assert!(!valid_hosted_secret_path(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn hosted_secret_urls_encode_segments() {
+        assert_eq!(
+            hosted_secret_url("https://vault.example.org:8200", "secret/data/my app").unwrap(),
+            "https://vault.example.org:8200/v1/secret/data/my%20app"
+        );
+        assert_eq!(
+            hosted_secret_url("https://vault.example.org/prefix", "kv/x").unwrap(),
+            "https://vault.example.org/prefix/v1/kv/x"
+        );
+        assert!(hosted_secret_url("https://vault.example.org", "kv/../sys").is_err());
     }
 }

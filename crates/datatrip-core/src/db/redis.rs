@@ -310,7 +310,7 @@ struct SentinelCtx<'a> {
     username: Option<String>,
     password: Option<String>,
     tunnels: Option<(&'a TunnelManager, &'a str)>,
-    allowed: Option<&'a [std::net::SocketAddr]>,
+    allowed: Option<&'a crate::egress::EgressPolicy>,
 }
 
 struct Replica {
@@ -328,29 +328,36 @@ struct Resolution {
 }
 
 /// Where to connect for `host:port`: a fresh SSH forward when the connection uses a tunnel.
+/// Hosted (`allowed` set): direct nodes, including the addresses sentinels advertise, pass the egress
+/// policy and are pinned to the checked address; tunneled nodes must be listed when the instance
+/// restricts endpoints (the bastion resolves them otherwise).
 async fn reach(
     tunnels: Option<(&TunnelManager, &str)>,
     host: &str,
     port: u16,
-    allowed: Option<&[std::net::SocketAddr]>,
+    allowed: Option<&crate::egress::EgressPolicy>,
+    tls: bool,
 ) -> AppResult<(String, u16, Option<ForwardLease>)> {
-    if let Some(allowed) = allowed {
-        let endpoint = host
-            .parse::<std::net::IpAddr>()
-            .ok()
-            .map(|ip| std::net::SocketAddr::new(ip, port));
-        if !endpoint.is_some_and(|endpoint| allowed.contains(&endpoint)) {
-            return Err(AppError::new(
-                "Redis Sentinel address is outside the instance's allowed database endpoints",
-            ));
+    let mut host = host.to_string();
+    if let Some(policy) = allowed {
+        if tunnels.is_none() {
+            host = crate::egress::pin_node(policy, &host, port, tls).await?;
+        } else if policy.restrict {
+            let endpoint =
+                crate::netpolicy::numeric_host(&host).map(|ip| std::net::SocketAddr::new(ip, port));
+            if !endpoint.is_some_and(|endpoint| policy.check(endpoint).is_ok()) {
+                return Err(AppError::new(
+                    "Redis Sentinel address is outside the instance's allowed database endpoints",
+                ));
+            }
         }
     }
     match tunnels {
         Some((tm, pid)) => {
-            let lease = tm.acquire(pid, host, port).await?;
+            let lease = tm.acquire(pid, &host, port).await?;
             Ok(("127.0.0.1".to_string(), lease.local_port(), Some(lease)))
         }
-        None => Ok((host.to_string(), port, None)),
+        None => Ok((host, port, None)),
     }
 }
 
@@ -421,7 +428,7 @@ async fn ask_sentinels(ctx: &SentinelCtx<'_>, lines: &mut Vec<String>) -> AppRes
         };
         let addr = fmt_addr(&host, port);
         // SSH problems (unknown host key, auth) abort at once so the UI can offer its fix.
-        let (h, p, _lease) = reach(ctx.tunnels, &host, port, ctx.allowed).await?;
+        let (h, p, _lease) = reach(ctx.tunnels, &host, port, ctx.allowed, ctx.tls).await?;
         let mut con = match open_node(
             node_addr(h, p, ctx.tls),
             0,
@@ -550,7 +557,7 @@ pub fn connect_sentinel<'a>(
     password: Option<&'a str>,
     sentinel_password: Option<&'a str>,
     tunnels: Option<(&'a TunnelManager, &'a str)>,
-    allowed: Option<&'a [std::net::SocketAddr]>,
+    allowed: Option<&'a crate::egress::EgressPolicy>,
 ) -> BoxFuture<'a, AppResult<Connected>> {
     Box::pin(async move {
         let fut = sentinel_connect_inner(cfg, password, sentinel_password, tunnels, allowed);
@@ -569,7 +576,7 @@ async fn sentinel_connect_inner(
     password: Option<&str>,
     sentinel_password: Option<&str>,
     tunnels: Option<(&TunnelManager, &str)>,
-    allowed: Option<&[std::net::SocketAddr]>,
+    allowed: Option<&crate::egress::EgressPolicy>,
 ) -> AppResult<Connected> {
     let opts = cfg.redis.clone().unwrap_or_default();
     let master_name = opts.master_name.trim().to_string();
@@ -649,7 +656,7 @@ async fn sentinel_connect_inner(
             }
         }
         let target_addr = fmt_addr(&target.0, target.1);
-        let (h, p, lease) = reach(tunnels, &target.0, target.1, allowed).await?;
+        let (h, p, lease) = reach(tunnels, &target.0, target.1, allowed, tls).await?;
         let tunneled = lease.is_some();
         let opened = open_node(
             node_addr(h, p, tls),

@@ -78,6 +78,7 @@ impl RowSink for Collector {
 }
 
 /// Collects every row as optional text (used for catalog queries and scalars).
+#[derive(Default)]
 pub struct TextRows {
     pub rows: Vec<Vec<Option<String>>>,
 }
@@ -112,6 +113,10 @@ pub fn value_to_opt_string(v: &Value) -> Option<String> {
 // Connection enum
 // ---------------------------------------------------------------------------
 
+// One `DbConn` per session, kept in place behind the session mutex and moved only on (re)connect, so the
+// size difference between driver variants costs nothing measurable; boxing would add an indirection to every
+// driver call site for no benefit.
+#[allow(clippy::large_enum_variant)]
 pub enum DbConn {
     Postgres(sqlx::PgConnection),
     Mysql(sqlx::MySqlConnection),
@@ -1198,7 +1203,7 @@ pub fn make_group(
     match res {
         Ok(rows) => ObjectGroup {
             label: label.to_string(),
-            items: rows.iter().filter_map(|r| f(r)).collect(),
+            items: rows.iter().filter_map(&f).collect(),
             error: None,
         },
         Err(e) => ObjectGroup {

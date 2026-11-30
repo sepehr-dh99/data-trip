@@ -11,6 +11,14 @@ const playwright = await import(process.env.PLAYWRIGHT_MODULE
 const origin = process.env.DATATRIP_TEST_ORIGIN ?? "http://127.0.0.1:8082";
 const filenames = await readdir("dist-web/assets");
 const worker = filenames.find((name) => /^webImportWorker-.*\.js$/.test(name));
+// The welcome tour opens ~1 s after first load and covers the app; close it so pointer clicks
+// in these tests reach the page. Closing it marks it done, so it doesn't come back after a reload.
+const skipTour = async (page) => {
+  const tour = page.locator(".tour-overlay");
+  try { await tour.waitFor({ state: "visible", timeout: 3000 }); } catch { return; }
+  await page.keyboard.press("Escape");
+  await tour.waitFor({ state: "detached", timeout: 5000 }).catch(() => {});
+};
 const gzip = async (names) => {
   let total = 0;
   for (const file of names) total += gzipSync(await readFile(`dist-web/assets/${file}`)).length;
@@ -118,6 +126,7 @@ for (const engine of engines) {
             return response.request().postDataJSON().sql.includes("generate_series");
           });
           let result = nextQuery();
+          await skipTour(page);
           await page.getByRole("button", { name: "Run", exact: true }).click();
           assert.equal((await (await result).json()).rows.length, 500);
           await page.locator(".grid").first().waitFor();
@@ -223,7 +232,12 @@ if (process.env.DATATRIP_TEST_DEV_ORIGIN) {
             };
             document.body.append(button);
           }, text);
-        await page.getByText("Choose import fixture").click();
+        // Click from the page itself: the welcome tour may open over the app on a timer and would
+        // intercept a pointer click (this only tests the upload fallback, not the tour).
+        await page.evaluate(() => {
+          const button = [...document.querySelectorAll("button")].find((b) => b.textContent === "Choose import fixture");
+          button.click();
+        });
         await page.locator("button[data-preview]").waitFor({ state: "attached" });
         assert.equal(await page.locator("button[data-preview]").getAttribute("data-preview"), '[["1","fallback"]]', JSON.stringify(traffic));
         assert.equal(uploadConfirmed, true);

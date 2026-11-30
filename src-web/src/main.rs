@@ -2,7 +2,9 @@ mod auth;
 mod config;
 mod files;
 mod jobs;
+mod net;
 mod operations;
+mod policy;
 mod runtime;
 mod vault_oidc;
 
@@ -32,9 +34,14 @@ fn main() -> Result<()> {
         [command, flag] if command == "hash-password" && flag == "--stdin" => {
             return auth::hash_password(true)
         }
-        [command] if command == "healthcheck" => return healthcheck(),
+        [command] if command == "healthcheck" => return healthcheck(None),
+        [command, flag, path] if command == "healthcheck" && flag == "--config" => {
+            return healthcheck(Some(path.as_str()))
+        }
         [flag, path] if flag == "--config" => path,
-        _ => bail!("Usage: datatrip-web --config <path> | hash-password [--stdin] | healthcheck"),
+        _ => bail!(
+            "Usage: datatrip-web --config <path> | hash-password [--stdin] | healthcheck [--config <path>]"
+        ),
     };
     let (config, key) = config::Config::load(config_path)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -60,7 +67,9 @@ async fn run(config: config::Config, key: [u8; 32]) -> Result<()> {
         .route("/login/oidc/callback", get(auth::oidc_callback))
         .route("/logout", post(auth::logout))
         .fallback(|| async { StatusCode::NOT_FOUND })
-        .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024))
+        // JSON bodies outside operations are small; operations and uploads read their bodies
+        // only after authorizing the request, with their own limits.
+        .layer(axum::extract::DefaultBodyLimit::max(256 * 1024))
         .layer(middleware::from_fn_with_state(runtime.clone(), api_policy));
     let app = Router::new()
         .route("/livez", get(|| async { StatusCode::OK }))
@@ -78,15 +87,19 @@ async fn run(config: config::Config, key: [u8; 32]) -> Result<()> {
         .await
         .context("Bind web listener")?;
     eprintln!("DataTrip web listening on {}", listener.local_addr()?);
+    let listener = net::LimitedListener::new(listener, runtime.config.max_connections);
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let deadline = Duration::from_secs(runtime.config.drain_seconds);
     let signal_runtime = runtime.clone();
     let mut server = tokio::spawn(async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async {
-                let _ = stopped.await;
-            })
-            .await
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<net::Peer>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = stopped.await;
+        })
+        .await
     });
     tokio::select! {
         result = &mut server => { result??; }
@@ -104,14 +117,41 @@ async fn run(config: config::Config, key: [u8; 32]) -> Result<()> {
     Ok(())
 }
 
-fn healthcheck() -> Result<()> {
+/// Probes `/readyz` on the configured bind address (loopback of the same family when bound to all
+/// interfaces). Without a readable config: `DATATRIP_PROBE_ADDR`, else 127.0.0.1:`DATATRIP_PROBE_PORT`.
+fn healthcheck(config: Option<&str>) -> Result<()> {
     use std::io::{BufRead, BufReader, Write};
-    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-    let port = std::env::var("DATATRIP_PROBE_PORT")
-        .unwrap_or_else(|_| "8080".into())
-        .parse()?;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+    #[derive(serde::Deserialize)]
+    struct Probe {
+        bind: SocketAddr,
+    }
+    let configured = config
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_yaml::from_slice::<Probe>(&bytes).ok())
+        .map(|probe| probe.bind);
+    let address = match configured {
+        Some(bind) => bind,
+        None => match std::env::var("DATATRIP_PROBE_ADDR") {
+            Ok(address) => address.parse()?,
+            Err(_) => SocketAddr::from((
+                Ipv4Addr::LOCALHOST,
+                std::env::var("DATATRIP_PROBE_PORT")
+                    .unwrap_or_else(|_| "8080".into())
+                    .parse()?,
+            )),
+        },
+    };
+    let address = match address.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, address.port()))
+        }
+        IpAddr::V6(ip) if ip.is_unspecified() => {
+            SocketAddr::from((Ipv6Addr::LOCALHOST, address.port()))
+        }
+        _ => address,
+    };
     let timeout = Duration::from_secs(2);
-    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let mut socket = TcpStream::connect_timeout(&address, timeout)?;
     socket.set_read_timeout(Some(timeout))?;
     socket.set_write_timeout(Some(timeout))?;

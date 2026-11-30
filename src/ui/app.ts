@@ -21,7 +21,7 @@ import type { TabPane } from "./tabs";
 import { TabStrip, autoName } from "./tabRail";
 import { formatBinding, matchAction, shortcutLabel } from "./keymap";
 import { listenNativeMenu, showAppMenu } from "./appMenu";
-import { getPlatform, hasNativeMenu, isDesktop, preferences } from "../platform";
+import { getPlatform, hasNativeMenu, isDesktop, preferences, setUnsavedFilesCheck } from "../platform";
 import type { AppMenuEntry, AppMenuSection, MenuCommand } from "./appMenu";
 import { isPaletteOpen, openPalette } from "./palette";
 import type { PaletteItem } from "./palette";
@@ -247,6 +247,8 @@ export class App {
       setBeforeRestart(() => this.saver.flush());
       void initUpdates();
     }
+    // Web: the browser's leave-page prompt covers consoles bound to a SQL file with unsaved changes.
+    setUnsavedFilesCheck(() => this.tabs.some((t) => t instanceof ConsolePane && t.file.dirty));
   }
 
   private inEditable(t: EventTarget | null): boolean {
@@ -303,7 +305,7 @@ export class App {
         await this.restoreWorkspace();
       } catch (error) {
         loaded = false;
-        toast(`Could not restore your workspace. Reload to try again: ${errMsg(error)}`, "error");
+        toast(`Could not restore your workspace. ${isDesktop() ? "Restart DataTrip" : "Reload"} to try again: ${errMsg(error)}`, "error");
       }
     }
     this.wsReady = loaded;
@@ -1246,7 +1248,7 @@ export class App {
     act("attachSource", "Attach source to this console…", "layers", "", "cross-source federated", !c || c.isLineBased);
     act("crossSourceGuide", "How do cross-source queries work?", "layers", "", "guide help example");
     if (isDesktop()) act("checkUpdates", "Check for updates…", "refresh", "", "update upgrade new version release");
-    else act("signOut", "Sign out", "close", "", "account logout");
+    else act("signOut", "Sign out", "x", "", "account logout");
     act("reconnect", curName ? `Reconnect ${curName}` : "Reconnect data source", "refresh", k("reconnect"), "connection", !cur);
     act("formatSql", "Format SQL", "sort", k("formatSql"), "beautify pretty", !c || c.isLineBased);
     act("explain", "Explain plan", "layers", k("explain"), "explain analyze query plan performance index slow", !c || c.isLineBased);

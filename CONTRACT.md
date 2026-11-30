@@ -1253,3 +1253,102 @@ plan), `src/help/articles.ts` (`errorArticleFor`).
   statement). Self time, misestimate flags (×N under / over), slowest node and the index hint then work as for
   PostgreSQL; without ActualElapsedms (before SQL Server 2016 SP1) the share falls back to cost. Plan header: "Actual
   plan (STATISTICS XML)".
+
+## v0.18 — post-merge fixes (desktop, clippy, CI, web client)
+
+No new commands and no wire-shape changes. Pure browser-client logic: `src/webClient.ts`
+(`node scripts/test-web-client.mjs`).
+
+### Desktop behaviour restored after the core split
+- **Import preview limits** are a parameter: `importfmt::preview::preview(…, limits: Option<PreviewLimits>)` and
+  `datatrip_core::import::import_preview(path, format, checkTypes, limits)`. Desktop (`src-tauri`) passes `None` (no
+  column / cell caps, as before the web port); the web server and the Wasm preview pass `PreviewLimits::HOSTED`
+  (4096 columns, 2 000 000 sample cells; over → "The file has too many columns / The sample has too many cells to
+  preview.").
+- **Background tasks** in the core use `datatrip_core::rt::spawn`: the current Tokio runtime when there is one, else a
+  lazily created one-worker background runtime (never panics; `None` only if no runtime can be created). Used for the
+  SSH idle close (runs from `ForwardLease::drop`, possibly outside a runtime), the SSH accept loop / bridges and the
+  Vault OIDC callback connections.
+- **Cancel** keeps the job in `running` (so `close` can still abort it after a server-side cancel and hosted job
+  accounting sees it until it ends) but remembers the job it cancelled: a second Cancel of the same job is a no-op.
+  Jobs still remove themselves from `running`; after close, operations answer "Session not found".
+- **JSON key order**: `serde_json`'s `preserve_order` is enabled by `crates/datatrip-import-format` and therefore in
+  every build (desktop, web, Wasm). The pre-split desktop build did not enable it (no `indexmap` dependency of
+  `serde_json`; the baseline import test `json_records_flatten` failed because nested keys came out sorted), so
+  import columns of JSON / NDJSON files are now in the file's key order ("first-seen order" as this contract always
+  said) instead of alphabetical inside each object. Other effects: `serde_json::Value` objects keep insertion order
+  when serialized (settings / workspace JSON, JSON cells); `Value` equality is unaffected (order-insensitive). No code
+  relies on sorted keys.
+- `src-tauri/Cargo.toml` lists only what the adapter uses (`tauri`, the two plugins, `datatrip-core`, `serde`,
+  `serde_json`, `reqwest` for the updater manifest; `tempfile` for the IPC fixture example). `rust-version` is removed
+  (it claimed 1.77, older than the locked dependencies need). `src-tauri/Cargo.lock` drops the four unused direct
+  dependencies on the next `cargo` run (they stay as transitive ones); commit that refresh before using `--locked`.
+- The adapters alias the shared modules as `shared` (`use datatrip_core::commands as shared;`), not `core`.
+
+### Clippy and CI
+- Clippy is enforced (`-D warnings`, no `continue-on-error`) for `src-tauri`, `crates/datatrip-core` (with and without
+  `desktop-keychain`), `crates/datatrip-import-format` (release workflow check job) and `src-web` (web workflow, with
+  `--locked`). Clippy lints only the package it runs for, so the shared crates are linted from their own manifests;
+  their lockfiles are not committed, so CI seeds them from `src-tauri/Cargo.lock` (release) / `src-web/Cargo.lock`
+  (web, also for the shared crates' tests) to use the shipped dependency versions.
+- Fixed lints: Kafka topic configs (`manual_flatten`), `TextRows` / `SessionRegistry` `Default`, `DbConn`
+  (`large_enum_variant`, allowed: one long-lived value per session), `make_group` (`redundant_closure`), Markdown
+  escaping (`collapsible_str_replace`), JSON array draining (`mem::take`), the `RedisValue` doc list, `BrokenOnAbort`
+  (`explicit_auto_deref`), Vault OIDC sign-in (`OidcEndpoint` groups client / config / address / mount), the preview's
+  table type (`type_complexity`).
+- Installers still build only for `v*` tags, manual runs or a head commit message containing `[build]`. Updater: with
+  `TAURI_SIGNING_PRIVATE_KEY` and `vars.TAURI_UPDATER_PUBKEY` the generated `tauri.updater-ci.conf.json` is used;
+  with the key but no public key the build prints a `::warning::` and builds without updater artifacts (as before).
+- **Operation parity gate**: `node scripts/check-operation-parity.mjs` (both workflows) fails unless every `call("…")`
+  in `src/api.ts` is registered in `src-tauri/src/lib.rs` and in `src-web/src/operations.rs`. A desktop-only command
+  must be added to the script's `desktopOnly` list instead (today: the five updater commands), and the web UI must not
+  offer it.
+
+### Web client
+- **Events**: one shared `/events` stream per page (`EventHub`), opened by the first `listen()` and closed with the
+  last unsubscribe, multiplexed by event name; dropped or refused streams reconnect with backoff (1 s, 2 s, 4 s … 30
+  s, reset once connected). `listen()` on web never rejects (it resolves once the stream is open, or at once while it
+  is down); Import data and Run SQL file also treat a failed `listen()` as "no progress events" — their final state
+  comes from the operation's POST or `GET /jobs/{id}`. No server change: `/events` already carries every event name
+  of the session (limit 4 streams per browser session = 4 pages).
+- **Browser-reserved shortcuts**: on web, preset bindings the browser keeps (`Mod-N`, `Mod-Shift-N`, `Mod-T`,
+  `Mod-Shift-T`, `Mod-W`, `Mod-Shift-W`, `Mod-Q`, `Ctrl-Tab`, `Ctrl-Shift-Tab`, `Ctrl-PageUp/PageDown`) become web
+  defaults: New console `Alt-N`, Close tab `Alt-W`, Reopen closed tab `Alt-Shift-T`, Next / Previous tab
+  `Alt-PageDown` / `Alt-PageUp` (`webBindings`). User overrides still win; Settings › Keymap "Default:" and the help
+  articles (`{key:…}`) show the platform's binding (the two hard-coded "⌘K" in articles now use `{key:commandPalette}`).
+- **Unload safety**: `save_workspace` / `save_settings` are "durable" requests: not tied to the page's abort signal,
+  sent with `keepalive` while the page's in-flight keepalive bodies stay within 64 KiB (else a regular fetch; a
+  keepalive refused by the quota is resent normally). `reload()` (sign-out, expired session, identity change, back /
+  forward cache) waits up to 3 s for in-flight durable requests before navigating. The browser's own `beforeunload`
+  prompt appears while a console bound to a SQL file has unsaved changes or an Import data / Run SQL file job runs
+  (`trackJob`, `setUnsavedFilesCheck` in `platform.ts`); not for `reload()`.
+- **Vault on web**: "Token file" and "VAULT_TOKEN env" are offered only on desktop (still shown for a profile that
+  already uses one); the token hint says "save it (encrypted) in your workspace", the connection dialog's token source
+  "Saved (encrypted)" (desktop: "Keychain"), and a new inline Vault token source defaults to it on web.
+- **Browser file permissions**: `requestPermission` is only called with transient user activation and only for user
+  actions (save, open / run, reading a file); background checks (`file_mtime`) only query. A "prompt" state off-gesture
+  throws `PERMISSION_DEFERRED: …`: a restored console keeps the workspace's text and its dot, and its baseline is read
+  on the first change check after access was granted by a save or open (no banner).
+- **Open guards**: `guardOpen(key, open)` (`src/ui/dialogs.ts`, `createOpenGuard`): a second trigger while a lazily
+  loaded dialog / tab is loading reuses the pending open — Settings, connection dialog, DataGrip import, Import data,
+  table designer (per target).
+- Palette "Sign out" uses the `x` icon. The restore-failure toast says "Restart DataTrip to try again" on desktop.
+- AI on web never sends a base URL (the server's configured endpoint is used), also for model lists.
+- **Sign-out** removes the workspace's `localStorage` keys (`dt.web.<workspace>.*`) and deletes the IndexedDB database
+  `datatrip-files-<workspace>` (waits at most 1.5 s, e.g. when another tab still holds it).
+- File chooser fallback: when the input's `cancel` event never comes, focus returning to the page resolves the pick
+  1 s later (the chosen file, or none). Toasts and file metas show the file name for web file references
+  (`<uuid>/name`, `browser-file/<uuid>/name`, `local/<uuid>/name`), never the internal ID.
+- Auto-reconnect stays desktop-only: hosted mode does not replay statements after a lost connection (the server also
+  disables its transparent retry for hosted executes, see WEB.md), and the client-side read-only classification is not
+  strict enough to make a replay safe.
+
+## v0.18 — hosted hardening
+
+Hosted runtime only; desktop commands and wire types are unchanged.
+
+- **Downloads**: `POST /api/v1/files/ticket` `{ file: "<id>/<name>" }` (binding header required) → `{ ticket: uuid }`; then navigate to `GET /api/v1/files/<id>/<name>?ticket=<uuid>` (cookie-authenticated, single use, 60 s). `?binding=` is no longer accepted. `src/webFiles.ts` requests the ticket.
+- **Cookies**: over HTTPS the cookies are `__Host-datatrip_session` / `__Host-datatrip_oidc`; loopback HTTP keeps `datatrip_session` / `datatrip_oidc`. `POST /logout` always clears both, and answers 401 (session kept) when the binding header is wrong.
+- **Errors**: hosted connects to internal addresses fail with `… is a private, loopback or link-local network address, which this instance does not allow` (or `… is outside the instance's allowed endpoints`). Sign-in throttling answers 429 `Too many sign-in attempts; try again in N seconds`. Guest pool full: 503 `Guest session limit reached; try again later`. Hosted SQLite statements over 60 s or cancelled fail with SQLite's `interrupted` error. Hosted Vault secret paths with empty/`.`/`..` segments, `?`, `#`, `%` or `\` are rejected; a missing key no longer lists the secret's keys. Server paths never appear in hosted error messages.
+- **Operations**: request bodies must be `application/json` and are read only after authorization (10 MiB limit).
+- **Configuration** (see WEB.md): `allowPrivateNetworks`, `trustedProxies`, `maxSessions`, `guestMaxSessions`, `guestSessionSeconds`, `guestIdleSeconds`, `sqliteMemoryMib`, `maxConnections`; OIDC `allowedSubjects`, `allowedEmailDomains`, `allowedGroups`, `groupsClaim`, `allowAnyIssuerUser` (one rule required).

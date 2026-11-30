@@ -3,6 +3,8 @@
 // A binding is a string such as "Mod-Shift-Enter": modifiers Mod (Cmd on macOS, Ctrl elsewhere), Ctrl, Alt, Shift,
 // Meta (literal Cmd/Win key), then the key: a letter (upper case), a digit, "Enter", "Tab", "ArrowLeft", "F5",
 // or one of . , / ; ' [ ] \ - = ` . The empty string means "unbound".
+import { isDesktop } from "../platform";
+import { webBindings } from "../webClient";
 import { getSettings, onSettingsChange, updateSettings } from "./settings";
 import type { KeymapPreset } from "./settings";
 
@@ -210,15 +212,31 @@ function matches(p: Parsed, e: KeyboardEvent): boolean {
 
 // ---- effective table
 
-export function presetBinding(preset: KeymapPreset, id: ActionId): string {
-  return PRESETS[preset][id];
+const webPresets = new Map<KeymapPreset, Table>();
+
+/**
+ * A preset as it applies on this platform. In the browser, shortcuts the browser keeps for itself (Mod-W, Mod-N,
+ * Mod-Shift-T, Ctrl-Tab …) are replaced by web defaults (Alt-W, Alt-N, Alt-Shift-T, Alt-PageDown / Alt-PageUp).
+ */
+function presetTable(preset: KeymapPreset): Table {
+  if (isDesktop()) return PRESETS[preset];
+  let t = webPresets.get(preset);
+  if (!t) {
+    t = webBindings(PRESETS[preset]);
+    webPresets.set(preset, t);
+  }
+  return t;
 }
 
-/** The binding in effect: user override, else the preset's. "" = unbound. */
+export function presetBinding(preset: KeymapPreset, id: ActionId): string {
+  return presetTable(preset)[id];
+}
+
+/** The binding in effect: user override (also on web), else the preset's for this platform. "" = unbound. */
 export function bindingOf(id: ActionId): string {
   const km = getSettings().keymap;
   const o = km.overrides[id];
-  return typeof o === "string" ? o : PRESETS[km.preset][id];
+  return typeof o === "string" ? o : presetTable(km.preset)[id];
 }
 
 let parsedCache: { id: ActionId; p: Parsed }[] | null = null;
@@ -303,7 +321,7 @@ export function codeMirrorKey(id: ActionId): string | null {
 /** Sets (binding string), unbinds ("") or resets (null) one action. */
 export function setBinding(id: ActionId, spec: string | null): void {
   updateSettings((s) => {
-    if (spec === null || spec === PRESETS[s.keymap.preset][id]) delete s.keymap.overrides[id];
+    if (spec === null || spec === presetTable(s.keymap.preset)[id]) delete s.keymap.overrides[id];
     else s.keymap.overrides[id] = spec;
   });
 }

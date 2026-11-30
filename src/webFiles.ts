@@ -55,11 +55,18 @@ export function createWebFiles(binding: string, workspaceId: string, guest: bool
 
   function download(file: string): void {
     if (!/^[0-9a-f-]{36}\//i.test(file)) return;
-    const anchor = document.createElement("a");
-    anchor.href = `/api/v1/files/${file.split("/").map(encodeURIComponent).join("/")}?binding=${encodeURIComponent(binding)}`;
-    anchor.download = file.split("/").pop() ?? "";
-    anchor.rel = "noreferrer";
-    anchor.click();
+    const path = `/api/v1/files/${file.split("/").map(encodeURIComponent).join("/")}`;
+    // A single-use ticket authorizes the navigation, so the session binding never appears in a URL.
+    // Without one the server answers with its usual error for the download.
+    void post<{ ticket: string }>("/files/ticket", { file }, binding)
+      .then(({ ticket }) => `${path}?ticket=${encodeURIComponent(ticket)}`, () => path)
+      .then((href) => {
+        const anchor = document.createElement("a");
+        anchor.href = href;
+        anchor.download = file.split("/").pop() ?? "";
+        anchor.rel = "noreferrer";
+        anchor.click();
+      });
   }
 
   const invoke: Platform["invoke"] = async <T>(name: string, supplied?: Record<string, unknown>) => {
@@ -91,7 +98,8 @@ export function createWebFiles(binding: string, workspaceId: string, guest: bool
       if (name === "sql_file_write") {
         return await handles.save(path, String(args.text), args.expectedMtimeMs as number | null, Boolean(args.bom)) as T;
       }
-      const file = await handles.file(path).catch((error) => {
+      // Change checks run in the background: they never ask for permission (see browserHandles).
+      const file = await handles.file(path, name !== "file_mtime").catch((error) => {
         if (name === "file_mtime" && error instanceof DOMException && error.name === "NotFoundError") return null;
         throw error;
       });
@@ -159,7 +167,7 @@ export function createWebFiles(binding: string, workspaceId: string, guest: bool
     return result;
   };
 
-  return { open, save, download, invoke };
+  return { open, save, download, invoke, forgetHandles: handles.forget };
 }
 
 function pickFile(options: OpenFileOptions): Promise<File | null> {
@@ -168,10 +176,26 @@ function pickFile(options: OpenFileOptions): Promise<File | null> {
     input.type = "file";
     input.accept = (options.filters ?? []).flatMap((filter) => filter.extensions).filter((ext) => ext !== "*").map((ext) => `.${ext}`).join(",");
     input.hidden = true;
-    const complete = (file: File | null) => { input.remove(); resolve(file); };
+    let done = false;
+    let timer: number | undefined;
+    const complete = (file: File | null) => {
+      if (done) return;
+      done = true;
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", focused);
+      input.remove();
+      resolve(file);
+    };
+    // Browsers without the input's "cancel" event: the page gets focus back when the chooser closes; a chosen
+    // file's "change" follows shortly, so wait briefly before treating it as cancelled.
+    const focused = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => complete(input.files?.[0] ?? null), 1000);
+    };
     input.addEventListener("change", () => complete(input.files?.[0] ?? null), { once: true });
     input.addEventListener("cancel", () => complete(null), { once: true });
     document.body.append(input);
+    window.addEventListener("focus", focused);
     input.click();
   });
 }

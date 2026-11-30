@@ -434,6 +434,22 @@ pub fn connect<'a>(
     })
 }
 
+/// Host and port of every broker the cluster advertises (hosted egress checks).
+pub fn broker_endpoints(c: &KafkaConn) -> BoxFuture<'static, AppResult<Vec<(String, u16)>>> {
+    let c = c.clone();
+    blocking(move || {
+        let md = fetch_meta(&c, None)?;
+        md.brokers()
+            .iter()
+            .map(|b| {
+                u16::try_from(b.port())
+                    .map(|port| (b.host().to_string(), port))
+                    .map_err(|_| AppError::new("Kafka broker advertised an invalid port"))
+            })
+            .collect()
+    })
+}
+
 /// Dropping a consumer/producer can block briefly: do it off the runtime.
 pub fn close(c: KafkaConn) -> BoxFuture<'static, ()> {
     Box::pin(async move {
@@ -517,17 +533,15 @@ fn topic_configs(c: &KafkaConn, topic: &str) -> Vec<KafkaConfigEntry> {
         _ => return Vec::new(),
     };
     let mut out = Vec::new();
-    for r in res {
-        // VERIFY: ConfigResourceResult = Result<ConfigResource, RDKafkaErrorCode>;
-        // ConfigEntry { name, value: Option<String>, is_default, .. }.
-        if let Ok(resource) = r {
-            for e in resource.entries {
-                out.push(KafkaConfigEntry {
-                    name: e.name,
-                    value: e.value,
-                    is_default: e.is_default,
-                });
-            }
+    // VERIFY: ConfigResourceResult = Result<ConfigResource, RDKafkaErrorCode>;
+    // ConfigEntry { name, value: Option<String>, is_default, .. }. Failed resources are skipped.
+    for resource in res.into_iter().flatten() {
+        for e in resource.entries {
+            out.push(KafkaConfigEntry {
+                name: e.name,
+                value: e.value,
+                is_default: e.is_default,
+            });
         }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));

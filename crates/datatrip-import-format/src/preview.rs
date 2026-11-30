@@ -13,6 +13,24 @@ pub const PREVIEW_BYTES: usize = 1024 * 1024;
 const PREVIEW_ROWS: usize = 50;
 const SAMPLE_ROWS: usize = 1000;
 
+/// Optional caps on the parsed sample. Desktop previews pass `None` (no caps, as before the web port); the
+/// hosted server and the browser Wasm preview pass [`PreviewLimits::HOSTED`] so one request cannot allocate an
+/// unbounded column list or cell grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreviewLimits {
+    /// Most columns (CSV header / width, union of JSON keys).
+    pub max_columns: usize,
+    /// Most cells in the type-inference sample (sample rows × columns).
+    pub max_sample_cells: usize,
+}
+
+impl PreviewLimits {
+    pub const HOSTED: PreviewLimits = PreviewLimits {
+        max_columns: 4096,
+        max_sample_cells: 2_000_000,
+    };
+}
+
 #[derive(Deserialize, Serialize, Clone, Default, Debug)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ImportFormat {
@@ -130,6 +148,8 @@ fn delim_of(s: &str) -> Option<char> {
 
 /// A row of optional values.
 type Row = Vec<Option<String>>;
+/// Column names and the numbered data rows of a parsed sample.
+type Table = (Vec<String>, Vec<(u64, Row)>);
 /// A JSON record: (column, value) pairs.
 type Pairs = Vec<(String, Option<String>)>;
 
@@ -300,7 +320,7 @@ impl RowSource {
                 if last {
                     s.finish(&mut self.elems);
                 }
-                let elems: Vec<(u64, String)> = self.elems.drain(..).collect();
+                let elems: Vec<(u64, String)> = std::mem::take(&mut self.elems);
                 for (n, t) in elems {
                     let rec = self.json_rec(n, &t);
                     out.push(rec);
@@ -373,9 +393,10 @@ fn table_of(
     recs: Vec<Rec>,
     e: &Eff,
     warnings: &mut Vec<String>,
-) -> Result<(Vec<String>, Vec<(u64, Row)>), String> {
-    const MAX_COLUMNS: usize = 4096;
-    const MAX_SAMPLE_CELLS: usize = 2_000_000;
+    limits: Option<PreviewLimits>,
+) -> Result<Table, String> {
+    let max_columns = limits.map_or(usize::MAX, |l| l.max_columns);
+    let max_sample_cells = limits.map_or(usize::MAX, |l| l.max_sample_cells);
     let mut columns: Vec<String> = Vec::new();
     let mut rows: Vec<(u64, Vec<Option<String>>)> = Vec::new();
     let mut bad = 0u64;
@@ -410,13 +431,13 @@ fn table_of(
             }
         }
         if !e.header {
-            if width > MAX_COLUMNS {
+            if width > max_columns {
                 return Err("The file has too many columns to preview.".into());
             }
             columns = (1..=width).map(|i| format!("column{}", i)).collect();
         }
-        if columns.len() > MAX_COLUMNS
-            || rows.len().min(SAMPLE_ROWS) * columns.len() > MAX_SAMPLE_CELLS
+        if columns.len() > max_columns
+            || rows.len().min(SAMPLE_ROWS).saturating_mul(columns.len()) > max_sample_cells
         {
             return Err("The sample has too many cells to preview.".into());
         }
@@ -441,7 +462,7 @@ fn table_of(
                     for (k, _) in &pairs {
                         if seen.insert(k.clone()) {
                             columns.push(k.clone());
-                            if columns.len() > MAX_COLUMNS {
+                            if columns.len() > max_columns {
                                 return Err("The file has too many columns to preview.".into());
                             }
                         }
@@ -457,7 +478,7 @@ fn table_of(
                 Rec::Fields(..) => {}
             }
         }
-        if objs.len().min(SAMPLE_ROWS) * columns.len() > MAX_SAMPLE_CELLS {
+        if objs.len().min(SAMPLE_ROWS).saturating_mul(columns.len()) > max_sample_cells {
             return Err("The sample has too many cells to preview.".into());
         }
         for (index, (line, pairs)) in objs.into_iter().enumerate() {
@@ -495,6 +516,7 @@ pub fn preview(
     size: u64,
     f: &ImportFormat,
     check_types: Option<&[Option<String>]>,
+    limits: Option<PreviewLimits>,
 ) -> Result<ImportPreview, String> {
     if head.is_empty() {
         return Err("The file is empty.".into());
@@ -526,7 +548,7 @@ pub fn preview(
         sample_text_mojibake =
             importfmt::looks_like_mojibake(&d.feed(&head[..head.len().min(65536)], true));
     }
-    let (columns, rows) = table_of(recs, &e, &mut warnings)?;
+    let (columns, rows) = table_of(recs, &e, &mut warnings, limits)?;
     if columns.is_empty() {
         return Err("No columns were found in the file.".into());
     }
@@ -705,7 +727,7 @@ mod tests {
         );
         src.feed(b"3}", true, &mut out);
         let mut w = Vec::new();
-        let (cols, rows) = table_of(out, &e, &mut w).unwrap();
+        let (cols, rows) = table_of(out, &e, &mut w, None).unwrap();
         assert_eq!(cols, vec!["a", "c.id", "c.e", "t"]);
         assert_eq!(
             rows[0].1,
@@ -726,10 +748,34 @@ mod tests {
         let mut out = Vec::new();
         src.feed(b"id,name\n1,n/a\n2,\n3,x,y\n", true, &mut out);
         let mut w = Vec::new();
-        let (cols, rows) = table_of(out, &e, &mut w).unwrap();
+        let (cols, rows) = table_of(out, &e, &mut w, None).unwrap();
         assert_eq!(cols, vec!["id", "name"]);
         assert_eq!(rows[0].1, vec![Some("1".into()), None]);
         assert_eq!(rows[1].1, vec![Some("2".into()), None]);
         assert_eq!(w.len(), 1);
+    }
+
+    #[test]
+    fn limits_apply_only_when_given() {
+        let e = eff(SourceKind::Csv);
+        let parse = || {
+            let mut src = RowSource::new(&e);
+            let mut out = Vec::new();
+            src.feed(b"a,b,c\n1,2,3\n4,5,6\n", true, &mut out);
+            out
+        };
+        let mut w = Vec::new();
+        assert!(table_of(parse(), &e, &mut w, None).is_ok());
+        let narrow = PreviewLimits {
+            max_columns: 2,
+            max_sample_cells: 100,
+        };
+        assert!(table_of(parse(), &e, &mut w, Some(narrow)).is_err());
+        let small = PreviewLimits {
+            max_columns: 10,
+            max_sample_cells: 5,
+        };
+        assert!(table_of(parse(), &e, &mut w, Some(small)).is_err());
+        assert!(table_of(parse(), &e, &mut w, Some(PreviewLimits::HOSTED)).is_ok());
     }
 }

@@ -124,7 +124,8 @@ export function openConnectionDialog(existing: ConnectionConfig | null, onSaved:
   // ----- HashiCorp Vault -----
   const v0: Partial<VaultConfig> = existing?.vault ?? {};
   let authMethod: AuthMethod = cfg.authMethod === "vault" ? "vault" : "password";
-  let tokenSource: VaultTokenSource = v0.tokenSource ?? "file";
+  // Token files and VAULT_TOKEN are workstation sources (desktop only); web stores the token encrypted.
+  let tokenSource: VaultTokenSource = v0.tokenSource ?? (isDesktop() ? "file" : "keychain");
   let profileDefaulted = editing;
   let vaultProfileId: string | null = v0.profileId ?? null;
   const selVProfile = h("select", { class: "input", "aria-label": "Vault profile" });
@@ -170,8 +171,8 @@ export function openConnectionDialog(existing: ConnectionConfig | null, onSaved:
     return b;
   });
   const authSeg = h("div", { class: "seg", role: "radiogroup", "aria-label": "Authentication method" }, authBtns);
-  const tokenLabels: Record<VaultTokenSource, string> = { file: "Token file", env: "VAULT_TOKEN env", keychain: "Keychain", oidc: "OIDC" };
-  const tokenBtns = (["file", "env", "keychain"] as VaultTokenSource[]).map((t) => {
+  const tokenLabels: Record<VaultTokenSource, string> = { file: "Token file", env: "VAULT_TOKEN env", keychain: isDesktop() ? "Keychain" : "Saved (encrypted)", oidc: "OIDC" };
+  const tokenBtns = (["file", "env", "keychain"] as VaultTokenSource[]).filter((t) => isDesktop() || t === "keychain" || t === tokenSource).map((t) => {
     const b = h("button", { type: "button", class: "seg-btn", role: "radio", onclick: () => setTokenSource(t) }, tokenLabels[t]);
     b.dataset.t = t;
     return b;

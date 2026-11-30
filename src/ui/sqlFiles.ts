@@ -2,7 +2,8 @@
 // Open SQL file (⌘O, "Run it against" picker remembered per file, recent files), Export selection, dropping a
 // .sql file on the window (opens an unbound copy) and Run SQL file (a bottom panel; the backend streams the file
 // from disk, splits and executes it — backend `run_sql_file`).
-import { getPlatform, open, save, listen } from "../platform";
+import { getPlatform, open, save, listen, trackJob } from "../platform";
+import { isOpaqueFileRef } from "../webClient";
 import { EditorState, StateEffect } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 import { api } from "../api";
@@ -54,9 +55,17 @@ export function baseName(path: string): string {
   return i >= 0 ? path.slice(i + 1) : path;
 }
 
+/** The folder of a path ("" for web file references, whose prefix is an internal ID, not a folder). */
 function dirName(path: string): string {
+  if (isOpaqueFileRef(path)) return "";
   const i = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
   return i > 0 ? path.slice(0, i) : "";
+}
+
+/** "~/work/q.sql" (desktop) / "q.sql" (web file references): the file meta line of the pickers. */
+function fileMeta(path: string): string {
+  const dir = dirName(path);
+  return dir ? `${shortDir(dir)}/${baseName(path)}` : baseName(path);
 }
 
 /** "/Users/me/work/x" → "~/work/x" when the home directory is recognisable. */
@@ -117,6 +126,11 @@ function connLabel(connId: string, database: string | null): string {
 
 function isMissing(msg: string): boolean {
   return /no such file|not found|cannot find|os error 2\b|os error 3\b/i.test(msg);
+}
+
+/** Web: a browser file read outside a user action while its permission must be asked again (browserHandles). */
+function isPermissionDeferred(msg: string): boolean {
+  return msg.startsWith("PERMISSION_DEFERRED");
 }
 
 // ---------------------------------------------------------------- "Run it against" picker
@@ -307,6 +321,8 @@ export class FileBinding {
   private dirtyTimer: number | undefined;
   private checking = false;
   private pending: DiskVersion | null = null;
+  /** Web: the restored file's baseline could not be read without a permission prompt; read on a later check. */
+  private baselineDeferred = false;
 
   constructor(private hooks: FileBindingHooks) {
     this.button = h("button", { class: "cap-btn ghost file-btn", type: "button", title: "File: save, open and run SQL files", "aria-haspopup": "menu", onclick: () => this.openMenu() }, "File", h("span", { class: "file-caret", "aria-hidden": "true" }, "▾"));
@@ -406,9 +422,12 @@ export class FileBinding {
     } catch (e) {
       const m = errMsg(e);
       if (isMissing(m)) this.showMissing();
+      // Browser file without permission yet: the workspace's text stays; checked again once access is granted.
+      else if (isPermissionDeferred(m)) this.baselineDeferred = true;
       return;
     }
     if (this.path !== path) return;
+    this.baselineDeferred = false;
     this.eol = /\r\n/.test(d.text) ? "\r\n" : "\n";
     this.bom = d.bom;
     const disk = normEol(d.text);
@@ -435,6 +454,11 @@ export class FileBinding {
       if (this.path !== path) return;
       if (!st) {
         this.showMissing();
+        return;
+      }
+      if (this.baselineDeferred) {
+        // Access was granted meanwhile (a save or open): compare with the file now.
+        await this.loadBaseline(this.isDirty);
         return;
       }
       if (this.banner.dataset.kind === "missing") this.hideBanner();
@@ -577,6 +601,7 @@ export class FileBinding {
     try {
       const r = await api.sqlFileWrite(path, out, expected, this.bom);
       const renamed = path !== this.path;
+      this.baselineDeferred = false;
       this.path = path;
       this.saved = text;
       this.mtime = r.mtimeMs;
@@ -660,7 +685,7 @@ function recentItems(): MenuItem[] {
   return [
     { sep: true },
     { label: "Recent files", disabled: true },
-    ...rec.map((p): MenuItem => ({ label: `${baseName(p)} — ${shortDir(dirName(p))}`, onClick: () => void openSqlFile(p) })),
+    ...rec.map((p): MenuItem => ({ label: dirName(p) ? `${baseName(p)} — ${shortDir(dirName(p))}` : baseName(p), onClick: () => void openSqlFile(p) })),
   ];
 }
 
@@ -712,7 +737,7 @@ export async function openSqlFile(path?: string): Promise<void> {
     const n = f.size <= 2 * 1024 * 1024 ? splitStatements(f.text).length : null;
     target = await pickTarget({
       title: `Open ${baseName(p)}`,
-      meta: `${shortDir(dirName(p))}/${baseName(p)} · ${humanSize(f.size)}${n !== null ? ` · ${fmtInt(n)} statement${n === 1 ? "" : "s"}` : ""}`,
+      meta: `${fileMeta(p)} · ${humanSize(f.size)}${n !== null ? ` · ${fmtInt(n)} statement${n === 1 ? "" : "s"}` : ""}`,
       okLabel: "Open in a console",
       remember: true,
       preferred: known,
@@ -786,7 +811,7 @@ export async function runSqlFileFlow(o: { console?: ConsolePane; connId?: string
   if (!connId) {
     const t = await pickTarget({
       title: `Run ${baseName(p)}`,
-      meta: `${shortDir(dirName(p))}/${baseName(p)} · ${humanSize(st.size)}`,
+      meta: `${fileMeta(p)} · ${humanSize(st.size)}`,
       okLabel: "Continue",
       remember: false,
       preferred: getSettings().files.targets[p] ?? null,
@@ -929,14 +954,15 @@ class RunPanel {
     let unlisten: (() => void) | null = null;
     let sess: SessionInfo | null = null;
     try {
+      // Progress events are best effort: the run's final state comes from its own request.
       unlisten = await listen<SqlRunProgress>("sqlfile-progress", (ev) => {
         if (ev.payload.runId === this.runId) this.update(ev.payload);
-      });
+      }).catch(() => null);
       if (!(await host.ensureConnected(this.connId))) throw new Error(`Couldn't connect to ${connLabel(this.connId, this.database)}`);
       // Its own session: the console's transaction state and running statements are not involved.
       sess = await api.openSession(this.connId, this.database);
       this.counts.textContent = "Counting statements…";
-      const final = await api.runSqlFile(sess.sessionId, this.path, opts, this.runId);
+      const final = await trackJob(api.runSqlFile(sess.sessionId, this.path, opts, this.runId));
       this.update(final);
       this.finish(final);
     } catch (e) {

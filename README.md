@@ -104,6 +104,10 @@ Passwords are stored in the system keychain (macOS Keychain, Windows Credential 
 | Show DDL of the selected object | Cmd+Option+D | Ctrl+Alt+D |
 | Open the value viewer (result grid focused) | Shift+Enter | Shift+Enter |
 
+In the browser (hosted web preview) the browser keeps New console, Close tab, Reopen closed tab and Next / Previous
+tab for itself, so their defaults there are Alt+N, Alt+W, Alt+Shift+T and Alt+PageDown / Alt+PageUp (Option on macOS).
+Shortcuts you set in Settings › Keymap win on both.
+
 ## Development
 
 ### Prerequisites
@@ -125,7 +129,20 @@ npm install          # install frontend dependencies
 npm run tauri dev    # run the app with hot reload
 npm run tauri build  # build installers for the current platform
 node scripts/test-ops.mjs         # parameters, explain parsing, sessions, snippets, production checks
+node scripts/check-operation-parity.mjs   # every UI operation is registered for desktop and web
 ```
+
+### Adding a backend command
+
+Shared behaviour goes in `crates/datatrip-core/`; `src-tauri/src/` and `src-web/src/operations.rs` only adapt it
+(see [WEB.md](WEB.md#adding-shared-behavior)). CI runs `node scripts/check-operation-parity.mjs`, which fails unless
+every `call("…")` in `src/api.ts` is registered in `src-tauri/src/lib.rs` **and** in `src-web/src/operations.rs`.
+A command that cannot work in the browser (for example the desktop updater) must instead be added to the
+`desktopOnly` list in that script, and the web UI must not offer it.
+
+Clippy runs with `-D warnings` in CI for `src-tauri`, `src-web`, `crates/datatrip-core` (with and without the
+`desktop-keychain` feature) and `crates/datatrip-import-format`; run the same locally before pushing, e.g.
+`cargo clippy --manifest-path crates/datatrip-core/Cargo.toml --features desktop-keychain -- -D warnings`.
 
 ## Releases
 
@@ -200,7 +217,8 @@ Downloads are verified with the project's update signing key, so this needs a on
    only to users who turn on "Include pre-releases".
 
 Keep the private key safe: every future update must be signed with the same key. Builds made without these
-settings still work, with the updater turned off. On Linux, updates install for the AppImage.
+settings still work, with the updater turned off. If the signing secret is set but the `TAURI_UPDATER_PUBKEY`
+variable is missing, the build shows a warning and also builds without updater artifacts. On Linux, updates install for the AppImage.
 
 ## Hosted web preview
 

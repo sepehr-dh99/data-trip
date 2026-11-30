@@ -6,7 +6,7 @@
 use crate::db;
 use crate::error::{AppError, AppResult};
 use crate::importfmt::preview::{resolve, Eff, Rec, RowSource, PREVIEW_BYTES};
-pub use crate::importfmt::preview::{ImportFormat, ImportPreview};
+pub use crate::importfmt::preview::{ImportFormat, ImportPreview, PreviewLimits};
 use crate::importfmt::{self, Bound, Conflict, Dialect, InsertSpec, SourceKind};
 use crate::model::Driver;
 use crate::session::Session;
@@ -59,14 +59,16 @@ fn dialect_of(d: Driver) -> AppResult<Dialect> {
 }
 
 /// Format detection + the first rows of a file + inferred column types + (optionally) checks against the
-/// target column types (see CONTRACT.md v0.16).
+/// target column types (see CONTRACT.md v0.16). `limits`: `None` on desktop (no caps), hosted callers pass
+/// [`PreviewLimits::HOSTED`].
 pub async fn import_preview(
     path: String,
     format: Option<ImportFormat>,
     check_types: Option<Vec<Option<String>>>,
+    limits: Option<PreviewLimits>,
 ) -> AppResult<ImportPreview> {
     let f = format.unwrap_or_default();
-    tokio::task::spawn_blocking(move || preview_blocking(&path, &f, check_types.as_deref()))
+    tokio::task::spawn_blocking(move || preview_blocking(&path, &f, check_types.as_deref(), limits))
         .await
         .map_err(|e| AppError::new(format!("Internal error: {}", e)))?
 }
@@ -75,10 +77,11 @@ fn preview_blocking(
     path: &str,
     format: &ImportFormat,
     checks: Option<&[Option<String>]>,
+    limits: Option<PreviewLimits>,
 ) -> AppResult<ImportPreview> {
     let (head, size) = read_head(path)?;
     Ok(crate::importfmt::preview::preview(
-        path, &head, size, format, checks,
+        path, &head, size, format, checks, limits,
     )?)
 }
 

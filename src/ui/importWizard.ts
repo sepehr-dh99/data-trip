@@ -3,7 +3,8 @@
 // Options (truncate, conflicts, batches, transactions, SQL preview) → Import (progress, counts, failed rows).
 // Parsing / inserting happens in the backend (import_preview / import_run, src-tauri/src/import.rs).
 import "../styles/data.css";
-import { open, save, listen } from "../platform";
+import { open, save, listen, trackJob } from "../platform";
+import { isOpaqueFileRef } from "../webClient";
 import { api } from "../api";
 import type { ImportFailure, ImportFormat, ImportPreview, ImportProgress, ImportRequest, SessionInfo, TableNode } from "../types";
 import { clear, copyText, debounce, errMsg, h, icon } from "./dom";
@@ -368,7 +369,7 @@ class ImportWizard {
           "div",
           { class: "iw-file" },
           h("span", { class: "iw-badge" }, kind || "?"),
-          h("span", { class: "iw-file-main" }, h("b", null, this.fileName()), h("span", { class: "mono" }, this.path)),
+          h("span", { class: "iw-file-main" }, h("b", null, this.fileName()), isOpaqueFileRef(this.path) ? null : h("span", { class: "mono" }, this.path)),
           h("span", { class: "iw-file-meta" }, pv ? `${humanSize(pv.fileSize) ?? ""} · ${kind} · ${pv.totalRows !== null ? "" : "~"}${fmtN(pv.totalRows ?? pv.estimatedRows)} rows` : ""),
         ),
       );
@@ -714,13 +715,14 @@ class ImportWizard {
     let sess: SessionInfo | null = null;
     const started = performance.now();
     try {
+      // Progress events are best effort: the final counts come from the import request itself.
       unlisten = await listen<ImportProgress>("import-progress", (ev) => {
         if (ev.payload.runId === this.runId) this.onProgress(ev.payload);
-      });
+      }).catch(() => null);
       if (!(await dataHost().ensureConnected(this.target.connId))) throw new Error(`Couldn't connect to ${this.connName}`);
       // A dedicated session: the consoles' transactions and running statements aren't involved.
       sess = await api.openSession(this.target.connId, consoleDb(this.target.connId, this.target.database));
-      const final = await api.importRun(sess.sessionId, this.path, req, this.runId);
+      const final = await trackJob(api.importRun(sess.sessionId, this.path, req, this.runId));
       this.onProgress(final);
       const secs = ((performance.now() - started) / 1000).toFixed(1);
       this.finishedMsg = final.cancelled ? "Import stopped" : final.rolledBack ? "Import rolled back" : final.stopped ? "Import stopped early" : `✓ Import finished in ${secs} s`;

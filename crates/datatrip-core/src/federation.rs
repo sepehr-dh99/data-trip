@@ -405,7 +405,7 @@ fn run_in_memory<'a>(
             }
         }
         if hosted {
-            db::sqlite::isolate(&mut conn, true).await?;
+            db::sqlite::isolate(&mut conn, true, db::sqlite::HOSTED_MAX_BYTES).await?;
         }
         let mut dbc = DbConn::Sqlite(conn);
         let res = dbc

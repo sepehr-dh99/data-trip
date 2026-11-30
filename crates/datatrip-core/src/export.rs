@@ -410,8 +410,7 @@ pub fn sql_insert_line(row: &[Value], names: &[String], r: &Resolved, driver: Dr
 pub fn md_escape(s: &str) -> String {
     s.replace('|', "\\|")
         .replace("\r\n", "<br>")
-        .replace('\n', "<br>")
-        .replace('\r', "<br>")
+        .replace(['\n', '\r'], "<br>")
 }
 
 /// Header line plus the `| --- |` separator line. Uses `col1..colN` when the header is off.

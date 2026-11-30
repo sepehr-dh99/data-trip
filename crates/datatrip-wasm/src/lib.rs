@@ -1,4 +1,4 @@
-use datatrip_import_format::preview::{self, ImportFormat, PREVIEW_BYTES};
+use datatrip_import_format::preview::{self, ImportFormat, PreviewLimits, PREVIEW_BYTES};
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
 
@@ -22,6 +22,7 @@ pub fn import_preview(bytes: &[u8], options: &str) -> Result<String, JsError> {
         options.size,
         &options.format.unwrap_or_default(),
         options.checks.as_deref(),
+        Some(PreviewLimits::HOSTED),
     )
     .map_err(|message| JsError::new(&message))?;
     Ok(serde_json::to_string(&result)?)

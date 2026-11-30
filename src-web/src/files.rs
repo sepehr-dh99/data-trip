@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     path::{Path as FsPath, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{fs, io::AsyncWriteExt};
 use tokio_util::io::ReaderStream;
@@ -23,6 +23,11 @@ use uuid::Uuid;
 const MAX_FILE: u64 = 128 * 1024 * 1024;
 const MAX_WORKSPACE: u64 = 512 * 1024 * 1024;
 const MAX_FILES: usize = 128;
+/// SQLite databases per workspace (each may grow up to the remaining quota while open).
+const MAX_SQLITE_FILES: usize = 16;
+/// Download tickets are single-use and expire quickly.
+const TICKET_LIFETIME: Duration = Duration::from_secs(60);
+const MAX_TICKETS: usize = 16;
 pub const EXPORT_LIMIT: u64 = datatrip_core::export::HOSTED_EXPORT_LIMIT;
 
 pub async fn check_write(session: &BrowserSession, path: &str, size: u64) -> WebResult<()> {
@@ -60,6 +65,7 @@ pub fn routes() -> Router<Arc<Runtime>> {
     Router::new()
         .route("/files/upload", post(upload))
         .route("/files/output", post(output))
+        .route("/files/ticket", post(ticket))
         .route("/files/{id}/{name}", get(download))
 }
 
@@ -240,6 +246,39 @@ pub fn material(dir: &FsPath, reference: &str) -> datatrip_core::error::AppResul
     })
 }
 
+/// Bytes a workspace SQLite database at `path` may occupy: the workspace quota minus every other file
+/// (including this database's journal/WAL files), at most the per-file limit.
+pub fn sqlite_budget(workspace: &FsPath, path: &str) -> u64 {
+    let own = std::fs::metadata(path).map_or(0, |meta| meta.len());
+    let others = usage_sync(&workspace.join("files")).saturating_sub(own);
+    MAX_WORKSPACE.saturating_sub(others).min(MAX_FILE)
+}
+
+fn usage_sync(root: &FsPath) -> u64 {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| Uuid::parse_str(&entry.file_name().to_string_lossy()).is_ok())
+        .filter_map(|entry| std::fs::read_dir(entry.path().join("data")).ok())
+        .flat_map(|files| files.flatten())
+        .filter_map(|file| file.metadata().ok())
+        .map(|meta| meta.len())
+        .sum()
+}
+
+fn sqlite_files(root: &FsPath) -> usize {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| Uuid::parse_str(&entry.file_name().to_string_lossy()).is_ok())
+        .filter(|entry| file_spec(&entry.path()).is_ok_and(|spec| spec.purpose == Purpose::Sqlite))
+        .count()
+}
+
 async fn usage(root: &FsPath) -> WebResult<(usize, u64)> {
     let mut dirs = fs::read_dir(root).await.map_err(|_| WebError::internal())?;
     let mut count = 0;
@@ -262,6 +301,18 @@ async fn usage(root: &FsPath) -> WebResult<(usize, u64)> {
     Ok((count, bytes))
 }
 
+fn check_capacity(root: &FsPath, purpose: Purpose, count: usize, usage: u64) -> WebResult<()> {
+    if count >= MAX_FILES
+        || usage >= MAX_WORKSPACE
+        || (purpose == Purpose::Sqlite && sqlite_files(root) >= MAX_SQLITE_FILES)
+    {
+        return Err(too_large());
+    }
+    Ok(())
+}
+
+/// Streams the file into a staging directory without the workspace lock; the lock is taken only to
+/// re-check the quota and rename the staged file into place.
 async fn provision(
     session: &BrowserSession,
     spec: FileSpec,
@@ -270,16 +321,13 @@ async fn provision(
     if !valid_name(&spec.name) {
         return Err(WebError::new(StatusCode::BAD_REQUEST, "Invalid file name"));
     }
-    let _write = session.workspace.file_writes.lock().await;
     let root = folder(session);
     fs::create_dir_all(&root)
         .await
         .map_err(|_| WebError::internal())?;
-    let (count, usage) = usage(&root).await?;
-    if count >= MAX_FILES || usage >= MAX_WORKSPACE {
-        return Err(too_large());
-    }
-    let mut limit = MAX_FILE.min(MAX_WORKSPACE - usage);
+    let (count, usage_now) = usage(&root).await?;
+    check_capacity(&root, spec.purpose, count, usage_now)?;
+    let mut limit = MAX_FILE.min(MAX_WORKSPACE - usage_now);
     if spec.purpose == Purpose::Material {
         limit = limit.min(1024 * 1024);
     }
@@ -300,12 +348,12 @@ async fn provision(
     )
     .await
     .map_err(|_| WebError::internal())?;
+    let mut bytes = 0;
     if let Some(body) = body {
         let mut stream = body.into_data_stream();
         let mut target = fs::File::create(tmp.join("data").join(&spec.name))
             .await
             .map_err(|_| WebError::internal())?;
-        let mut bytes = 0;
         while let Some(chunk) = stream.next().await {
             let chunk =
                 chunk.map_err(|_| WebError::new(StatusCode::BAD_REQUEST, "Upload failed"))?;
@@ -319,6 +367,12 @@ async fn provision(
                 .map_err(|_| WebError::internal())?;
         }
         target.sync_all().await.map_err(|_| WebError::internal())?;
+    }
+    let _write = session.workspace.file_writes.lock().await;
+    let (count, usage_now) = usage(&root).await?;
+    check_capacity(&root, spec.purpose, count, usage_now)?;
+    if usage_now.saturating_add(bytes) > MAX_WORKSPACE {
+        return Err(too_large());
     }
     fs::rename(tmp, root.join(id.to_string()))
         .await
@@ -365,24 +419,65 @@ async fn output(
 }
 
 #[derive(Deserialize)]
+struct TicketRequest {
+    file: String,
+}
+
+#[derive(Serialize)]
+struct Ticket {
+    ticket: Uuid,
+}
+
+/// Issues a single-use ticket for one download navigation (the browser cannot send the binding
+/// header there, and the long-lived binding must not appear in URLs or logs).
+async fn ticket(
+    State(runtime): State<Arc<Runtime>>,
+    headers: HeaderMap,
+    Json(request): Json<TicketRequest>,
+) -> WebResult<Json<Ticket>> {
+    let session = runtime.authorized(&headers).await?;
+    let downloadable = [Purpose::Output, Purpose::Sql, Purpose::Sqlite];
+    resolve(&session, &request.file, &downloadable, true)?;
+    let ticket = Uuid::new_v4();
+    let now = Instant::now();
+    let mut tickets = session.downloads.lock().unwrap_or_else(|e| e.into_inner());
+    tickets.retain(|_, (_, expires)| *expires > now);
+    if tickets.len() >= MAX_TICKETS {
+        return Err(WebError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Download limit reached",
+        ));
+    }
+    tickets.insert(ticket, (request.file, now + TICKET_LIFETIME));
+    Ok(Json(Ticket { ticket }))
+}
+
+#[derive(Deserialize)]
 struct Download {
-    binding: Uuid,
+    ticket: Uuid,
 }
 
 async fn download(
     State(runtime): State<Arc<Runtime>>,
-    mut headers: HeaderMap,
+    headers: HeaderMap,
     Path((id, name)): Path<(Uuid, String)>,
     Query(request): Query<Download>,
 ) -> WebResult<Response> {
-    // A browser download is a navigation, so authorization here uses the cookie and
-    // a session binding in the URL. The binding itself cannot authenticate a request.
-    headers.insert(
-        "x-datatrip-session",
-        request.binding.to_string().parse().unwrap(),
-    );
-    let session = runtime.authorized(&headers).await?;
+    // A browser download is a navigation: the cookie authenticates and a single-use ticket issued
+    // to this session (through a binding-authorized request) authorizes this one file.
+    let session = runtime
+        .session(crate::auth::cookie(&headers, runtime.session_cookie))
+        .await
+        .ok_or_else(WebError::unauthorized)?;
     let reference = format!("{id}/{name}");
+    let issued = session
+        .downloads
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&request.ticket);
+    if !issued.is_some_and(|(file, expires)| file == reference && expires > Instant::now()) {
+        return Err(WebError::unauthorized());
+    }
     let permit = session
         .download_permits
         .clone()

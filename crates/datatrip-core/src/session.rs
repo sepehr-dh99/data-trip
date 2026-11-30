@@ -127,6 +127,9 @@ pub struct Session {
     next_job: AtomicU64,
     /// Job number that most recently acquired the connection.
     active_job: AtomicU64,
+    /// Job number the last `cancel` acted on (0 = none). The job stays in `running` (so `close` can still
+    /// abort it after a server-side cancel); this makes a repeated cancel of the same job a no-op.
+    cancelled_job: AtomicU64,
     backend_id: Mutex<Option<i64>>,
     /// SSH forward the current connection runs through (None without a tunnel); replaced on reconnect.
     tunnel: Mutex<Option<crate::ssh::ForwardLease>>,
@@ -136,6 +139,19 @@ pub struct Session {
     connected_at: Mutex<Instant>,
     last_used: Mutex<Instant>,
     closed: AtomicBool,
+    /// Hosted SQLite only: stops the running statement on cancel and close.
+    sqlite_interrupt: Mutex<Option<db::sqlite::Interrupter>>,
+}
+
+/// Hosted SQLite connections expose an interrupter (see `db::sqlite::isolate`).
+async fn sqlite_interrupter(
+    creds: &CredentialSource,
+    conn: &mut DbConn,
+) -> Option<db::sqlite::Interrupter> {
+    match conn {
+        DbConn::Sqlite(c) if creds.is_hosted() => db::sqlite::interrupter(c).await,
+        _ => None,
+    }
 }
 
 /// Marks the session's connection broken if dropped while armed, i.e. when the job that owns
@@ -240,7 +256,8 @@ impl Session {
         creds: CredentialSource,
     ) -> AppResult<(Arc<Session>, SessionInfo)> {
         creds.enforce_read_only(&mut config);
-        let (connected, expires) = creds.connect_with_expiry(&config, None, None, true).await?;
+        let (mut connected, expires) = creds.connect_with_expiry(&config, None, None, true).await?;
+        let sqlite_interrupt = sqlite_interrupter(&creds, &mut connected.conn).await;
         let info = SessionInfo {
             session_id: uuid::Uuid::new_v4().to_string(),
             connection_id: config.id.clone(),
@@ -260,12 +277,14 @@ impl Session {
             running: Mutex::new(HashMap::new()),
             next_job: AtomicU64::new(0),
             active_job: AtomicU64::new(0),
+            cancelled_job: AtomicU64::new(0),
             backend_id: Mutex::new(connected.backend_id),
             tunnel: Mutex::new(connected.tunnel),
             creds_expire_at: Mutex::new(expires),
             connected_at: Mutex::new(Instant::now()),
             last_used: Mutex::new(Instant::now()),
             closed: AtomicBool::new(false),
+            sqlite_interrupt: Mutex::new(sqlite_interrupt),
         });
         Ok((session, info))
     }
@@ -289,10 +308,12 @@ impl Session {
             // Drop the old connection without a graceful close (it may be mid-protocol).
             drop(slot.take());
             let lost_tx = self.in_tx.swap(false, Ordering::SeqCst);
-            let (connected, expires) = self
+            let (mut connected, expires) = self
                 .creds
                 .connect_with_expiry(&self.config, None, None, true)
                 .await?;
+            let interrupt = sqlite_interrupter(&self.creds, &mut connected.conn).await;
+            *lock(&self.sqlite_interrupt) = interrupt;
             *lock(&self.backend_id) = connected.backend_id;
             *lock(&self.tunnel) = connected.tunnel;
             *lock(&self.creds_expire_at) = expires;
@@ -353,7 +374,7 @@ impl Session {
             self.active_job.store(seq, Ordering::SeqCst);
             // Declared after `guard`, so it is dropped (and flags the connection) first.
             let mut tripwire = BrokenOnAbort {
-                session: &*self,
+                session: &self,
                 armed: true,
             };
             let again = if self.creds.is_hosted() && matches!(job, Job::Execute { .. }) {
@@ -856,6 +877,10 @@ impl Session {
             Some(h) => h,
             None => return Ok(()),
         };
+        // A second Cancel for the same job does nothing (as when the job was removed from `running`).
+        if self.cancelled_job.swap(active, Ordering::SeqCst) == active {
+            return Ok(());
+        }
         let mut server_cancelled = false;
         if matches!(self.config.driver, Driver::Postgres | Driver::Mysql) {
             let id = *lock(&self.backend_id);
@@ -864,10 +889,18 @@ impl Session {
             }
         }
         if !server_cancelled {
+            // A hosted SQLite statement keeps running in sqlx's worker after the task is aborted.
+            self.interrupt_sqlite();
             // BrokenOnAbort marks the connection broken if the job is actually interrupted.
             handle.abort();
         }
         Ok(())
+    }
+
+    fn interrupt_sqlite(&self) {
+        if let Some(interrupter) = lock(&self.sqlite_interrupt).as_ref() {
+            interrupter.interrupt();
+        }
     }
 
     pub async fn close(&self) {
@@ -876,6 +909,9 @@ impl Session {
             self.closed.store(true, Ordering::Release);
             running.drain().map(|(_, h)| h).collect()
         };
+        if !handles.is_empty() {
+            self.interrupt_sqlite();
+        }
         for h in handles {
             h.abort();
         }
@@ -895,6 +931,12 @@ impl Session {
 
 pub struct SessionRegistry {
     map: Mutex<HashMap<String, Arc<Session>>>,
+}
+
+impl Default for SessionRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SessionRegistry {

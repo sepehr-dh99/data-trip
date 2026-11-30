@@ -1,4 +1,7 @@
 import type { Platform } from "./platform";
+import { hasUnsavedWork } from "./platform";
+import { EventHub, SseParser, unloadTransport, workspaceStorageKeys } from "./webClient";
+import type { OpenStream } from "./webClient";
 import { createWebFiles } from "./webFiles";
 import "./styles/web.css";
 
@@ -19,19 +22,93 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   return (response.status === 204 ? null : await response.json()) as T;
 }
 
+/** Workspace and settings saves: never aborted by reload(), and sent with keepalive (when small enough) to outlive the page. */
+const DURABLE = new Set(["/operations/save_workspace", "/operations/save_settings"]);
+const durable = new Set<Promise<unknown>>();
+let keepaliveBytes = 0;
+let leaving = false;
+let events: EventHub | null = null;
+
 function post<T>(path: string, args: unknown, binding?: string): Promise<T> {
-  return request<T>(path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", ...(binding ? { "X-DataTrip-Session": binding } : {}) },
-    body: JSON.stringify(args),
-    signal: pageRequests.signal,
-  });
+  const headers = { "Content-Type": "application/json", ...(binding ? { "X-DataTrip-Session": binding } : {}) };
+  const body = JSON.stringify(args);
+  if (!DURABLE.has(path)) return request<T>(path, { method: "POST", headers, body, signal: pageRequests.signal });
+  const bytes = new TextEncoder().encode(body).length;
+  const keepalive = unloadTransport(bytes, keepaliveBytes) === "keepalive";
+  if (keepalive) keepaliveBytes += bytes;
+  const sent: Promise<T> = request<T>(path, { method: "POST", headers, body, keepalive })
+    .catch((error: unknown) => {
+      // A keepalive request beyond the browser's quota fails (TypeError) before it is sent: send it normally.
+      if (keepalive && error instanceof TypeError) return request<T>(path, { method: "POST", headers, body });
+      throw error;
+    })
+    .finally(() => {
+      if (keepalive) keepaliveBytes -= bytes;
+      durable.delete(sent);
+    });
+  durable.add(sent);
+  return sent;
 }
 
 function reload(url = "/"): void {
+  leaving = true;
   pageRequests.abort();
+  events?.dispose();
   mount.replaceChildren();
-  location.replace(url);
+  // Let an in-flight workspace / settings save land first (bounded), so reloading does not lose it.
+  const pending = [...durable];
+  if (!pending.length) {
+    location.replace(url);
+    return;
+  }
+  void Promise.race([Promise.allSettled(pending), new Promise((resolve) => window.setTimeout(resolve, 3000))])
+    .then(() => location.replace(url));
+}
+
+/** The page's single `/events` stream (multiplexed by EventHub). */
+function openEvents(binding: string): OpenStream {
+  return async (signal, deliver) => {
+    const response = await fetch(`${entryPath}/events`, {
+      cache: "no-store", credentials: "same-origin",
+      headers: { "X-DataTrip-Session": binding, Accept: "text/event-stream" }, signal,
+    });
+    if (!response.ok || !response.body) {
+      void response.body?.cancel().catch(() => undefined);
+      throw new Error("Could not subscribe to job progress");
+    }
+    const reader = response.body.getReader();
+    const closed = (async () => {
+      const decoder = new TextDecoder();
+      const parser = new SseParser();
+      try {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          for (const message of parser.push(decoder.decode(value, { stream: true }))) deliver(message.event, message.data);
+        }
+      } finally {
+        void reader.cancel().catch(() => undefined);
+      }
+    })();
+    return { closed };
+  };
+}
+
+/** Sign-out: forget this workspace's browser-side data (preferences and remembered file handles). */
+async function forgetBrowserData(session: BrowserSession, forgetHandles: () => Promise<void>): Promise<void> {
+  if (session.guest) return;
+  try {
+    const keys: string[] = [];
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i);
+      if (key !== null) keys.push(key);
+    }
+    for (const key of workspaceStorageKeys(keys, session.workspaceId)) localStorage.removeItem(key);
+  } catch {
+    // Storage may be unavailable (privacy mode); nothing to clear then.
+  }
+  // Another tab of the same workspace can block the deletion until it reloads: don't wait for that.
+  await Promise.race([forgetHandles().catch(() => undefined), new Promise((resolve) => window.setTimeout(resolve, 1500))]);
 }
 
 async function startWorkspace(session: BrowserSession, version: string, bootstrap?: typeof import("./bootstrap")): Promise<void> {
@@ -40,6 +117,11 @@ async function startWorkspace(session: BrowserSession, version: string, bootstra
     setItem: (key: string, value: string) => localStorage.setItem(`dt.web.${session.workspaceId}.${key}`, value),
   };
   const files = createWebFiles(session.binding, session.workspaceId, session.guest, pageRequests.signal, request, post);
+  const hub = new EventHub(openEvents(session.binding), {
+    set: (run, ms) => window.setTimeout(run, ms),
+    clear: (handle) => window.clearTimeout(handle as number),
+  });
+  events = hub;
   const platform: Platform = {
     ...files,
     mode: "web",
@@ -53,10 +135,12 @@ async function startWorkspace(session: BrowserSession, version: string, bootstra
         throw error;
       }
     },
-    listen: (name, receive) => listen(session.binding, name, receive),
+    listen: <T>(name: string, receive: (event: { payload: T }) => void) =>
+      hub.subscribe(name, (payload) => receive({ payload: payload as T })),
     signOut: () => {
-      void post("/logout", {}, session.binding).then(() => {
+      void post("/logout", {}, session.binding).then(async () => {
         identity?.postMessage(null);
+        await forgetBrowserData(session, files.forgetHandles);
         reload("/?signedOut=1");
       }, (error) => {
         if (error.status === 401) reload("/?signedOut=1");
@@ -85,52 +169,15 @@ async function startWorkspace(session: BrowserSession, version: string, bootstra
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") void verify();
   });
+  // The browser's own leave-page prompt while a SQL file has unsaved changes or a job runs (not for reload()).
+  window.addEventListener("beforeunload", (event) => {
+    if (leaving || !hasUnsavedWork()) return;
+    event.preventDefault();
+    event.returnValue = "";
+  });
   window.setInterval(() => void verify(), 30_000);
   const { start } = bootstrap ?? await import("./bootstrap");
   await start(platform);
-}
-
-async function listen<T>(binding: string, event: string, receive: (data: { payload: T }) => void): Promise<() => void> {
-  const controller = new AbortController();
-  const abort = () => controller.abort();
-  pageRequests.signal.addEventListener("abort", abort, { once: true });
-  const close = () => { abort(); pageRequests.signal.removeEventListener("abort", abort); };
-  try {
-    const response = await fetch(`${entryPath}/events`, {
-      cache: "no-store", headers: { "X-DataTrip-Session": binding, Accept: "text/event-stream" },
-      signal: controller.signal,
-    });
-    if (!response.ok || !response.body) throw new Error("Could not subscribe to job progress");
-    const reader = response.body.getReader();
-    void (async () => {
-      const decoder = new TextDecoder();
-      let buffer = "";
-      try {
-        for (;;) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          let end: number;
-          while ((end = buffer.indexOf("\n\n")) !== -1) {
-            const lines = buffer.slice(0, end).split("\n");
-            buffer = buffer.slice(end + 2);
-            const data = lines.find((line) => line.startsWith("data: "));
-            if (data && lines.includes(`event: ${event}`)) receive({ payload: JSON.parse(data.slice(6)) as T });
-          }
-          if (buffer.length > 512 * 1024) break;
-        }
-      } catch {
-        // The running request returns the final state independently of SSE.
-      } finally {
-        close();
-        reader.releaseLock();
-      }
-    })();
-    return close;
-  } catch (error) {
-    close();
-    throw error;
-  }
 }
 
 function memoryPreferences(): Platform["preferences"] {

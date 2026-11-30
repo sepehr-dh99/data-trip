@@ -90,7 +90,8 @@ async function launch(auth, { dir = `case-${++serial}`, sessionSeconds = 300, in
   const file = `${temp}/current.yml`;
   await writeFile(file, JSON.stringify({
     bind: origin.slice(7), publicOrigin: origin, dataDir: `${temp}/${dir}`, assetsDir: "dist-web",
-    workspaceKeyEnv: "DATATRIP_TEST_KEY", auth, sessionSeconds, ...endpoints,
+    // Fixtures (Vault, databases) listen on loopback; cases that check the default deny override this.
+    workspaceKeyEnv: "DATATRIP_TEST_KEY", auth, sessionSeconds, allowPrivateNetworks: true, ...endpoints,
     ...(providers && { openaiUrl: `${issuer}v1`, ollamaUrl: issuer }),
   }));
   child = spawn(bin, ["--config", file], { env, stdio: ["ignore", "ignore", "pipe"] });
@@ -133,7 +134,7 @@ function browser(origin) {
   return { send, token: () => cookies.get("datatrip_session"), setBinding: (value) => { binding = value; } };
 }
 const local = { local: { users } };
-const oidc = { oidc: { issuer, clientId: "datatrip-fixture" } };
+const oidc = { oidc: { issuer, clientId: "datatrip-fixture", allowAnyIssuerUser: true } };
 const credentials = (username) => ({ username, password: `${username}-test` });
 async function entry(client) {
   const { version, ...options } = (await client.send("session")).value;
@@ -155,7 +156,8 @@ async function loginOidc(client, kind) {
 try {
   assert.match(await launch({}, { invalid: true }), /Enable at least one/);
   assert.match(await launch({ anonymous: true, local: { users: [{ ...users[0], passwordHash: "plain" }] } }, { invalid: true }), /Invalid local account/);
-  assert.match(await launch({ anonymous: true, oidc: { issuer: "http://127.0.0.1:1/", clientId: "fixture" } }, { invalid: true }), /OIDC discovery failed/);
+  assert.match(await launch({ anonymous: true, oidc: { issuer: "http://127.0.0.1:1/", clientId: "fixture", allowAnyIssuerUser: true } }, { invalid: true }), /OIDC discovery failed/);
+  assert.match(await launch({ anonymous: true, oidc: { issuer, clientId: "fixture" } }, { invalid: true }), /OIDC needs allowedSubjects/);
   const guestOrigin = await launch({ anonymous: true });
   const guest = browser(guestOrigin);
   assert.deepEqual(await entry(guest), { session: null, anonymous: true, local: false, oidc: false });
@@ -191,6 +193,16 @@ try {
   assert.equal((await saveConnection(restricted, sentinel)).status, 403);
   assert.equal((await saveVault(restricted)).status, 200);
   assert.match((await saveVault(restricted, { ...vaultProfile, address: `${issuer}other` })).value.message, /outside the instance's allowed servers/);
+  await stop();
+  const privateDenied = browser(await launch({ anonymous: true }, { endpoints: { allowPrivateNetworks: false } }));
+  assert.equal((await privateDenied.send("login/guest", {})).status, 200);
+  for (const host of ["127.0.0.1", "localhost", "169.254.169.254", "::ffff:10.0.0.1"]) {
+    const refused = await privateDenied.send("operations/test_connection", { config: { ...postgres, host }, password: "x" });
+    assert.match(refused.value.message, /private, loopback or link-local/, host);
+  }
+  assert.equal((await saveVault(privateDenied)).status, 200);
+  const internalVault = await privateDenied.send("operations/vault_token_info", { profile: vaultProfile, token: "fixture-vault-token" });
+  assert.match(internalVault.value.message, /private, loopback or link-local/);
   await stop();
   const denyAll = browser(await launch({ anonymous: true }, { endpoints: { restrictDatabaseEndpoint: true, restrictVaultServer: true } }));
   assert.equal((await denyAll.send("login/guest", {})).status, 200);
@@ -310,6 +322,12 @@ try {
   assert.equal(await loginOidc(oidcOnly, "audience"), null);
   assert.ok((await loginOidc(oidcOnly)).workspaceId);
   await stop();
+  const listed = browser(await launch({ oidc: { ...oidc.oidc, allowAnyIssuerUser: false, allowedSubjects: ["someone-else"] } }));
+  assert.equal(await loginOidc(listed, "subject"), null);
+  await stop();
+  const subject = browser(await launch({ oidc: { ...oidc.oidc, allowAnyIssuerUser: false, allowedSubjects: ["oidc-user"] } }));
+  assert.ok((await loginOidc(subject)).workspaceId);
+  await stop();
   const dual = browser(await launch({ ...local, ...oidc }));
   assert.deepEqual(await entry(dual), { session: null, anonymous: false, local: true, oidc: true });
   assert.equal((await dual.send("login/local", credentials("alpha"))).status, 200);
@@ -319,6 +337,8 @@ try {
   const temporary = (await mixed.send("login/guest", {})).value;
   const named = (await mixed.send("login/local", credentials("alpha"))).value;
   assert.notEqual(temporary.workspaceId, named.workspaceId);
+  // The replaced guest session closes in the background.
+  for (let i = 0; i < 50 && (await readdir(`${temp}/mixed/guests`)).length; i += 1) await wait(100);
   assert.deepEqual(await readdir(`${temp}/mixed/guests`), []);
   if (process.env.DATATRIP_TEST_EXPIRY === "1") {
     await wait(31_000);

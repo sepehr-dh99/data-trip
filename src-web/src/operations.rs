@@ -1,12 +1,7 @@
 //! Versioned, explicitly registered operations and their hosted policy.
 use crate::files::{self, Purpose};
 use crate::runtime::{BrowserSession, Runtime, WebError, WebResult};
-use axum::{
-    extract::{rejection::JsonRejection, State},
-    http::{HeaderMap, StatusCode},
-    routing::post,
-    Json, Router,
-};
+use axum::{extract::State, http::StatusCode, routing::post, Router};
 use datatrip_core::{
     ai::{self, AiRequest},
     commands as core,
@@ -35,11 +30,11 @@ macro_rules! operations {
         }
         $(
             async fn $name(
-                State($runtime): State<Arc<Runtime>>, headers: HeaderMap,
-                body: Result<Json<Value>, JsonRejection>,
+                State($runtime): State<Arc<Runtime>>, request: axum::extract::Request,
             ) -> WebResult<axum::response::Response> {
-                let $session = $runtime.authorized(&headers).await?;
-                let Json(body) = body.map_err(|_| invalid_arguments())?;
+                // Authorize before reading the body.
+                let $session = $runtime.authorized(request.headers()).await?;
+                let body = read_json(request).await?;
                 #[derive(serde::Deserialize)]
                 #[serde(rename_all = "camelCase")]
                 struct Args { $($arg: $kind,)* }
@@ -65,6 +60,74 @@ fn check_secret(secret: Option<&str>) -> WebResult<()> {
         ));
     }
     Ok(())
+}
+
+/// Largest operation request (SQL text, file contents written through `write_text_file`).
+const OPERATION_BODY_LIMIT: usize = 10 * 1024 * 1024;
+
+async fn read_json(request: axum::extract::Request) -> WebResult<Value> {
+    let json = request
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim_start().starts_with("application/json"));
+    if !json {
+        return Err(invalid_arguments());
+    }
+    let bytes = axum::body::to_bytes(request.into_body(), OPERATION_BODY_LIMIT)
+        .await
+        .map_err(|_| {
+            WebError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Request exceeds the size limit",
+            )
+        })?;
+    serde_json::from_slice(&bytes).map_err(|_| invalid_arguments())
+}
+
+/// Audit line for an outbound connection attempt: driver and target only, never credentials.
+fn audit_target(session: &BrowserSession, action: &str, config: &ConnectionConfig) {
+    let target = match config.driver {
+        Driver::Sqlite => "workspace-file".to_owned(),
+        Driver::Redis
+            if config
+                .redis
+                .as_ref()
+                .is_some_and(|redis| redis.mode == RedisMode::Sentinel) =>
+        {
+            config
+                .redis
+                .as_ref()
+                .map(|redis| redis.sentinels.join(","))
+                .unwrap_or_default()
+        }
+        _ => format!(
+            "{}:{}",
+            config.host.as_deref().unwrap_or_default(),
+            config.port.map(|port| port.to_string()).unwrap_or_default()
+        ),
+    };
+    let via = if config
+        .ssh_profile_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty())
+    {
+        "ssh"
+    } else {
+        "direct"
+    };
+    crate::runtime::audit(
+        action,
+        &[
+            ("workspace", &session.workspace.id.to_string()),
+            (
+                "driver",
+                &format!("{:?}", config.driver).to_ascii_lowercase(),
+            ),
+            ("target", &target),
+            ("via", via),
+        ],
+    );
 }
 
 fn invalid_arguments() -> WebError {
@@ -343,6 +406,7 @@ operations! {
     test_connection(rt, s, config: ConnectionConfig, password: Option<String>, vault_token: Option<String>, sentinel_password: Option<String>) {
         validated_config(&rt, &config)?;
         files::database_files(&s.workspace.dir, &config)?;
+        audit_target(&s, "connection-test", &config);
         Ok::<_, WebError>(core::test_connection(&s.core, config, password, vault_token, sentinel_password).await?)
     }
     open_session(rt, s, connection_id: String, database: Option<String>) {
@@ -353,6 +417,7 @@ operations! {
         }
         let _mutation = s.workspace.mutating_connections.lock().await;
         validate_saved(&rt, &s, &connection_id).await?;
+        audit_target(&s, "connection-open", &s.core.store.get_connection(&connection_id).await?);
         Ok::<_, WebError>(core::open_session(&s.core, connection_id, database).await?)
     }
     close_session(_rt, s, session_id: String) { Ok::<_, WebError>(core::close_session(&s.core, session_id).await?) }
@@ -457,7 +522,7 @@ operations! {
     }
     import_preview(_rt, s, path: String, format: Option<ImportFormat>, check_types: Option<Vec<Option<String>>>) {
         let file = files::resolve(&s, &path, &[Purpose::Import], true)?;
-        Ok::<_, WebError>(import::import_preview(file, format, check_types).await?)
+        Ok::<_, WebError>(import::import_preview(file, format, check_types, Some(import::PreviewLimits::HOSTED)).await?)
     }
     import_run(_rt, s, session_id: String, path: String, request: ImportRequest, run_id: String) {
         let path = files::resolve(&s, &path, &[Purpose::Import], true)?;

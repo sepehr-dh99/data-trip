@@ -512,7 +512,8 @@ export class AiAssist {
     const req: AiRequest = {
       provider: s.ai.provider,
       model: modelFor(s),
-      baseUrl: s.ai.provider === "openai" && s.ai.baseUrl ? s.ai.baseUrl : null,
+      // Hosted: the server's configured endpoint is used; a base URL saved on desktop is never sent.
+      baseUrl: isDesktop() && s.ai.provider === "openai" && s.ai.baseUrl ? s.ai.baseUrl : null,
       mode,
       prompt,
       driver: this.host.driver(),

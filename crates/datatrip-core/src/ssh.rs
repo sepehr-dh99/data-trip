@@ -350,6 +350,29 @@ struct ForwardEntry {
     local_port: u16,
     refs: usize,
     shutdown: watch::Sender<bool>,
+    /// Hosted only: deadlines of the driver connections expected through this forward, one per
+    /// `acquire`. Other local connections are dropped, so a forward cannot be ridden by anyone else.
+    expected: Vec<std::time::Instant>,
+}
+
+/// Hosted forwards accept a connection only within this long after a lease was acquired for it.
+const HOSTED_ACCEPT_WINDOW: Duration = Duration::from_secs(20);
+
+fn add_ticket(tickets: &mut Vec<std::time::Instant>, deadline: std::time::Instant) {
+    if tickets.len() >= 16 {
+        tickets.remove(0);
+    }
+    tickets.push(deadline);
+}
+
+/// Drops expired deadlines and consumes the oldest remaining one; false when none is left.
+fn take_ticket(tickets: &mut Vec<std::time::Instant>, now: std::time::Instant) -> bool {
+    tickets.retain(|deadline| *deadline > now);
+    if tickets.is_empty() {
+        return false;
+    }
+    tickets.remove(0);
+    true
 }
 
 struct Inner {
@@ -410,11 +433,33 @@ impl Inner {
     }
 
     fn try_ref(&self, key: &ForwardKey) -> Option<u16> {
+        let hosted = self.hosted();
         let mut f = lock(&self.forwards);
         f.get_mut(key).map(|e| {
             e.refs += 1;
+            if hosted {
+                add_ticket(
+                    &mut e.expected,
+                    std::time::Instant::now() + HOSTED_ACCEPT_WINDOW,
+                );
+            }
             e.local_port
         })
+    }
+
+    /// Hosted instances (with a profile policy) serve several users from one process.
+    fn hosted(&self) -> bool {
+        self.profile_policy.is_some()
+    }
+
+    /// Whether an accepted local connection is one the lease holder announced (always on desktop).
+    fn accept_expected(&self, key: &ForwardKey) -> bool {
+        if !self.hosted() {
+            return true;
+        }
+        lock(&self.forwards)
+            .get_mut(key)
+            .is_some_and(|e| take_ticket(&mut e.expected, std::time::Instant::now()))
     }
 
     fn release(self: &Arc<Self>, key: &ForwardKey) {
@@ -446,7 +491,8 @@ impl Inner {
         };
         let inner = self.clone();
         let pid = key.0.clone();
-        tokio::spawn(async move {
+        // May run from `ForwardLease::drop` outside a runtime: `rt::spawn` never panics there.
+        crate::rt::spawn(async move {
             tokio::time::sleep(IDLE_CLOSE).await;
             inner.close_if_idle(pid, epoch).await;
         });
@@ -511,7 +557,7 @@ fn spawn_accept_loop(
     local_port: u16,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    tokio::spawn(async move {
+    crate::rt::spawn(async move {
         loop {
             tokio::select! {
                 _ = shutdown.changed() => break,
@@ -523,11 +569,15 @@ fn spawn_accept_loop(
                             continue;
                         }
                     };
+                    if !inner.accept_expected(&key) {
+                        drop(tcp);
+                        continue;
+                    }
                     let _ = tcp.set_nodelay(true);
                     let inner = inner.clone();
                     let rx = shutdown.clone();
                     let (pid, host, port) = key.clone();
-                    tokio::spawn(async move {
+                    crate::rt::spawn(async move {
                         // Reconnects the SSH session transparently when it dropped.
                         let conn = match inner.ensure_conn(pid).await {
                             Ok(c) => c,
@@ -624,6 +674,11 @@ impl TunnelManager {
                     local_port,
                     refs: 1,
                     shutdown: tx,
+                    expected: if inner.hosted() {
+                        vec![std::time::Instant::now() + HOSTED_ACCEPT_WINDOW]
+                    } else {
+                        Vec::new()
+                    },
                 },
             );
             spawn_accept_loop(inner.clone(), listener, key.clone(), local_port, rx);
@@ -680,5 +735,27 @@ impl TunnelManager {
 
     pub fn trust_host(&self, host: &str, port: u16, fingerprint: &str) -> AppResult<()> {
         self.inner.known.trust(host, port, fingerprint)
+    }
+}
+
+#[cfg(test)]
+mod forward_ticket_tests {
+    use super::{add_ticket, take_ticket};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn hosted_forward_accepts_only_expected_connections() {
+        let now = Instant::now();
+        let mut tickets = Vec::new();
+        assert!(!take_ticket(&mut tickets, now));
+        add_ticket(&mut tickets, now + Duration::from_secs(20));
+        assert!(take_ticket(&mut tickets, now));
+        assert!(!take_ticket(&mut tickets, now));
+        add_ticket(&mut tickets, now + Duration::from_secs(1));
+        assert!(!take_ticket(&mut tickets, now + Duration::from_secs(2)));
+        for _ in 0..20 {
+            add_ticket(&mut tickets, now + Duration::from_secs(20));
+        }
+        assert_eq!(tickets.len(), 16);
     }
 }

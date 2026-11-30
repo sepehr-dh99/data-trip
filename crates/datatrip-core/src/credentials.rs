@@ -16,6 +16,16 @@ use std::time::{Duration, Instant};
 
 type ConnectionPolicy = dyn Fn(&ConnectionConfig) -> AppResult<ConnectionConfig> + Send + Sync;
 type VaultPolicy = dyn Fn(VaultConfig) -> AppResult<VaultConfig> + Send + Sync;
+/// Bytes a workspace SQLite database may grow to, given its resolved path (hosted quota).
+pub type SqliteBudget = dyn Fn(&str) -> u64 + Send + Sync;
+
+/// Hosted-only connection limits, installed with `with_hosted_policy`.
+pub struct HostedOptions {
+    /// Destination policy for database, Redis Sentinel and Kafka broker addresses.
+    pub egress: Arc<crate::egress::EgressPolicy>,
+    pub force_read_only: bool,
+    pub sqlite_budget: Arc<SqliteBudget>,
+}
 
 #[derive(Clone)]
 pub struct CredentialSource {
@@ -25,7 +35,8 @@ pub struct CredentialSource {
     tunnels: Arc<TunnelManager>,
     hosted: Option<Arc<ConnectionPolicy>>,
     vault_policy: Option<Arc<VaultPolicy>>,
-    sentinel_endpoints: Option<Arc<[std::net::SocketAddr]>>,
+    egress: Option<Arc<crate::egress::EgressPolicy>>,
+    sqlite_budget: Option<Arc<SqliteBudget>>,
     force_read_only: bool,
 }
 
@@ -89,7 +100,8 @@ impl CredentialSource {
             tunnels,
             hosted: None,
             vault_policy: None,
-            sentinel_endpoints: None,
+            egress: None,
+            sqlite_budget: None,
             force_read_only: false,
         }
     }
@@ -98,14 +110,27 @@ impl CredentialSource {
         mut self,
         resolve: impl Fn(&ConnectionConfig) -> AppResult<ConnectionConfig> + Send + Sync + 'static,
         vault_policy: impl Fn(VaultConfig) -> AppResult<VaultConfig> + Send + Sync + 'static,
-        sentinel_endpoints: Option<Arc<[std::net::SocketAddr]>>,
-        force_read_only: bool,
+        options: HostedOptions,
     ) -> Self {
         self.hosted = Some(Arc::new(resolve));
         self.vault_policy = Some(Arc::new(vault_policy));
-        self.sentinel_endpoints = sentinel_endpoints;
-        self.force_read_only = force_read_only;
+        self.egress = Some(options.egress);
+        self.sqlite_budget = Some(options.sqlite_budget);
+        self.force_read_only = options.force_read_only;
         self
+    }
+
+    /// Hosted only: checks the destination of a direct connection and pins it (see `egress`).
+    /// Through an SSH tunnel the database host is resolved by the bastion, which the operator allowlists.
+    async fn hosted_destination(&self, cfg: &ConnectionConfig) -> AppResult<ConnectionConfig> {
+        let tunneled = cfg
+            .ssh_profile_id
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty());
+        match &self.egress {
+            Some(policy) if !tunneled => crate::egress::pin_connection(policy, cfg).await,
+            _ => Ok(cfg.clone()),
+        }
     }
 
     pub fn is_hosted(&self) -> bool {
@@ -243,7 +268,11 @@ impl CredentialSource {
                 cfg
             };
             if self.is_hosted() && cfg.driver == Driver::Sqlite {
-                return db::sqlite::connect_hosted(cfg).await;
+                let budget = self
+                    .sqlite_budget
+                    .as_ref()
+                    .map(|budget| budget(cfg.file_path.as_deref().unwrap_or_default()));
+                return db::sqlite::connect_hosted(cfg, budget).await;
             }
             if db::redis::is_sentinel(cfg) {
                 let tunnels = cfg
@@ -257,13 +286,32 @@ impl CredentialSource {
                     password,
                     sentinel_password,
                     tunnels,
-                    self.sentinel_endpoints.as_deref(),
+                    self.egress.as_deref(),
                 )
                 .await;
             }
-            let (tcfg, lease) = self.tunnel_config(cfg).await?;
+            let checked = self.hosted_destination(cfg).await?;
+            let (tcfg, lease) = self.tunnel_config(&checked).await?;
             match db::connect(&tcfg, password, self.is_hosted()).await {
                 Ok(mut c) => {
+                    // librdkafka follows broker advertisements: refuse clusters that advertise
+                    // internal addresses (the deployment egress filter still applies before this).
+                    let brokers = match &c.conn {
+                        db::DbConn::Kafka(kafka) if self.egress.is_some() => {
+                            Some(db::kafka::broker_endpoints(kafka))
+                        }
+                        _ => None,
+                    };
+                    if let (Some(policy), Some(brokers)) = (self.egress.as_deref(), brokers) {
+                        let checked = match brokers.await {
+                            Ok(brokers) => crate::egress::check_brokers(policy, &brokers).await,
+                            Err(e) => Err(e),
+                        };
+                        if let Err(e) = checked {
+                            c.conn.close().await;
+                            return Err(e);
+                        }
+                    }
                     c.tunnel = lease;
                     Ok(c)
                 }
@@ -488,7 +536,7 @@ impl CredentialSource {
         Box::pin(async move {
             let r = self.resolve_inner(cfg, None, None, true).await?;
             let config = match &self.hosted {
-                Some(resolve) => resolve(&r.config)?,
+                Some(resolve) => self.hosted_destination(&resolve(&r.config)?).await?,
                 None => r.config,
             };
             let (tcfg, _lease) = self.tunnel_config(&config).await?;

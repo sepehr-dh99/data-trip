@@ -42,3 +42,27 @@ export const preferences: Platform["preferences"] = {
   getItem: (key) => platform.preferences.getItem(key),
   setItem: (key, value) => platform.preferences.setItem(key, value),
 };
+
+// Unsaved work, for the browser's own leave-page prompt (web) — no UI of its own.
+let jobs = 0;
+let unsavedFiles: () => boolean = () => false;
+/** Counts a long-running job (Import data, Run SQL file) until `work` settles. */
+export function trackJob<T>(work: Promise<T>): Promise<T> {
+  jobs += 1;
+  return work.finally(() => {
+    jobs -= 1;
+  });
+}
+/** The shell reports whether any console bound to a SQL file has unsaved changes. */
+export const setUnsavedFilesCheck = (check: () => boolean): void => {
+  unsavedFiles = check;
+};
+/** A job is running or a SQL file has unsaved changes. */
+export const hasUnsavedWork = (): boolean => {
+  if (jobs > 0) return true;
+  try {
+    return unsavedFiles();
+  } catch {
+    return false;
+  }
+};

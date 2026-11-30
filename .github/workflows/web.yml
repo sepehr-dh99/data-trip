@@ -30,6 +30,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+          components: clippy
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: ./src-web -> target
@@ -40,9 +41,18 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/datatrip-browser" playwright
           "$RUNNER_TEMP/datatrip-browser/node_modules/.bin/playwright" install --with-deps chromium firefox webkit
       - run: node scripts/check-operation-parity.mjs
+      - run: node scripts/test-web-client.mjs
+      - run: cargo clippy --locked --manifest-path src-web/Cargo.toml -- -D warnings
       - run: cargo test --locked --manifest-path src-web/Cargo.toml
-      - run: cargo test --manifest-path crates/datatrip-core/Cargo.toml
-      - run: cargo test --manifest-path crates/datatrip-import-format/Cargo.toml
+      # crates/*/Cargo.lock is not committed, so `--locked` cannot apply to the shared crates.
+      # Seeding their lockfiles from the committed src-web lock pins the same dependency
+      # versions the web server ships with; the shared target dir reuses its build.
+      - name: Shared crate tests (versions from src-web/Cargo.lock)
+        run: |
+          cp src-web/Cargo.lock crates/datatrip-core/Cargo.lock
+          cp src-web/Cargo.lock crates/datatrip-import-format/Cargo.lock
+          cargo test --manifest-path crates/datatrip-core/Cargo.toml --target-dir src-web/target
+          cargo test --manifest-path crates/datatrip-import-format/Cargo.toml --target-dir src-web/target
       - name: Verify HTTP uses the shared native PostgreSQL operations
         run: |
           export DATATRIP_WEB_WORKSPACE_KEY="$(openssl rand -hex 32)"

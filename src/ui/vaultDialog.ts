@@ -1,5 +1,5 @@
 // Vault profiles manager: two panes (profiles + editor). Replacing a token = paste into the big field.
-import { open } from "../platform";
+import { isDesktop, open } from "../platform";
 import type { VaultProfile, VaultTokenSource } from "../types";
 import { clear, errMsg, h, icon } from "./dom";
 import { confirmDialog } from "./confirm";
@@ -28,6 +28,9 @@ const SOURCES: [VaultTokenSource, string][] = [
   ["file", "Token file"],
   ["env", "VAULT_TOKEN env"],
 ];
+/** Workstation token files and the environment are desktop-only (kept visible on web only for a profile already using one). */
+const sourcesFor = (current: VaultTokenSource): [VaultTokenSource, string][] =>
+  isDesktop() ? SOURCES : SOURCES.filter(([v]) => v === "keychain" || v === "oidc" || v === current);
 
 const blank = (): VaultProfile => ({ id: "", name: "", address: "", namespace: "", tokenSource: "keychain", tokenFile: "", caCertPath: "", skipTlsVerify: false, color: CONN_COLORS[3] });
 
@@ -152,7 +155,7 @@ export function openVaultProfilesDialog(opts: VaultDialogOpts = {}): void {
     });
 
     // ----- token source
-    const segBtns = SOURCES.map(([v, label]) => {
+    const segBtns = sourcesFor(source).map(([v, label]) => {
       const b = h("button", { class: "seg-btn", type: "button", role: "radio" }, label);
       b.addEventListener("click", () => {
         source = v;
@@ -195,7 +198,7 @@ export function openVaultProfilesDialog(opts: VaultDialogOpts = {}): void {
       ti.input.value = pendingToken;
       pendingToken = "";
     }
-    const pastePane = h("div", { class: "vault-stack" }, ti.el, h("span", { class: "vault-hint" }, "Paste (or press Enter) to save it in the system keychain and check it with Vault. Tokens expire — paste a new one anytime, here or from the chip in the sidebar."));
+    const pastePane = h("div", { class: "vault-stack" }, ti.el, h("span", { class: "vault-hint" }, `Paste (or press Enter) to save it ${isDesktop() ? "in the system keychain" : "(encrypted) in your workspace"} and check it with Vault. Tokens expire — paste a new one anytime, here or from the chip in the sidebar.`));
     const filePane = h("div", { class: "vault-stack" }, h("div", { class: "row2 tight" }, inFile, browse(inFile, "Choose Vault token file")), h("span", { class: "vault-hint" }, "Re-read on every connection — keep your script writing the file."));
     const envPane = h("div", { class: "vault-note" }, "Reads VAULT_TOKEN from the environment DataTrip was started in.");
 

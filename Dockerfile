@@ -47,6 +47,6 @@ USER 10001:10001
 EXPOSE 8080
 VOLUME ["/data"]
 HEALTHCHECK --interval=15s --timeout=3s --start-period=15s \
-    CMD ["/usr/local/bin/datatrip-web", "healthcheck"]
+    CMD ["/usr/local/bin/datatrip-web", "healthcheck", "--config", "/etc/datatrip/web.yml"]
 ENTRYPOINT ["/usr/local/bin/datatrip-web"]
 CMD ["--config", "/etc/datatrip/web.yml"]

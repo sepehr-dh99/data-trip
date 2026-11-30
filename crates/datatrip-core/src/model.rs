@@ -179,6 +179,9 @@ pub enum VaultTokenSource {
 pub struct VaultConfig {
     #[serde(skip)]
     pub hosted: bool,
+    /// Hosted only: destination policy for the Vault server (set by the web adapter).
+    #[serde(skip)]
+    pub egress: Option<std::sync::Arc<crate::netpolicy::EgressPolicy>>,
     /// e.g. "https://vault.example.com:8200". Falls back to the VAULT_ADDR env var.
     #[serde(default)]
     pub address: Option<String>,
@@ -537,6 +540,7 @@ pub struct RedisScanResult {
 /// - set:  `value` = [string]
 /// - zset: `value` = [{ "member": string, "score": number|string }]  (ascending by score)
 /// - stream: `value` = [{ "id": string, "fields": { name: value } }] (oldest first)
+///
 /// Binary-unsafe bytes are rendered as "0x…" hex like SQL binary cells.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

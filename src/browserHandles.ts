@@ -1,4 +1,6 @@
 // Browser-granted SQL file access. Handle IDs are opaque and scoped to the workspace.
+import { permissionStep } from "./webClient";
+
 type WritableFile = {
   write(bytes: Blob): Promise<void>;
   close(): Promise<void>;
@@ -17,6 +19,22 @@ type FilePickers = Window & {
 const isBrowserFile = (path: string): boolean => path.startsWith("browser-file/");
 const pickers = window as FilePickers;
 const fileChanged = (name: string) => new Error(`FILE_CHANGED: ${name} was changed on disk after you opened it.`);
+/** Transient user activation (a click / key press just now): browsers only show a permission prompt then. */
+const userActive = (): boolean => (navigator as Navigator & { userActivation?: { isActive: boolean } }).userActivation?.isActive ?? false;
+/** Off-gesture access to a file whose permission must be asked again: retried on the next save / open. */
+export const PERMISSION_DEFERRED = "PERMISSION_DEFERRED";
+
+/**
+ * Checks (and only inside a user action, when `allowRequest`, asks for) access to a stored handle. A "prompt" state
+ * outside a user action throws PERMISSION_DEFERRED instead of calling requestPermission (which would throw).
+ */
+async function ensurePermission(handle: Handle, mode: "read" | "readwrite", allowRequest: boolean): Promise<void> {
+  const step = permissionStep(await handle.queryPermission({ mode }), allowRequest, userActive());
+  if (step === "ok") return;
+  if (step === "request" && await handle.requestPermission({ mode }) === "granted") return;
+  if (step === "defer") throw new Error(`${PERMISSION_DEFERRED}: Allow access to ${handle.name} when you next save or open it.`);
+  throw new Error(mode === "read" ? "Permission to read this file was denied" : "Permission to save this file was denied");
+}
 
 export function browserHandles(workspaceId: string, guest: boolean) {
   let database: Promise<IDBDatabase> | undefined;
@@ -62,12 +80,10 @@ export function browserHandles(workspaceId: string, guest: boolean) {
     return handle;
   }
 
-  async function file(id: string): Promise<File> {
+  /** `allowRequest`: may ask for permission (only effective inside a user action); false for background checks. */
+  async function file(id: string, allowRequest = true): Promise<File> {
     const handle = await get(id);
-    const mode = { mode: "read" } as const;
-    if (await handle.queryPermission(mode) !== "granted") {
-      if (await handle.requestPermission(mode) !== "granted") throw new Error("Permission to read this file was denied");
-    }
+    await ensurePermission(handle, "read", allowRequest);
     return handle.getFile();
   }
 
@@ -75,10 +91,7 @@ export function browserHandles(workspaceId: string, guest: boolean) {
     id: string, text: string, expectedMtimeMs: number | null, bom: boolean,
   ): Promise<{ mtimeMs: number }> {
     const handle = await get(id);
-    const mode = { mode: "readwrite" } as const;
-    if (await handle.queryPermission(mode) !== "granted") {
-      if (await handle.requestPermission(mode) !== "granted") throw new Error("Permission to save this file was denied");
-    }
+    await ensurePermission(handle, "readwrite", true);
     const before = await handle.getFile();
     if (expectedMtimeMs !== null && before.lastModified !== expectedMtimeMs) throw fileChanged(before.name);
     const stream = await handle.createWritable();
@@ -93,10 +106,25 @@ export function browserHandles(workspaceId: string, guest: boolean) {
     return { mtimeMs: (await handle.getFile()).lastModified };
   }
 
+  /** Sign-out: closes and deletes this workspace's handle database (datatrip-files-<workspace>). */
+  async function forget(): Promise<void> {
+    memory.clear();
+    const opened = database;
+    database = undefined;
+    if (opened) (await opened.catch(() => null))?.close();
+    if (guest) return;
+    await new Promise<void>((resolve, reject) => {
+      const request = indexedDB.deleteDatabase(`datatrip-files-${workspaceId}`);
+      request.onsuccess = () => resolve();
+      request.onerror = () => reject(request.error);
+    });
+  }
+
   return {
     isBrowserFile,
     file,
     save,
+    forget,
     open: pickers.showOpenFilePicker && (async () => {
       try {
         const [handle] = await pickers.showOpenFilePicker!({ multiple: false });

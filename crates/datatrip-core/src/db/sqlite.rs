@@ -10,17 +10,42 @@ use futures::StreamExt;
 use serde_json::Value;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteRow};
 use sqlx::{Column, Connection, Either, Executor, Row, SqliteConnection, TypeInfo, ValueRef};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 pub fn connect<'a>(
     cfg: &'a ConnectionConfig,
 ) -> futures::future::BoxFuture<'a, AppResult<Connected>> {
-    connect_file(cfg, false)
+    connect_file(cfg, None)
 }
 
+/// Upper bound for a workspace database file (the web adapter lowers it to the remaining quota).
+pub const HOSTED_MAX_BYTES: u64 = 128 * 1024 * 1024;
+/// Upper bound for a hosted connection's temp database (held in memory).
+const HOSTED_TEMP_BYTES: u64 = 64 * 1024 * 1024;
+/// A hosted statement is interrupted after this long (the web adapter's operation timeout).
+pub const HOSTED_STATEMENT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `max_bytes`: how large the database may grow (None: `HOSTED_MAX_BYTES`).
 pub fn connect_hosted(
     cfg: &ConnectionConfig,
+    max_bytes: Option<u64>,
 ) -> futures::future::BoxFuture<'_, AppResult<Connected>> {
-    connect_file(cfg, true)
+    connect_file(
+        cfg,
+        Some(max_bytes.unwrap_or(HOSTED_MAX_BYTES).min(HOSTED_MAX_BYTES)),
+    )
+}
+
+/// Hosted: caps the memory every SQLite connection of the process may allocate together
+/// (`sqlite3_hard_heap_limit64`). Allocations beyond it fail with SQLITE_NOMEM. Call once at startup.
+pub fn set_process_memory_limit(bytes: u64) {
+    let limit = i64::try_from(bytes).unwrap_or(i64::MAX);
+    // SAFETY: a process-wide setting; SQLite synchronizes it internally and initializes itself first.
+    unsafe {
+        libsqlite3_sys::sqlite3_hard_heap_limit64(limit);
+    }
 }
 
 /// Writes a consistent snapshot to a path selected by the web adapter.
@@ -42,9 +67,10 @@ pub async fn snapshot(source: &std::path::Path, destination: &str) -> AppResult<
 
 fn connect_file(
     cfg: &ConnectionConfig,
-    hosted: bool,
+    hosted_max_bytes: Option<u64>,
 ) -> futures::future::BoxFuture<'_, AppResult<Connected>> {
     Box::pin(async move {
+        let hosted = hosted_max_bytes.is_some();
         let path = match cfg.file_path.as_deref() {
             Some(p) if !p.trim().is_empty() => p.trim().to_string(),
             _ => {
@@ -54,6 +80,10 @@ fn connect_file(
             }
         };
         if !std::path::Path::new(&path).exists() {
+            if hosted {
+                // Never reveal server paths to hosted users.
+                return Err(AppError::new("SQLite database file not found"));
+            }
             return Err(AppError::new(format!(
                 "SQLite database file not found: {}",
                 path
@@ -63,8 +93,8 @@ fn connect_file(
             .filename(&path)
             .create_if_missing(false);
         let mut conn = SqliteConnection::connect_with(&opts).await?;
-        if hosted {
-            isolate(&mut conn, cfg.read_only).await?;
+        if let Some(max_bytes) = hosted_max_bytes {
+            isolate(&mut conn, cfg.read_only, max_bytes).await?;
         }
         if cfg.read_only && !hosted {
             run_simple(&mut conn, "PRAGMA query_only = ON").await?;
@@ -83,23 +113,41 @@ fn connect_file(
     })
 }
 
-/// The raw handle is only accessed while sqlx has stopped its worker. The callback has
-/// static code and either a null pointer or a marker; it never dereferences user data.
-pub async fn isolate(conn: &mut SqliteConnection, read_only: bool) -> AppResult<()> {
+async fn page_size(conn: &mut SqliteConnection, pragma: &str) -> AppResult<u64> {
+    scalar(conn, pragma)
+        .await?
+        .and_then(|size| size.parse::<u64>().ok())
+        .filter(|size| *size > 0)
+        .ok_or_else(|| AppError::new("Could not determine workspace SQLite page size"))
+}
+
+/// Hosted limits for one connection: the database may grow to `max_bytes`, the in-memory temp
+/// database to `HOSTED_TEMP_BYTES`; no ATTACH; each statement stops after `HOSTED_STATEMENT_LIMIT`
+/// or when `Interrupter::interrupt` is called.
+///
+/// The raw handle is only accessed while sqlx has stopped its worker. The authorizer has static code
+/// and either a null pointer or a marker; it never dereferences user data. The progress and trace
+/// callbacks only read the `StatementGuard` that SQLite owns until the connection closes.
+pub async fn isolate(
+    conn: &mut SqliteConnection,
+    read_only: bool,
+    max_bytes: u64,
+) -> AppResult<()> {
     use libsqlite3_sys::*;
     run_simple(
         conn,
         "PRAGMA trusted_schema = OFF; PRAGMA temp_store = MEMORY;",
     )
     .await?;
-    let page_size = scalar(conn, "PRAGMA page_size")
-        .await?
-        .and_then(|size| size.parse::<u64>().ok())
-        .filter(|size| *size > 0)
-        .ok_or_else(|| AppError::new("Could not determine workspace SQLite page size"))?;
+    let main_page = page_size(conn, "PRAGMA page_size").await?;
+    let temp_page = page_size(conn, "PRAGMA temp.page_size").await?;
     run_simple(
         conn,
-        &format!("PRAGMA max_page_count = {}", 128 * 1024 * 1024 / page_size),
+        &format!(
+            "PRAGMA max_page_count = {}; PRAGMA temp.max_page_count = {}",
+            (max_bytes / main_page).max(1),
+            (HOSTED_TEMP_BYTES / temp_page).max(1)
+        ),
     )
     .await?;
     if read_only {
@@ -112,9 +160,35 @@ pub async fn isolate(conn: &mut SqliteConnection, read_only: bool) -> AppResult<
     } else {
         std::ptr::null_mut()
     };
+    let guard = Arc::new(StatementGuard::new(raw as usize, HOSTED_STATEMENT_LIMIT));
+    register_guard(&guard);
+    let context = Arc::into_raw(guard).cast_mut().cast::<std::ffi::c_void>();
+    // SAFETY: `raw` is the open connection, exclusively locked from sqlx's worker. The function
+    // registration takes ownership of `context` (one strong count): SQLite passes it to
+    // `release_guard` when the connection closes, or immediately if the registration fails. The
+    // progress and trace callbacks are only registered once SQLite owns `context`, and SQLite never
+    // invokes them after closing the connection.
     let rc = unsafe {
         sqlite3_limit(raw, SQLITE_LIMIT_LENGTH, 16 * 1024 * 1024);
-        sqlite3_set_authorizer(raw, Some(authorize), marker)
+        sqlite3_limit(raw, SQLITE_LIMIT_ATTACHED, 0);
+        let owned = sqlite3_create_function_v2(
+            raw,
+            GUARD_FUNCTION.as_ptr().cast::<std::ffi::c_char>(),
+            0,
+            SQLITE_UTF8 | SQLITE_DIRECTONLY,
+            context,
+            Some(guard_function),
+            None,
+            None,
+            Some(release_guard),
+        );
+        if owned == SQLITE_OK {
+            sqlite3_progress_handler(raw, PROGRESS_STEPS, Some(progress), context);
+            sqlite3_trace_v2(raw, TRACE_STMT, Some(trace_statement), context);
+            sqlite3_set_authorizer(raw, Some(authorize), marker)
+        } else {
+            owned
+        }
     };
     if rc != SQLITE_OK {
         return Err(AppError::new(
@@ -122,6 +196,147 @@ pub async fn isolate(conn: &mut SqliteConnection, read_only: bool) -> AppResult<
         ));
     }
     Ok(())
+}
+
+/// Name of the no-op SQL function whose destructor frees the connection's `StatementGuard`.
+const GUARD_FUNCTION: &[u8] = b"datatrip_statement_guard\0";
+/// SQLite virtual machine steps between progress callbacks.
+const PROGRESS_STEPS: std::ffi::c_int = 10_000;
+/// `SQLITE_TRACE_STMT` (sqlite3.h): a prepared statement starts running.
+const TRACE_STMT: std::ffi::c_uint = 0x01;
+
+/// Per-connection statement deadline and cancel flag, read by the progress callback.
+///
+/// A statement's run starts when SQLite reports it (`TRACE_STMT`) or, for work SQLite does without
+/// that report (such as preparing the next statement), at the first progress callback after the
+/// connection was idle: progress callbacks arrive continuously while SQLite executes.
+struct StatementGuard {
+    /// Raw connection handle (registry key only; never dereferenced).
+    connection: usize,
+    limit_ms: u64,
+    /// Milliseconds since `clock_ms`'s origin.
+    run_start_ms: AtomicU64,
+    last_tick_ms: AtomicU64,
+    cancelled: AtomicBool,
+}
+
+/// Longer than this between progress callbacks means the connection was idle in between.
+const IDLE_GAP_MS: u64 = 2_000;
+
+fn clock_ms() -> u64 {
+    static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
+    let elapsed = ORIGIN.get_or_init(std::time::Instant::now).elapsed();
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
+impl StatementGuard {
+    fn new(connection: usize, limit: std::time::Duration) -> Self {
+        let now = clock_ms();
+        StatementGuard {
+            connection,
+            limit_ms: u64::try_from(limit.as_millis()).unwrap_or(u64::MAX),
+            run_start_ms: AtomicU64::new(now),
+            last_tick_ms: AtomicU64::new(now),
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
+    /// A new top-level statement starts running.
+    fn start(&self, now_ms: u64) {
+        self.cancelled.store(false, Ordering::SeqCst);
+        self.run_start_ms.store(now_ms, Ordering::SeqCst);
+        self.last_tick_ms.store(now_ms, Ordering::SeqCst);
+    }
+
+    /// Progress callback: true interrupts the running statement.
+    fn should_stop(&self, now_ms: u64) -> bool {
+        let last = self.last_tick_ms.swap(now_ms, Ordering::SeqCst);
+        if now_ms.saturating_sub(last) > IDLE_GAP_MS {
+            self.run_start_ms.store(now_ms, Ordering::SeqCst);
+        }
+        self.cancelled.load(Ordering::SeqCst)
+            || now_ms.saturating_sub(self.run_start_ms.load(Ordering::SeqCst)) > self.limit_ms
+    }
+}
+
+type GuardRegistry = Mutex<HashMap<usize, Weak<StatementGuard>>>;
+
+fn guards() -> &'static GuardRegistry {
+    static GUARDS: OnceLock<GuardRegistry> = OnceLock::new();
+    GUARDS.get_or_init(Default::default)
+}
+
+fn register_guard(guard: &Arc<StatementGuard>) {
+    let mut map = guards().lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, weak| weak.strong_count() > 0);
+    map.insert(guard.connection, Arc::downgrade(guard));
+}
+
+/// Stops the running statement of a hosted SQLite connection (Cancel, timeouts, session close).
+#[derive(Clone)]
+pub struct Interrupter(Arc<StatementGuard>);
+
+impl Interrupter {
+    pub fn interrupt(&self) {
+        self.0.cancelled.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The interrupter of a connection configured by `isolate` (None otherwise).
+pub async fn interrupter(conn: &mut SqliteConnection) -> Option<Interrupter> {
+    let mut handle = conn.lock_handle().await.ok()?;
+    let raw = handle.as_raw_handle().as_ptr() as usize;
+    let map = guards().lock().unwrap_or_else(|e| e.into_inner());
+    map.get(&raw).and_then(Weak::upgrade).map(Interrupter)
+}
+
+unsafe extern "C" fn guard_function(
+    context: *mut libsqlite3_sys::sqlite3_context,
+    _argc: std::ffi::c_int,
+    _argv: *mut *mut libsqlite3_sys::sqlite3_value,
+) {
+    libsqlite3_sys::sqlite3_result_null(context);
+}
+
+unsafe extern "C" fn release_guard(context: *mut std::ffi::c_void) {
+    if context.is_null() {
+        return;
+    }
+    // Reclaims the strong count handed to SQLite in `isolate`.
+    let guard = Arc::from_raw(context.cast_const().cast::<StatementGuard>());
+    let mut map = guards().lock().unwrap_or_else(|e| e.into_inner());
+    if map
+        .get(&guard.connection)
+        .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&guard)))
+    {
+        map.remove(&guard.connection);
+    }
+}
+
+unsafe extern "C" fn progress(context: *mut std::ffi::c_void) -> std::ffi::c_int {
+    // `context` stays valid until `release_guard`, which SQLite calls only after the last callback.
+    let guard = &*context.cast_const().cast::<StatementGuard>();
+    std::ffi::c_int::from(guard.should_stop(clock_ms()))
+}
+
+unsafe extern "C" fn trace_statement(
+    mask: std::ffi::c_uint,
+    context: *mut std::ffi::c_void,
+    _statement: *mut std::ffi::c_void,
+    sql: *mut std::ffi::c_void,
+) -> std::ffi::c_int {
+    if mask != TRACE_STMT || context.is_null() {
+        return 0;
+    }
+    // Trigger programs report "-- TRIGGER <name>"; they belong to the running statement.
+    let trigger = !sql.is_null()
+        && std::ffi::CStr::from_ptr(sql.cast_const().cast::<std::ffi::c_char>())
+            .to_bytes()
+            .starts_with(b"-- TRIGGER ");
+    if !trigger {
+        (*context.cast_const().cast::<StatementGuard>()).start(clock_ms());
+    }
+    0
 }
 
 unsafe extern "C" fn authorize(
@@ -521,4 +736,43 @@ pub fn list_databases<'a>(
         }
         Ok(out)
     })
+}
+
+#[cfg(test)]
+mod hosted_guard_tests {
+    use super::StatementGuard;
+    use std::time::Duration;
+
+    #[test]
+    fn statements_stop_after_the_limit_or_on_cancel() {
+        let guard = std::sync::Arc::new(StatementGuard::new(1, Duration::from_secs(60)));
+        guard.start(1_000);
+        assert!(!guard.should_stop(1_500));
+        // Continuous progress for longer than the limit interrupts the statement.
+        let mut now = 1_500;
+        while now < 61_500 {
+            now += 500;
+            if guard.should_stop(now) {
+                break;
+            }
+        }
+        assert!(now > 61_000 && now <= 61_500, "{now}");
+        // A new statement gets its own budget.
+        guard.start(70_000);
+        assert!(!guard.should_stop(70_100));
+        super::Interrupter(guard.clone()).interrupt();
+        assert!(guard.should_stop(70_200));
+        guard.start(80_000);
+        assert!(!guard.should_stop(80_100));
+    }
+
+    #[test]
+    fn idle_connections_start_a_new_run() {
+        let guard = StatementGuard::new(1, Duration::from_secs(60));
+        guard.start(0);
+        assert!(!guard.should_stop(10));
+        // Idle for ten minutes, then work without a statement report (e.g. a prepare).
+        assert!(!guard.should_stop(600_000));
+        assert!(!guard.should_stop(600_500));
+    }
 }
