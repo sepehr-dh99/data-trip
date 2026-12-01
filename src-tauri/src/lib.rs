@@ -23,7 +23,8 @@ pub fn run() {
         // v0.21: closing the window asks the frontend first (unsaved SQL files), see exit.rs.
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if exit::ask(window.app_handle(), "close") {
+                if exit::guards_close_of(window.label()) && exit::ask(window.app_handle(), "close")
+                {
                     api.prevent_close();
                 }
             }
@@ -131,7 +132,7 @@ pub fn run() {
                 code: None, api, ..
             } = &event
             {
-                if app.get_webview_window("main").is_some() && exit::ask(app, "quit") {
+                if app.get_webview_window(exit::MAIN_WINDOW).is_some() && exit::ask(app, "quit") {
                     api.prevent_exit();
                 }
             }

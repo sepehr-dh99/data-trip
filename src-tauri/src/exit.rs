@@ -12,6 +12,16 @@ use tauri::{AppHandle, Emitter, Runtime};
 /// Event asking the frontend whether DataTrip may quit; payload `"close"` (window) or `"quit"` (app).
 pub const QUIT_REQUESTED: &str = "quit-requested";
 
+/// Label of the app's main window (tauri.conf.json). Only closing this window means "close DataTrip".
+pub const MAIN_WINDOW: &str = "main";
+
+/// Whether closing the window `label` must go through the unsaved-files question. Other windows (the Vault
+/// sign-in window, which DataTrip closes itself once the login finishes) close normally: asking for them made
+/// the frontend quit the whole app (fixed in 0.6.1).
+pub fn guards_close_of(label: &str) -> bool {
+    label == MAIN_WINDOW
+}
+
 static GUARD: AtomicBool = AtomicBool::new(false);
 static APPROVED: AtomicBool = AtomicBool::new(false);
 
@@ -35,4 +45,16 @@ pub fn set_exit_guard(enabled: bool) {
 pub fn app_exit(app: AppHandle) {
     APPROVED.store(true, Ordering::SeqCst);
     app.exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_main_window_close_is_guarded() {
+        assert!(guards_close_of("main"));
+        assert!(!guards_close_of("vault-oidc"));
+        assert!(!guards_close_of(""));
+    }
 }

@@ -1614,3 +1614,6 @@ widgets in `src/ui/editor.ts`, wiring in `src/ui/console.ts`, styles in `src/sty
 
 ### v0.21 — initial bundle
 The web build's initial JavaScript must stay under 400 kB gzip (checked in `scripts/test-web-browser.mjs`). The help center and article texts (`src/ui/helpView.ts`, `src/help/articles.ts`) and the explain plan parser and view (`src/ui/explainPlan.ts`, `src/ui/explainView.ts`) now load on first use. `src/ui/help.ts` keeps the entry points (`openHelp`, `errorHelpButton`, `helpHint`) and the error → article matching (`src/help/errorHelp.ts`), so whether an error gets a "What does this mean?" button is still decided at once.
+
+### v0.21.1 (release 0.6.1) — quit guard only for the main window
+The unsaved-files guard (`exit.rs`) asked the frontend whenever *any* window was about to close. When the Vault OIDC sign-in window closed (DataTrip closes it once the login finishes, or the user closes it to cancel), the frontend took that as "close DataTrip" and quit the app. Only the main window (`exit::MAIN_WINDOW`, label `main`) now goes through the question (`exit::guards_close_of`); other windows close normally.
