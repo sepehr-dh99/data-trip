@@ -633,7 +633,7 @@ export function splitOptionsFor(driver: Driver): SplitOptions {
     case "postgres":
       return { brackets: false, dollarQuotes: true };
     case "mysql":
-      return { brackets: false, dollarQuotes: false, backslashEscapes: true };
+      return { brackets: false, dollarQuotes: false, backslashEscapes: true, hashComments: true };
     default:
       return { brackets: true, dollarQuotes: false };
   }

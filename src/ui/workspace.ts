@@ -8,6 +8,8 @@ import { typeInfo } from "./redis";
 import type { TabPane } from "./tabs";
 import { parseRemembered } from "./params";
 import type { RememberedParams } from "./params";
+import { parseResultsMode } from "./inlineResults";
+import type { ResultsMode } from "./inlineResults";
 import type { DdlKind } from "../types";
 
 export type WsKind = TabPane["kind"];
@@ -44,6 +46,8 @@ export interface WsConsole {
   file?: { path: string; mtimeMs: number | null; dirty: boolean } | null;
   /** v0.16: parameter values remembered for this console ("Remember values for this console"). */
   params?: RememberedParams | null;
+  /** v0.21: Results switch of this console (absent in older workspaces: the Settings › Console default). */
+  results?: ResultsMode;
 }
 
 /** v0.17: a Sessions & locks tab (filters and auto-refresh). */
@@ -153,6 +157,7 @@ function parseConsole(v: unknown): WsConsole {
     crossSource: c.crossSource === true,
     file: parseFile(c.file),
     params: parseRemembered(c.params),
+    ...(parseResultsMode(c.results) ? { results: parseResultsMode(c.results) as ResultsMode } : {}),
   };
 }
 

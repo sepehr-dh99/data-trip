@@ -14,9 +14,13 @@ import { THEMES, TOKEN_KEYS, TOKEN_PALETTE } from "./themes";
 import type { TokenKey } from "./themes";
 import { buildAiSettings } from "./aiSettings";
 import { buildSnippetSettings } from "./snippetSettings";
+import { DEFAULT_COPY_CHOICES } from "./extractors";
+import type { CopyFormat } from "./extractors";
+import { INLINE_ROW_CHOICES } from "./inlineResults";
+import type { ResultsMode } from "./inlineResults";
 import { checkForUpdates, onUpdateState, updateState } from "./updates";
 
-export type SettingsSection = "editor" | "appearance" | "results" | "tabs" | "keymap" | "data" | "ai" | "updates" | "snippets";
+export type SettingsSection = "editor" | "appearance" | "results" | "console" | "tabs" | "keymap" | "data" | "ai" | "updates" | "snippets";
 
 interface SectionDef {
   id: SettingsSection;
@@ -30,6 +34,7 @@ const SECTIONS: SectionDef[] = [
   { id: "editor", label: "Editor", short: "Ed", color: "#ff3b5c", sub: "Font, size and color theme for SQL consoles" },
   { id: "appearance", label: "Appearance", short: "Ap", color: "#5e5ce6", sub: "Accent, glass and density" },
   { id: "results", label: "Results grid", short: "Rs", color: "#0a84ff", sub: "Paging, borders and value display" },
+  { id: "console", label: "Console", short: "Cn", color: "#ff6b3d", sub: "Where results show" },
   { id: "tabs", label: "Console tabs", short: "Tb", color: "#ff9f0a", sub: "Placement, sorting and names" },
   { id: "keymap", label: "Keymap", short: "Km", color: "#30b0c7", sub: "Keyboard shortcuts" },
   { id: "snippets", label: "Snippets", short: "Sn", color: "#ff2d55", sub: "Abbreviations that expand into SQL" },
@@ -120,6 +125,7 @@ class SettingsWindow {
     this.buildEditor();
     this.buildAppearance();
     this.buildResults();
+    this.buildConsole();
     this.buildTabs();
     this.buildKeymap();
     this.buildData();
@@ -230,6 +236,7 @@ class SettingsWindow {
       else if (id === "ai") s.ai = d.ai;
       else if (id === "updates") s.updates = d.updates;
       else if (id === "snippets") s.snippets = d.snippets;
+      else if (id === "console") s.console = d.console;
       else {
         s.tabs.placement = d.tabs.placement;
         s.tabs.sort = d.tabs.sort;
@@ -465,7 +472,13 @@ class SettingsWindow {
       if (document.activeElement !== maxw) maxw.value = String(S().results.maxColWidth);
     });
     const mw = this.row("Max column width", "Longer values are truncated (in px); open a cell to see all", maxw);
-    this.section("results", [ps, borders, types, count, nul, mw]);
+    // v0.21: what plain Copy produces (also the result toolbar's "⌘C copies as" chip)
+    const cfSel = h("select", { class: "st-input st-select", "aria-label": "Copy copies as" });
+    for (const f of DEFAULT_COPY_CHOICES) cfSel.appendChild(h("option", { value: f.id }, f.name));
+    cfSel.addEventListener("change", () => updateSettings((s) => (s.grid.copyFormat = cfSel.value as CopyFormat)));
+    this.syncs.push(() => (cfSel.value = S().grid.copyFormat));
+    const cf = this.row(`${formatBinding("Mod-C")} copies as`, "What Copy puts on the clipboard for the selected cells; Copy as… in the cell menu offers every format", cfSel, "copy clipboard format csv json markdown sql insert where in html tsv");
+    this.section("results", [ps, borders, types, count, nul, mw, cf]);
   }
 
   // ------------------------------------------------------------------ Console tabs
@@ -500,6 +513,25 @@ class SettingsWindow {
   }
 
   // ------------------------------------------------------------------ Keymap
+
+  // ------------------------------------------------------------------ Console (v0.21)
+
+  private buildConsole(): void {
+    const S = (): AppSettings => getSettings();
+    const show = this.row(
+      "Show results",
+      "For new consoles: in the result panel below the editor, or in a compact block under each statement you run. Each console has its own Results switch.",
+      this.seg<ResultsMode>("Show results", [["panel", "Panel"], ["under", "Under statements"]], () => S().console.showResults, (v) => updateSettings((s) => (s.console.showResults = v))),
+      "results panel inline under statements below editor",
+    );
+    const rows = this.row(
+      "Rows shown inline",
+      "Rows in a result block under a statement; Open in results shows them all",
+      this.seg<number>("Rows shown inline", INLINE_ROW_CHOICES.map((n) => [n, String(n)] as [number, string]), () => S().console.inlineRows, (v) => updateSettings((s) => (s.console.inlineRows = v))),
+      "inline rows block preview",
+    );
+    this.section("console", [show, rows]);
+  }
 
   private buildKeymap(): void {
     const S = (): AppSettings => getSettings();

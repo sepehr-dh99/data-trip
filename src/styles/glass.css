@@ -1479,7 +1479,8 @@ body.resizing-row .c-split::after {
 .g-scroll.hs .g-row.rowsel .g-rn {
   background: linear-gradient(var(--row-sel), var(--row-sel)), var(--solid-sheet);
 }
-.g-row.rowsel .g-rn {
+.g-row.rowsel .g-rn,
+.g-row.rowhint .g-rn {
   color: var(--text-2);
 }
 .g-row.new .g-rn {
@@ -1769,6 +1770,122 @@ body.resizing-row .c-split::after {
   .pill-chip {
     display: none;
   }
+}
+
+/* v0.21 (board Y): "⌘C copies as" chip and the Copy as preview panel at the bottom of the result */
+.g-copyfmt {
+  gap: 0;
+}
+.g-copyfmt .cf-lead {
+  color: var(--text-dim);
+  white-space: pre;
+}
+.g-copyfmt .cf-name {
+  margin-left: 4px;
+  font-weight: 600;
+}
+.g-copyfmt .cf-caret {
+  margin-left: 5px;
+  color: var(--text-2);
+  font-size: 10px;
+}
+@container (max-width: 980px) {
+  .g-copyfmt .cf-lead {
+    display: none;
+  }
+}
+@container (max-width: 700px) {
+  .g-copyfmt {
+    display: none;
+  }
+}
+.g-preview {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  max-height: 45%;
+  margin: 0 -20px;
+  border-top: 1px solid var(--hair);
+  background: rgba(18, 18, 22, 0.6);
+}
+.grid.vv-open .g-preview {
+  margin-right: 0;
+}
+.gp-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 34px;
+  padding: 0 10px 0 14px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.gp-title {
+  font-weight: 600;
+}
+.gp-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-2);
+}
+.gp-spacer {
+  flex: 1;
+}
+.gp-table-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--text-dim);
+}
+.gp-table {
+  height: 24px;
+  max-width: 260px;
+  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border-radius: 8px;
+  background: var(--fill);
+  color: var(--text);
+  font-size: 11.5px;
+}
+.gp-copy {
+  height: 26px;
+  font-size: 12px;
+}
+.gp-x {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-2);
+}
+.gp-x:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.gp-text {
+  min-height: 0;
+  max-height: 132px;
+  margin: 0;
+  padding: 4px 14px 12px;
+  overflow: auto;
+  color: var(--text);
+  font: 12px/19px var(--font-mono);
+  white-space: pre;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.gp-note {
+  padding: 0 14px 10px;
+  color: var(--text-3);
+  font-size: 11.5px;
 }
 
 /* ================================================================== 11 history drawer */
@@ -2632,6 +2749,17 @@ input[type="checkbox"] {
 .ctx-item.danger,
 .ctx-item.danger > .ico {
   color: var(--danger-text);
+}
+/* v0.21: submenus (Copy as ▸) */
+.ctx-chev {
+  margin-left: 12px;
+  color: var(--text-2);
+}
+.ctx-item.has-sub.open {
+  background: var(--raised);
+}
+.ctx-sub .ctx-hint {
+  font-size: 11px;
 }
 .ctx-sep {
   height: 1px;

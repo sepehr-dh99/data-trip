@@ -4,22 +4,34 @@
 //!
 //! Custom items have no accelerators on purpose: their shortcuts are handled (and remappable) in the webview,
 //! and a menu accelerator would fire the action a second time. The predefined Edit items keep theirs, so
-//! ⌘C / ⌘V / ⌘Z keep working in every text field.
+//! ⌘C / ⌘V / ⌘Z keep working in every text field. v0.21: Quit is a custom item with ⌘Q (not a webview shortcut)
+//! instead of the predefined one, so it can ask about unsaved SQL files first (exit.rs); without the frontend's
+//! guard it quits at once as before.
 
 use tauri::{Builder, Runtime};
 
 #[cfg(target_os = "macos")]
-use tauri::menu::{Menu, MenuBuilder, PredefinedMenuItem, SubmenuBuilder};
+use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 #[cfg(target_os = "macos")]
 use tauri::{AppHandle, Emitter};
 
 /// Event sent to the frontend when a custom menu item is clicked; the payload is the item id.
 pub const MENU_EVENT: &str = "menu";
 
+/// v0.21: id of the custom Quit item (⌘Q).
+#[cfg(target_os = "macos")]
+const QUIT_ID: &str = "quit";
+
 /// Installs the native menu bar (macOS only; elsewhere the builder is returned unchanged).
 #[cfg(target_os = "macos")]
 pub fn with_app_menu<R: Runtime>(builder: Builder<R>) -> Builder<R> {
     builder.menu(build::<R>).on_menu_event(|app, event| {
+        if event.id().0.as_str() == QUIT_ID {
+            if !crate::exit::ask(app, "quit") {
+                app.exit(0);
+            }
+            return;
+        }
         let _ = app.emit(MENU_EVENT, event.id().0.clone());
     })
 }
@@ -46,7 +58,11 @@ fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .item(&PredefinedMenuItem::hide_others(app, None)?)
         .item(&PredefinedMenuItem::show_all(app, None)?)
         .separator()
-        .item(&PredefinedMenuItem::quit(app, Some("Quit DataTrip"))?)
+        .item(
+            &MenuItemBuilder::with_id(QUIT_ID, "Quit DataTrip")
+                .accelerator("CmdOrCtrl+Q")
+                .build(app)?,
+        )
         .build()?;
     let file = SubmenuBuilder::new(app, "File")
         .text("newConnection", "New connection…")

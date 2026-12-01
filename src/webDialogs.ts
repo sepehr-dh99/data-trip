@@ -1,6 +1,7 @@
 // Web only (v0.19, board X "Web access"): the app-style dialogs that replace the browser's confirm() / prompt() —
 // upload consent and Save as — and the save-failed card. Their logic (texts, modes, retry loop) is in webUi.ts.
 import { h } from "./ui/dom";
+import { modal } from "./ui/modal";
 import {
   SAVE_MODE_LABEL, fileBadge, fileNameProblem, formatSize, saveFailedSub, saveModeText, uploadConsentText,
 } from "./webUi";
@@ -8,74 +9,8 @@ import type { SaveMode, SaveModeChoice, SaveRetry, UploadReason } from "./webUi"
 
 // ---------------------------------------------------------------- modal frame
 
-interface Open {
-  el: HTMLElement;
-  cancel(): void;
-}
-
-/** Open web dialogs, topmost last. */
-const stack: Open[] = [];
-
-const FOCUSABLE = "button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex='-1'])";
-
-// One capture listener, registered when this module loads (before any app dialog registers its own): Escape and Tab
-// belong to the topmost web dialog, so a dialog underneath (Export results) does not close with it.
-window.addEventListener("keydown", (e) => {
-  const top = stack[stack.length - 1];
-  if (!top) return;
-  if (e.key === "Escape") {
-    e.preventDefault();
-    e.stopImmediatePropagation();
-    top.cancel();
-  } else if (e.key === "Tab") {
-    const items = [...top.el.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((item) => item.offsetParent !== null);
-    if (!items.length) return;
-    const first = items[0];
-    const last = items[items.length - 1];
-    const inside = top.el.contains(document.activeElement);
-    if (!inside || (e.shiftKey && document.activeElement === first)) {
-      e.preventDefault();
-      (e.shiftKey ? last : first).focus();
-    } else if (!e.shiftKey && document.activeElement === last) {
-      e.preventDefault();
-      first.focus();
-    }
-    e.stopImmediatePropagation();
-  }
-}, true);
-
-/**
- * A modal web dialog: scrim, `role="dialog"` with `aria-modal`, focus kept inside (Tab / Shift+Tab wrap), Escape and
- * a click on the scrim cancel. Focus returns to where it was when the dialog closes.
- */
-function modal(title: string, content: Node[], cancel: () => void): { dialog: HTMLElement; close(): void } {
-  const before = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-  const overlay = h("div", { class: "overlay web-overlay" });
-  const titleId = "dt-web-dialog-" + Math.random().toString(36).slice(2, 8);
-  const dialog = h(
-    "div",
-    { class: "dialog web-dialog", role: "dialog", "aria-modal": "true", "aria-labelledby": titleId },
-    h("div", { class: "web-dialog-title", id: titleId }, title),
-    content,
-  );
-  overlay.append(dialog);
-  overlay.addEventListener("pointerdown", (e) => {
-    if (e.target === overlay) entry.cancel();
-  });
-  const entry: Open = { el: dialog, cancel };
-  stack.push(entry);
-  document.body.append(overlay);
-  return {
-    dialog,
-    close: () => {
-      const i = stack.indexOf(entry);
-      if (i >= 0) stack.splice(i, 1);
-      overlay.classList.add("leaving");
-      window.setTimeout(() => overlay.remove(), 160);
-      if (before?.isConnected) before.focus();
-    },
-  };
-}
+// v0.21: the frame (scrim, focus trap, Escape / Tab of the topmost dialog) moved to ui/modal.ts, shared with the
+// unsaved-files dialog of both builds; its defaults are the web dialog classes used here.
 
 const button = (label: string, primary: boolean, run: () => void): HTMLButtonElement =>
   h("button", { class: primary ? "btn primary" : "btn", type: "button", onclick: run }, label);

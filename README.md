@@ -79,6 +79,9 @@ Passwords are stored in the system keychain (macOS Keychain, Windows Credential 
 - **Show DDL** (right-click a table, view, routine, sequence or index, or Cmd+Option+D / Ctrl+Alt+D): a read-only tab with the CREATE statement read from the catalog — columns, constraints, indexes and comments (each toggleable), schema-qualified or not — with Copy and Open in console (PostgreSQL, MySQL, SQL Server, SQLite).
 - **Import data** (right-click a table or schema, File menu, Cmd+K): a 5-step wizard for CSV / TSV / JSON array / NDJSON files of any size — detected delimiter, quote, header and encoding with a live preview, column mapping with type checks and one-click fixes (date format, NULL text) or a new table with inferred types, truncate, skip / update on conflict, batch size, commit per batch or all-or-nothing, then progress with inserted / skipped / failed rows and their reasons. Rows go in as batched, parameterized multi-row INSERTs.
 - **Table designer** (right-click a schema › New table…, a table › Edit table…): columns (name, type from the engine's list or typed, not null, default, PK, comment; reorder, drop, restore), indexes and foreign keys, with a live preview of the exact CREATE / ALTER statements per engine (SQLite rebuilds the table when ALTER can't). Apply confirms and runs them in one transaction where the engine allows.
+- **Copy as**: right-click a selection in a result › Copy as turns exactly the selected cells into Tab-separated text, CSV, JSON, a Markdown or HTML table, SQL INSERT / UPDATE statements (UPDATE uses the row's primary key), a WHERE clause or an IN list — SQL literals and identifiers follow the data source's dialect. Hovering a format previews the exact text at the bottom of the result. The toolbar chip "Cmd+C copies as" (Settings › Results grid) picks what plain Copy produces (Tab-separated by default); Copy with column names is Cmd+Shift+C / Ctrl+Shift+C.
+- **Unsaved files on quit**: quitting DataTrip, closing its window, an update restart or signing out (web) asks first when consoles bound to SQL files have unsaved changes — pick the files to save, leave without saving, or cancel.
+- **Results under statements**: a console's **Results** switch (Panel | Under statements; the default for new consoles is in Settings › Console) shows each statement's result as a compact block right under it in the editor — the first rows (10 by default), the row count and time, "Updated 3 rows", or the error with its help — with collapse, close and **Open in results** for the full grid. Run all gives every statement its own block, running a statement again replaces its block, and editing a statement fades its block until it runs again. Works for SQL, Redis and Kafka consoles; ⌘K › Toggle results under statements.
 - **Help center** (F1, the ? in the sidebar, Help menu, Cmd+K): searchable, offline articles for every feature with examples you can try or copy; a four-step welcome tour on first launch (Help › Welcome tour); "What does this mean?" on errors DataTrip knows (Kafka host names, expired Vault tokens, SSH host keys, Redis and Kafka command errors with the command's syntax…) and small ? hints next to tricky connection-dialog fields.
 
 ## Keyboard shortcuts
@@ -103,6 +106,7 @@ Passwords are stored in the system keychain (macOS Keychain, Windows Credential 
 | Help | F1 | F1 |
 | Show DDL of the selected object | Cmd+Option+D | Ctrl+Alt+D |
 | Open the value viewer (result grid focused) | Shift+Enter | Shift+Enter |
+| Copy with column names (result grid focused) | Cmd+Shift+C | Ctrl+Shift+C |
 
 In the browser (hosted web preview) the browser keeps New console, Close tab, Reopen closed tab and Next / Previous
 tab for itself, so their defaults there are Alt+N, Alt+W, Alt+Shift+T and Alt+PageDown / Alt+PageUp (Option on macOS).
@@ -129,6 +133,7 @@ npm install          # install frontend dependencies
 npm run tauri dev    # run the app with hot reload
 npm run tauri build  # build installers for the current platform
 node scripts/test-ops.mjs         # parameters, explain parsing, sessions, snippets, production checks
+node scripts/test-extractors.mjs  # Copy as formats, unsaved-files dialog logic
 node scripts/check-operation-parity.mjs   # every UI operation is registered for desktop and web
 ```
 
@@ -137,7 +142,7 @@ node scripts/check-operation-parity.mjs   # every UI operation is registered for
 Shared behaviour goes in `crates/datatrip-core/`; `src-tauri/src/` and `src-web/src/operations.rs` only adapt it
 (see [WEB.md](WEB.md#adding-shared-behavior)). CI runs `node scripts/check-operation-parity.mjs`, which fails unless
 every `call("…")` in `src/api.ts` is registered in `src-tauri/src/lib.rs` **and** in `src-web/src/operations.rs`.
-A command that cannot work in the browser (for example the desktop updater) must instead be added to the
+A command that cannot work in the browser (for example the desktop updater, or the quit gate `set_exit_guard` / `app_exit`) must instead be added to the
 `desktopOnly` list in that script, and the web UI must not offer it.
 
 Clippy runs with `-D warnings` in CI for `src-tauri`, `src-web`, `crates/datatrip-core` (with and without the

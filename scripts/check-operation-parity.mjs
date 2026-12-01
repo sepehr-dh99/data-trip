@@ -8,11 +8,12 @@ const registration = read("src-tauri/src/lib.rs").split("tauri::generate_handler
 const desktop = names(registration, /::(\w+),/g);
 const http = read("src-web/src/operations.rs").split("operations! {")[1];
 const web = names(http, /^    (\w+)\(\w+, \w+[,)]/gm);
-const desktopOnly = ["update_status", "update_check", "update_download", "update_install", "update_open_page"];
+// Desktop-only: the five updater commands and (v0.21) the quit / close gate of the unsaved-files check.
+const desktopOnly = ["update_status", "update_check", "update_download", "update_install", "update_open_page", "set_exit_guard", "app_exit"];
 
 assert.equal(new Set(ui).size, ui.length, "Duplicate UI operation");
 assert.equal(new Set(desktop).size, desktop.length, "Duplicate desktop operation");
 assert.equal(new Set(web).size, web.length, "Duplicate web operation");
 assert.deepEqual(desktop, ui, "UI/Tauri operations differ");
 assert.deepEqual(web, ui.filter((name) => !desktopOnly.includes(name)), "Shared HTTP and UI operations differ");
-console.log(`${web.length} shared operations; ${desktopOnly.length} desktop updater operations`);
+console.log(`${web.length} shared operations; ${desktopOnly.length} desktop-only operations (updater, exit gate)`);

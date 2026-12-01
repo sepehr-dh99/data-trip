@@ -1439,3 +1439,175 @@ with node tests: `src/webUi.ts` (`node scripts/test-web-ui.mjs`); DOM in `src/we
   "Couldn’t open <thing>" / "Part of the app failed to load. Try again." when a lazily loaded dialog / tab fails to
   load its chunk (`isModuleLoadError`; other errors: "Couldn’t open <thing>: <message>") — Settings, the connection
   dialog, DataGrip import, Table designer, Import data.
+
+## v0.20 — grid and gutter fixes
+
+Frontend only; no new commands, no new UI. Pure logic with node tests (`node scripts/test-grid-editor.mjs`):
+`src/ui/gridSelection.ts`, `src/ui/runGutter.ts`, `src/sqlsplit.ts`.
+
+- **Result-grid selection painting** (board K): what is painted is exactly the selection rectangle. A single cell or a
+  cell range (click, Shift-click, drag, Shift+arrows) tints only its cells (`.g-cell.sel`, head cell `.cur` ring) and
+  marks the row numbers of its rows (`.g-row.rowhint` → row number in `--text-2`); the whole-row band
+  (`.g-row.rowsel`, rounded `r0` / `r1`) only when every column is selected (row numbers, ⌘A, a range across all
+  columns), without the extra cell tint inside it. Copy / Copy with header / Copy as… are unchanged: the selected
+  columns of the selected rows (TSV via `selectionTsv`). The selection is still one rectangle (no ⌘-click ranges, no
+  column selection from the header — a header click sorts). Hibernation keeps anchor / head as before.
+- **Row elements**: a rendered row keeps its element while it stays in the window (`windowDiff`); selection changes,
+  edits and refreshes only update classes / text in place (before, every selection change returned all rows to the
+  pool and took them out in reverse order).
+- **Double-click on a cell** acts on the second press (`mousedown` with `detail` 2, `doubleClickAction`; the press's
+  default is prevented so the inline editor keeps focus): long / JSON / binary values open the value viewer, others the
+  inline editor; read-only results show their reason as before; the row-number column does nothing. Supersedes
+  "double-click" = the `dblclick` event in the v0.16 value viewer section.
+- **Run gutter ▶** (board J): one ▶ per statement on the line of its first token that is not a comment (a comment line
+  above it, or a comment after the previous statement's `;`, no longer takes the ▶); statements sharing a line share
+  one ▶ (it runs the statement under the caret when that one is on the line, else the first; red when it is the caret's
+  statement). The caret's highlight starts at the statement's first line that does not end the previous statement. The
+  ▶ click puts the caret at the statement's first token. The run text itself is unchanged (leading comments included).
+- **Splitter**: `Statement` gains `contentStart` (first non-comment token) and `terminated`; `SplitOptions.hashComments`
+  (`#` line comments, on for MySQL in `splitOptionsFor`, so a `;` or `'` after `#` no longer splits a statement or opens
+  a string — also for Run statement / paging). `resplitStatements(prev, sql, change, opts)` re-splits after an edit:
+  statements ended by a `;` before the change are kept, the scan restarts after them and stops once it ends a statement
+  at a `;` that ended an old one after the change (the rest is shifted). The editor's run field uses it per transaction
+  (equal to a full split; random-edit tests), Redis / Kafka stay one ▶ per command line.
+
+## v0.21 — copy as, unsaved files
+
+Board Y, scenes "Copy as" and "Unsaved files". Pure logic with node tests (`node scripts/test-extractors.mjs`):
+`src/ui/extractors.ts` (copy formats), `src/ui/unsavedFiles.ts` (file list, labels, exit gate). DOM: `src/ui/grid.ts`
+(cell menu, toolbar chip, preview), `src/ui/menu.ts` (submenus), `src/ui/unsavedDialog.ts` + `src/ui/modal.ts`.
+
+### Copy as (both builds, frontend only)
+- **Cell menu**: Copy (⌘C / Ctrl+C, the default format), Copy with column names (keymap action `copyWithHeaders`,
+  default `Mod-Shift-C`, handled by the focused grid; no preset or browser binding uses it), **Copy as ▸** (a submenu:
+  `MenuItem.submenu`, opened on hover / click / → / Enter, ← / Escape back; `MenuItem.onActive` on hover / focus,
+  `MenuItem.title`): Tab-separated, CSV, JSON, Markdown table, SQL INSERT, SQL UPDATE (hint "needs key"; disabled with
+  the reason when the result has no known key), WHERE clause, IN list, HTML table. Picking one copies at once and toasts
+  "Copied N rows as <format>". The rest of the menu (Export…, Open value, Edit cell, Set NULL, Delete / Add row) is
+  unchanged. Redis / Kafka / key-viewer grids (`plainMenu`) offer the non-SQL formats only and always copy
+  Tab-separated with ⌘C.
+- **Input**: exactly the selection rectangle (rows in display order × the selected columns; whole rows when rows are
+  selected), typed cell values with pending edits applied. Dialect = the result's connection (`setExportInfo`).
+- **Formats** (`extract(format, input)`): Tab-separated = `selectionTsv` (unchanged; header row only for "with column
+  names"); CSV = header + RFC 4180 quoting (`"` doubled; fields with `,` `"` CR LF quoted), `\n` line ends, NULL empty;
+  JSON = `[\n  {…},\n  {…}\n]`, keys made unique like Export (`a`, `a_2`), NULL → null, booleans, numbers and numeric
+  text of numeric columns as numbers unless unsafe in JavaScript (integers beyond 2^53, more than 15 significant digits
+  → string), everything else strings; Markdown = header, `| --- |` separator, `|` → `\|`, line breaks → `<br>`, NULL
+  empty; HTML = `<table>` with `<th>` / `<td>` rows, `& < > " '` escaped, NULL empty.
+- **SQL literals** (`sqlLiteral`): NULL; numbers raw, numeric text of numeric columns raw; booleans TRUE / FALSE (SQL
+  Server 1 / 0); `0x…` of a binary column → PostgreSQL `'\x…'::bytea`, MySQL / SQLite `X'…'`, SQL Server `0x…`;
+  everything else (dates, JSON, text) a quoted string with `''` doubling — MySQL also doubles backslashes, SQL Server
+  prefixes `N` when the text is not ASCII. Identifiers: `quoteIfNeeded` per dialect; for editable results the table
+  column behind a result column (aliases resolved; computed columns are left out of INSERT / UPDATE).
+- **INSERT**: one statement per row into the result's table — the editable result's `schema.table` (each part quoted
+  only when needed; SQLite's `main` left out), else the table of a simple single-table SELECT (`exportTable`), else
+  `<table>`. **UPDATE** (needs the edit context's primary key, all key columns in the result): one statement per row,
+  `SET` the selected non-key table columns, `WHERE key = <the row's key as loaded>` (`IS NULL` for NULL parts); only
+  key columns selected → a `-- Select at least one column besides the key (…)` comment.
+- **WHERE clause**: one column → `WHERE c = v` (one distinct value) or `WHERE c IN (v1, v2)`; NULL → `c IS NULL`, both
+  → `WHERE (c IN (…) OR c IS NULL)`; several columns → `WHERE a = 1 AND b = 'x'` for one row, else one parenthesized
+  conjunction per distinct row joined with `\n   OR `. **IN list**: `(v1, v2)` / `((1, 'a'), (2, 'b'))`, repeated
+  values once.
+- **Preview** (board): hovering / focusing a Copy as entry opens a panel at the bottom of the result (`.g-preview`):
+  "Preview · <format>", "N rows × M columns", for INSERT / UPDATE "Table <name>", **Copy** ("Copied ✓"), ✕ (also
+  Escape in the grid). It follows selection changes, closes with a new result, and shows at most 200 rows / 200 lines
+  / 100 000 characters with a note ("Preview shows the first 200 rows · Copy copies all N"). Copying is never capped;
+  over 100 000 cells a toast says it is copying first.
+- **Toolbar chip** "⌘C copies as: <format> ▾" in the result pill (label `formatBinding("Mod-C")`: ⌘C /
+  Ctrl+C): a radio menu of every format but UPDATE; stored in Settings `grid.copyFormat` (default `"tsv"` = the
+  behaviour before v0.21, also Settings › Results grid). Plain copy flashes "Copied N cells" (TSV) / "Copied N rows as
+  <format>" in the pill. Copy with column names: TSV (default TSV or IN list) gets a header row; the other formats
+  already carry the names and stay as they are.
+- **Palette**: "Copy selection as…" (`copySelectionAs`) opens the formats at the selection of the visible result grid
+  of the active tab (the one focused last).
+
+### Unsaved files on quit / close / sign out
+- **Which files**: consoles bound to a SQL file with unsaved changes (`FileBinding.unsavedState()`), in tab order;
+  untitled consoles and read-only compare tabs are not listed. Line: file name, "<console> · <folder>" (desktop, home
+  shortened to `~`) / "<console> · in this browser" (web), state "N lines changed" (lines between the common first and
+  last lines of the saved and current text) / "modified" (baseline unknown, texts over 4 MB) / "new, never saved".
+- **Dialog** (`role="dialog"`, `aria-modal`, titled by its heading, focus trap, Escape / scrim = Cancel — the frame
+  `ui/modal.ts`, which `webDialogs.ts` now uses too): "Quit DataTrip with unsaved files?" / "Close DataTrip with unsaved
+  files?" / "Sign out with unsaved files?" / "Restart DataTrip with unsaved files?", "N SQL files have changes that
+  aren’t saved to disk. Choose which to save before you quit.", the list (all checked), a note, Cancel | Don't save
+  (web: Sign out without saving) | "Save N and quit / close / sign out / restart" (no file checked: Quit / Close / Sign
+  out / Restart). Saving uses each console's Save (FILE_CHANGED asks before overwriting); a cancelled or failed save
+  stops: DataTrip stays open on that console with a toast. Then the workspace is saved (at most 3 s) and the action
+  runs. Nothing unsaved → no dialog.
+- **Desktop**: `src-tauri/src/exit.rs`. The frontend listens for the event `quit-requested` (payload `"close"` |
+  `"quit"`) and then calls `set_exit_guard(true)` (`false` on `pagehide`). While guarded: the window's close request is
+  prevented and asked (`"close"`); the macOS app menu's Quit is now a custom item `quit` with `CmdOrCtrl+Q` (not
+  predefined) and asks (`"quit"`), without the guard it exits at once; `RunEvent::ExitRequested` without an exit code
+  is prevented and asked while the main window exists. `app_exit` marks the exit approved and calls `app.exit(0)`;
+  exits with a code (that one, the updater's restart) are never held. Both commands are desktop-only
+  (`check-operation-parity.mjs`). The frontend's exit gate (`exitGate`) runs one decision at a time; once quitting was
+  chosen, a further request exits without asking (no loop). The update restart asks the same question first
+  (`setBeforeRestart` may return `false` = stay). Exits the app can't intercept (e.g. the system ending the process)
+  are unchanged.
+- **Web**: Sign out (account menu, ⌘K, ☰ › Help) asks first; closing the tab keeps the browser's own leave-page
+  prompt (v0.18).
+
+## v0.21 — results under statements
+
+Board Y, scene "Results under statements". Frontend only; no new commands, no wire changes. Pure logic with node
+tests: `src/ui/inlineResults.ts` (`node scripts/test-inline-results.mjs`); block DOM in `src/ui/inlineView.ts`, block
+widgets in `src/ui/editor.ts`, wiring in `src/ui/console.ts`, styles in `src/styles/inline.css`.
+
+### Switch and settings
+- Each console has a **Results** segmented switch at the end of its capsule controls: **Panel** (the result panel,
+  unchanged) | **Under statements**. `ConsolePane.resultsMode`, `setResultsMode(mode)`, `toggleResultsMode()`.
+- `WsConsole.results?: "panel" | "under"` (workspace); absent (older workspaces) → the setting below. Reopen closed
+  tab does not carry it (the console starts with the setting, like its results are not kept either).
+- Settings › **Console** (new section): `console.showResults: "panel" | "under"` (default `"panel"`, the mode of new
+  consoles) and `console.inlineRows` (rows in a block: 5 / 10 / 20 / 50, default 10, clamped 1–100; applies to
+  blocks built afterwards).
+- Keymap / ⌘K: **Toggle results under statements** (`toggleInlineResults`, MenuCommand id too); no default binding in
+  any preset (not in the native / ☰ menu).
+
+### Blocks
+- A block is a CodeMirror block widget (`Decoration.widget({ block: true, side: 1 })`) at the end of the statement's
+  last line, provided by a state field (`makeInlineField`) next to the run gutter's field. Statements sharing a line
+  stack their blocks in statement order. Widgets add no gutter markers: the v0.20 ▶ placement is unchanged.
+- **Anchors** (`InlineAnchor { key, from, to, sql, stale }`) follow edits (`relocateAnchors`): start mapped forward,
+  end backward, then snapped to the run field's statement whose code (from its first non-comment token) overlaps;
+  dropped when the range collapsed (statement deleted / replaced as a whole) or no statement is there any more
+  (deleted, commented out). `stale` = the statement's text differs from the text that ran, whitespace-insensitive
+  (undo makes it fresh; reformatting does not fade) → the block is faded (`.ir-stale`, opacity) until it runs again.
+  A re-anchored block (`rebaseInline`) is stale at once if the statement changed while it ran. Two blocks merged
+  onto one statement both fade; the next result there removes the other.
+- **Performance**: the widget's `eq` compares the result id (+ fade); the block element is built once per result
+  by the console and moved into a fresh host on each draw; a fade change only toggles a class (`updateDOM`). Edits
+  rebuild the decoration set from cached decorations (no DOM work).
+- **Content** (`inlineView.ts`): header — ▾ / ▸ collapse, title (`inlineTitle`: the first top-level FROM table of a
+  SELECT / WITH, the target of UPDATE / INSERT / DELETE, the command of a Redis / Kafka line, else "Result"; errors
+  "Error" in red), meta (`rowsMeta`: "3 rows · 14 ms", "500+ rows · 1.20 s", counted totals; `okMeta`: "Updated 3
+  rows" / "Inserted …" / "Deleted …", else "Done · 4 ms"; `errorMeta`: "after 6 ms", measured in the client), **Open
+  in results ⤢** (not for errors), ✕. Body — rows: a plain read-only table of the first `inlineRows` rows (type
+  colors like the grid's `k-*` classes under `html.grid-types`, numbers right-aligned, NULL text, values cut at 200
+  characters + CSS ellipsis at 280 px, horizontal scroll inside the block), footer (`rowsFooter`: "All 3 rows shown",
+  "Showing 10 of 500+ rows — Open in results for more", "No rows"); statements without rows: "3 rows affected" /
+  "Statement executed"; errors: the message plus Reconnect / Go to error / Fix with AI / What does this mean? as in
+  the panel. Cells: click / drag / Shift-click select a rectangle, ⌘C copies it as TSV (⇧⌘C with column names),
+  ⌘A selects all, Esc clears.
+- Running: an existing block dims with "Running…"; a statement without one shows a collapsed "Running…" placeholder
+  that is removed if the statement never runs (an earlier one failed, Cancel).
+
+### Results stay result tabs
+- In "Under statements" a run does not clear the panel: every result is still a result tab (`ResultItem`, now with
+  `kind`, `ok`, `err`, `inlineKey`), and each block is a view of one tab (`inline: Map<key, ResultItem>`). Re-running a
+  statement replaces its block and removes the previous tab. Before each run (and Explain), tabs without a live block
+  (closed ✕, statement deleted, Explain plans, results that could not be placed) leave the panel — never tabs with
+  pending edits. Result tab labels become "<title> · <rows>".
+- Statements are placed by the positions the run came from (statement at the cursor, the selection's statements,
+  Run all, gutter ▶); other runs (history, Edit parameters, Run SQL text) locate the text in the editor. A result
+  that cannot be placed shows in the panel (opened as below).
+- **Open in results ⤢**: the panel comes back (`.console.inline-results.peek`, strip "Result panel · Hide panel") with
+  that tab active; everything works there as before (all rows, paging, Count rows, export, value viewer, copy,
+  edits, filter bar). Hide panel / switching modes hides it again. Explain plan always shows in the panel (opened the
+  same way). Filter / sort, Load more, Count rows, Run again and loading page 1 again update the block (later pages stay in the panel).
+- Switching to "Under statements" gives the panel's results whose statement is still in the editor a block (newest
+  first); switching to "Panel" removes the blocks (the tabs stay).
+- **Hibernation** (v0.17): blocks hold only their shown rows; when a result is released, its block becomes
+  "Results released · N rows", collapsed, with **Run again** (`runAgain`, the same statement and parameter values).
+- Unchanged: parameters popover (asked before the run), production confirmations, risky-statement confirmation,
+  cross-source results (shown inline like any other), Redis / Kafka consoles (replies inline per command line).

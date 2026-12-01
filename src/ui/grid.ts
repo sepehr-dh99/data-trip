@@ -1,17 +1,23 @@
 // Virtualized result grid: fixed row height, windowed rendering, client-side sort/filter,
 // range selection, TSV copy and (optionally) pending cell edits.
-import type { Cell, ColumnMeta, Driver, ExportTextFormat, QueryResult, RowEdit } from "../types";
+import type { Cell, ColumnMeta, Driver, QueryResult, RowEdit } from "../types";
 import type { EditContext } from "./sqlutil";
 import { clear, copyText, debounce, h, icon } from "./dom";
-import { rememberedOptions } from "./exportDialog";
-import { FORMAT_LABEL, formatRows } from "./exportFormat";
 import { showMenu } from "./menu";
+import type { MenuItem } from "./menu";
+import { formatBinding, matchAction, shortcutLabel } from "./keymap";
+import {
+  COPY_FORMATS, DEFAULT_COPY_CHOICES, LARGE_COPY_CELLS, PREVIEW_ROWS, copiedMessage, copyFormatName, extract, partialNote, previewText, selectionSize,
+  splitQualified, tableRef, updateUnavailable, withNamesFormat,
+} from "./extractors";
+import type { CopyColumn, CopyFormat, CopyInput } from "./extractors";
 import { getSettings, onSettingsChange, updateSettings } from "./settings";
 import type { PageSize } from "./settings";
 import { toast } from "./toast";
 import { ValueViewer } from "./valueViewer";
 import type { ViewerCell } from "./valueViewer";
 import { wantsViewer } from "./valueFormat";
+import { cellPaint, doubleClickAction, moveSelection, rowClass, rowPaint, selRect, windowDiff } from "./gridSelection";
 
 const ROW_H = 34;
 const RN_MIN = 44;
@@ -95,12 +101,48 @@ interface Pos {
 
 type RowEl = HTMLDivElement & { _ri?: number; _wv?: number; _cells?: HTMLDivElement[]; _rn?: HTMLDivElement };
 
+/** v0.21: grids by element and the one used last (the palette's "Copy selection as…" acts on it). */
+const gridOf = new WeakMap<HTMLElement, ResultGrid>();
+let lastUsed: ResultGrid | null = null;
+/** v0.21: the Copy as format picked last in this session (✓ in the submenu, the preview's first format). */
+let lastCopyAs: CopyFormat | null = null;
+
+/** v0.21: the visible result grid inside `root` (the one used last when several are visible), or null. */
+export function visibleGrid(root: ParentNode): ResultGrid | null {
+  const found: ResultGrid[] = [];
+  for (const el of Array.from(root.querySelectorAll<HTMLElement>(".grid"))) {
+    const g = gridOf.get(el);
+    if (g && el.getClientRects().length > 0) found.push(g);
+  }
+  if (lastUsed && found.includes(lastUsed)) return lastUsed;
+  return found[0] ?? null;
+}
+
+interface CopyPreviewEl {
+  el: HTMLElement;
+  title: HTMLElement;
+  meta: HTMLElement;
+  tableWrap: HTMLElement;
+  table: HTMLElement;
+  copy: HTMLButtonElement;
+  text: HTMLElement;
+  note: HTMLElement;
+}
+
 export class ResultGrid {
   readonly el: HTMLElement;
   private cb: GridCallbacks;
   private opts: GridOptions = {};
   private baseWidths: number[] = [];
   private btnExport!: HTMLButtonElement;
+  /** v0.21: toolbar chip "⌘C copies as: … ▾". */
+  private copyChip!: HTMLButtonElement;
+  private pillWrap!: HTMLElement;
+  /** v0.21: the Copy as preview panel at the bottom of the result (null = closed). */
+  private preview: CopyPreviewEl | null = null;
+  private previewFormat: CopyFormat | null = null;
+  private previewTimer = 0;
+  private previewCopiedTimer = 0;
   // paging
   private paging: PagingState | null = null;
   private pageCb: ((offset: number, pageSize: number) => void) | null = null;
@@ -177,7 +219,6 @@ export class ResultGrid {
   private pool: RowEl[] = [];
   private widthVersion = 0;
   private raf = 0;
-  private fullRefill = true;
   private poolColCount = -1;
 
   constructor(cb: GridCallbacks) {
@@ -232,6 +273,15 @@ export class ResultGrid {
     const btn = (label: string, fn: () => void, cls = "", title = label): HTMLButtonElement => h("button", { class: "pill-btn " + cls, type: "button", title, onclick: fn }, label);
     const btnExport = btn("Export", () => this.cb.onExport(), "", `Export result… (${MODK}⇧E)`);
     this.btnExport = btnExport;
+    // v0.21: "⌘C copies as: Tab-separated ▾" — what plain Copy produces (Settings grid.copyFormat)
+    this.copyChip = h(
+      "button",
+      { class: "pill-btn g-copyfmt", type: "button", "aria-haspopup": "menu", onclick: () => this.openCopyFormatMenu() },
+      h("span", { class: "cf-key" }, formatBinding("Mod-C")),
+      h("span", { class: "cf-lead" }, " copies as:"),
+      h("b", { class: "cf-name" }),
+      h("span", { class: "cf-caret", "aria-hidden": "true" }, "▾"),
+    );
     this.btnAdd = btn("+ Row", () => this.addRow(), "", "Add a row");
     this.pendingEl = h("span", { class: "pill-pending" });
     this.btnRevert = btn("Revert", () => this.revert(), "", "Discard pending changes");
@@ -266,7 +316,7 @@ export class ResultGrid {
       this.btnLoadMore,
       this.roChip,
       this.filterWrap,
-      h("div", { class: "pill-group" }, btnExport, this.btnAdd),
+      h("div", { class: "pill-group" }, this.copyChip, btnExport, this.btnAdd),
       this.pendGroup,
     );
     this.cornerEl = h("div", { class: "g-corner" });
@@ -274,7 +324,10 @@ export class ResultGrid {
     const headBar = h("div", { class: "g-headbar" }, this.cornerEl, h("div", { class: "g-headclip" }, this.headEl));
     this.body = h("div", { class: "g-body" });
     this.scroller = h("div", { class: "g-scroll", tabindex: "0", role: "grid", "aria-label": "Result rows" }, this.body);
-    this.el = h("div", { class: "grid" }, headBar, this.scroller, h("div", { class: "pill-wrap" }, this.pill));
+    this.pillWrap = h("div", { class: "pill-wrap" }, this.pill);
+    this.el = h("div", { class: "grid" }, headBar, this.scroller, this.pillWrap);
+    gridOf.set(this.el, this);
+    this.scroller.addEventListener("focus", () => (lastUsed = this));
 
     this.scroller.addEventListener(
       "scroll",
@@ -288,7 +341,8 @@ export class ResultGrid {
       { passive: true },
     );
     this.scroller.addEventListener("pointerdown", (e) => this.onPointerDown(e));
-    this.scroller.addEventListener("dblclick", (e) => this.onDblClick(e));
+    // v0.20: double-click = the second press (mousedown detail 2), not `dblclick` — see onMouseDown
+    this.scroller.addEventListener("mousedown", (e) => this.onMouseDown(e));
     this.scroller.addEventListener("keydown", (e) => this.onKey(e));
     this.scroller.addEventListener("contextmenu", (e) => this.onContextMenu(e));
     this.resizeObs = new ResizeObserver(() => {
@@ -321,6 +375,9 @@ export class ResultGrid {
     if (this.raf) cancelAnimationFrame(this.raf);
     this.raf = 0;
     window.clearTimeout(this.flashTimer);
+    window.clearTimeout(this.previewTimer);
+    window.clearTimeout(this.previewCopiedTimer);
+    if (lastUsed === this) lastUsed = null;
     this.active.clear();
     this.pool = [];
     this.el.remove();
@@ -339,7 +396,6 @@ export class ResultGrid {
       this.headEl.style.width = this.totalW() - this.rnW + "px";
     }
     this.lastMaxCol = max;
-    this.fullRefill = true;
     this.schedule();
     this.updateBar();
   }
@@ -353,7 +409,6 @@ export class ResultGrid {
     this.cornerEl.style.width = this.rnW + "px";
     this.body.style.width = this.totalW() + "px";
     this.headEl.style.width = this.totalW() - this.rnW + "px";
-    this.fullRefill = true;
     this.schedule();
     this.updateBar();
   }
@@ -428,6 +483,7 @@ export class ResultGrid {
   setOptions(o: GridOptions): void {
     this.opts = o;
     this.btnExport.hidden = o.hideExport === true;
+    this.copyChip.hidden = o.plainMenu === true;
     if (o.loadMoreLabel) this.btnLoadMore.textContent = o.loadMoreLabel;
     this.updateBar();
   }
@@ -469,6 +525,7 @@ export class ResultGrid {
     this.deleted.clear();
     this.anchor = this.head = null;
     this.cancelEdit();
+    this.closePreview();
     this.submitting = false;
     this.numeric = this.cols.map((c) => NUMERIC_TYPE.test(c.typeName));
     this.colCls = this.cols.map((c, i) => (this.numeric[i] ? " num" : TEMPORAL_TYPE.test(c.typeName) ? " t" : ""));
@@ -651,7 +708,6 @@ export class ResultGrid {
     this.body.style.width = this.totalW() + "px";
     this.headEl.style.width = this.totalW() - this.rnW + "px";
     this.clampSelection();
-    this.fullRefill = true;
     this.updateBar();
     this.schedule();
   }
@@ -785,13 +841,7 @@ export class ResultGrid {
   }
 
   private selRect(): { r0: number; r1: number; c0: number; c1: number } | null {
-    if (!this.anchor || !this.head) return null;
-    return {
-      r0: Math.min(this.anchor.r, this.head.r),
-      r1: Math.max(this.anchor.r, this.head.r),
-      c0: Math.min(this.anchor.c, this.head.c),
-      c1: Math.max(this.anchor.c, this.head.c),
-    };
+    return selRect(this.anchor, this.head);
   }
 
   private render(): void {
@@ -805,55 +855,46 @@ export class ResultGrid {
       this.poolColCount = this.cols.length;
       clear(this.body);
       this.active.clear();
-      this.fullRefill = true;
     }
-    if (this.fullRefill) {
-      // Hide pooled rows: when the window shrinks (filter, delete) unused ones would stay visible.
-      for (const [, r] of this.active) {
-        r.style.display = "none";
-        this.pool.push(r);
-      }
-      this.active.clear();
-      this.fullRefill = false;
+    // v0.20: a row keeps its element while it stays in the window. (Before, every selection change sent all rows
+    // back to the pool and took them out again in reverse order, so the cell under the pointer became another node
+    // between the presses of a double-click and the browser dropped the dblclick.)
+    const { release, need } = windowDiff(this.active.keys(), first, last);
+    for (const i of release) {
+      const r = this.active.get(i) as RowEl;
+      this.active.delete(i);
+      r.style.display = "none";
+      this.pool.push(r);
     }
-    for (const [i, r] of this.active) {
-      if (i < first || i > last) {
-        this.active.delete(i);
-        r.style.display = "none";
-        this.pool.push(r);
+    for (const i of need) {
+      let row = this.pool.pop();
+      if (!row) {
+        row = this.makeRow();
+        this.body.appendChild(row);
       }
+      this.active.set(i, row);
     }
     const sel = this.selRect();
-    const multi = !!sel && (sel.r0 !== sel.r1 || sel.c0 !== sel.c1);
     const cur = this.head;
     const n = this.n();
     const ncol = this.cols.length;
     const tw = this.totalW() + "px";
     for (let i = first; i <= last; i++) {
-      let row = this.active.get(i);
-      if (!row) {
-        row = this.pool.pop();
-        if (!row) {
-          row = this.makeRow();
-          this.body.appendChild(row);
-        }
-        this.active.set(i, row);
-      }
+      const row = this.active.get(i) as RowEl;
       row.style.display = "";
       row.style.top = i * ROW_H + "px";
       row.style.width = tw;
       const ri = this.order[i];
       const isNew = ri >= n;
       const isDel = this.deleted.has(ri);
-      const rowSel = !!sel && i >= sel.r0 && i <= sel.r1;
-      row.className =
-        "g-row" +
-        (isNew ? " new" : "") +
-        (isDel ? " del" : "") +
-        (rowSel ? " rowsel" + (i === sel.r0 ? " r0" : "") + (i === sel.r1 ? " r1" : "") : "");
+      // v0.20: whole-row band only when every column is selected; a cell range paints just its cells
+      const rp = rowPaint(sel, i, ncol);
+      const rc = rowClass(isNew, isDel, rp);
+      if (row.className !== rc) row.className = rc;
       const rn = row._rn as HTMLDivElement;
       rn.style.width = this.rnW + "px";
-      rn.textContent = isNew ? "+" : String(ri + 1 + (this.paging ? this.paging.offset : 0));
+      const rnText = isNew ? "+" : String(ri + 1 + (this.paging ? this.paging.offset : 0));
+      if (rn.textContent !== rnText) rn.textContent = rnText;
       const ov = this.overrides.get(ri);
       const cells = row._cells as HTMLDivElement[];
       for (let c = 0; c < ncol; c++) {
@@ -864,11 +905,12 @@ export class ResultGrid {
         else cls += typeof v === "boolean" ? " k-bool" : " k-" + this.kinds[c];
         if (ov && ov.has(c)) cls += " dirty";
         else if (isNew && this.inserts[ri - n].touched.has(c)) cls += " dirty";
-        if (sel && rowSel && c >= sel.c0 && c <= sel.c1) {
-          if (multi) cls += " sel";
-          if (cur && cur.r === i && cur.c === c) cls += " cur";
+        if (rp.band || rp.hint) {
+          const cp = cellPaint(sel, cur, i, c, ncol);
+          if (cp.sel) cls += " sel";
+          if (cp.cur) cls += " cur";
         }
-        cell.className = cls;
+        if (cell.className !== cls) cell.className = cls;
         cell.style.width = this.widths[c] + "px";
         const text = this.fmt(v);
         if (cell.textContent !== text) cell.textContent = text;
@@ -921,7 +963,6 @@ export class ResultGrid {
       this.dragMode = "cell";
     }
     this.dragging = true;
-    this.fullRefill = true;
     this.schedule();
     this.updateBar();
     const move = (ev: PointerEvent): void => {
@@ -931,7 +972,6 @@ export class ResultGrid {
       const nh = this.dragMode === "row" ? { r: q.r, c: last } : { r: q.r, c: Math.max(0, q.c) };
       if (!this.head || nh.r !== this.head.r || nh.c !== this.head.c) {
         this.head = nh;
-        this.fullRefill = true;
         this.schedule();
       }
     };
@@ -949,21 +989,16 @@ export class ResultGrid {
     if (this.order.length === 0) return;
     this.anchor = { r: 0, c: 0 };
     this.head = { r: this.order.length - 1, c: this.cols.length - 1 };
-    this.fullRefill = true;
     this.schedule();
     this.updateBar();
   }
 
   private move(dr: number, dc: number, extend: boolean): void {
     if (this.order.length === 0 || this.cols.length === 0) return;
-    const base = this.head ?? { r: 0, c: 0 };
-    const nh = {
-      r: Math.max(0, Math.min(this.order.length - 1, base.r + dr)),
-      c: Math.max(0, Math.min(this.cols.length - 1, base.c + dc)),
-    };
+    const m = moveSelection(this.anchor, this.head, dr, dc, extend, this.order.length, this.cols.length);
+    const nh = m.head;
+    this.anchor = m.anchor;
     this.head = nh;
-    if (!extend || !this.anchor) this.anchor = nh;
-    this.fullRefill = true;
     this.scrollTo(nh);
     this.schedule();
     this.updateBar();
@@ -988,12 +1023,16 @@ export class ResultGrid {
     if (mod && e.shiftKey && (k === "e" || k === "E")) {
       e.preventDefault();
       if (this.opts.hideExport !== true) this.cb.onExport(false);
+    } else if (matchAction(e) === "copyWithHeaders") {
+      // v0.21: "Copy with column names" (keymap, default ⇧⌘C)
+      e.preventDefault();
+      void this.copyWithNames();
     } else if (mod && (k === "a" || k === "A")) {
       e.preventDefault();
       this.selectAll();
-    } else if (mod && (k === "c" || k === "C")) {
+    } else if (mod && !e.shiftKey && !e.altKey && (k === "c" || k === "C")) {
       e.preventDefault();
-      void this.copySelection(e.shiftKey);
+      void this.copyDefault();
     } else if (mod && (k === "s" || k === "S")) {
       e.preventDefault();
       void this.submit();
@@ -1017,6 +1056,9 @@ export class ResultGrid {
     } else if (k === "Escape" && this.viewer?.open) {
       e.preventDefault();
       this.viewer.close();
+    } else if (k === "Escape" && this.preview) {
+      e.preventDefault();
+      this.closePreview();
     }
   }
 
@@ -1039,44 +1081,252 @@ export class ResultGrid {
     return { columns, rows, selection };
   }
 
-  private async copyAs(format: ExportTextFormat): Promise<void> {
+  // ---------------------------------------------------------------- copy (v0.21: Copy as, board Y)
+
+  /** The plain-copy format: Settings `grid.copyFormat` (Redis / Kafka / key viewer grids: always Tab-separated). */
+  private defaultFormat(): CopyFormat {
+    return this.opts.plainMenu ? "tsv" : getSettings().grid.copyFormat;
+  }
+
+  /** The selection as typed values (rows in display order × the selected columns), its dialect, table and key. */
+  private copyInput(header = false, maxRows = Infinity): CopyInput | null {
     const sel = this.selRect();
-    if (!sel) return;
-    const info = this.exportInfo ?? { driver: "postgres" as Driver, tableName: null };
-    const columns = this.cols.slice(sel.c0, sel.c1 + 1).map((c) => c.name);
+    if (!sel || this.order.length === 0) return null;
+    const r1 = Math.min(sel.r1, sel.r0 + maxRows - 1);
+    const ctx = this.ctx;
+    const columns: CopyColumn[] = [];
+    for (let c = sel.c0; c <= sel.c1; c++) columns.push({ name: this.cols[c].name, typeName: this.cols[c].typeName, source: ctx ? ctx.colMap[c] : undefined });
+    const n = this.n();
     const rows: Cell[][] = [];
-    for (let r = sel.r0; r <= sel.r1; r++) {
+    const keyRows: Cell[][] = [];
+    const keyed = !!ctx && ctx.pk.length > 0 && ctx.pkIdx.length === ctx.pk.length && ctx.pkIdx.every((i) => i >= 0 && i < this.cols.length);
+    for (let r = sel.r0; r <= r1; r++) {
       const ri = this.order[r];
       const out: Cell[] = [];
       for (let c = sel.c0; c <= sel.c1; c++) out.push(this.getCell(ri, c));
       rows.push(out);
+      // the row's key as loaded (a pending edit of a key cell must not retarget the UPDATE)
+      if (keyed && ctx) keyRows.push(ctx.pkIdx.map((i) => (ri < n ? this.rows[ri][i] : this.getCell(ri, i))));
     }
-    await copyText(formatRows(columns, rows, rememberedOptions(format, info.tableName), info.driver));
-    toast(`Copied ${rows.length.toLocaleString()} row${rows.length === 1 ? "" : "s"} as ${FORMAT_LABEL[format]}`, "ok");
+    const key = keyed && ctx ? { columns: ctx.pk.map((k, j) => ({ name: k, typeName: this.cols[ctx.pkIdx[j]].typeName, source: k })), rows: keyRows } : null;
+    return { columns, rows, driver: this.exportInfo?.driver ?? "postgres", table: this.copyTable(), key, header };
   }
 
-  private async copySelection(withHeader: boolean): Promise<void> {
+  /** INSERT / UPDATE target: the editable result's table, else the table of a simple SELECT; null = unknown. */
+  private copyTable(): string | null {
+    const d = this.exportInfo?.driver ?? "postgres";
+    if (this.ctx) return tableRef(d, this.ctx.schema, this.ctx.table);
+    const q = this.exportInfo?.tableName;
+    if (!q) return null;
+    const parts = splitQualified(q);
+    if (!parts.length) return null;
+    return tableRef(d, parts.length > 1 ? parts[parts.length - 2] : null, parts[parts.length - 1]);
+  }
+
+  /** Why SQL UPDATE is unavailable for this result (no key), or null. */
+  private updateReason(): string | null {
+    const ctx = this.ctx;
+    const keyed = !!ctx && ctx.pk.length > 0 && ctx.pkIdx.every((i) => i >= 0);
+    const why = updateUnavailable({ key: keyed && ctx ? { columns: ctx.pk.map((k) => ({ name: k, typeName: "" })), rows: [] } : null });
+    return why && this.reason ? `${why} ${this.reason}.` : why;
+  }
+
+  /**
+   * Copies the selection as `format`. `how`: "flash" (⌘C: the result pill says what was copied; TSV keeps today's
+   * "Copied N cells"), "toast" (a menu pick / the preview's Copy: "Copied N rows as <format>").
+   */
+  private async copyAsFormat(format: CopyFormat, header: boolean, how: "flash" | "toast"): Promise<boolean> {
     const sel = this.selRect();
-    if (!sel) return;
-    const q = (s: string): string => (/[\t\n\r"]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s);
-    const lines: string[] = [];
-    if (withHeader) {
-      const hd: string[] = [];
-      for (let c = sel.c0; c <= sel.c1; c++) hd.push(q(this.cols[c].name));
-      lines.push(hd.join("\t"));
-    }
-    for (let r = sel.r0; r <= sel.r1; r++) {
-      const ri = this.order[r];
-      const out: string[] = [];
-      for (let c = sel.c0; c <= sel.c1; c++) {
-        const v = this.getCell(ri, c);
-        out.push(v === null ? "" : q(String(v)));
+    if (!sel) return false;
+    if (format === "update") {
+      const why = this.updateReason();
+      if (why) {
+        toast(why, "info");
+        return false;
       }
-      lines.push(out.join("\t"));
     }
-    await copyText(lines.join("\n"));
-    const cnt = (sel.r1 - sel.r0 + 1) * (sel.c1 - sel.c0 + 1);
-    this.flash(`Copied ${cnt.toLocaleString()} cell${cnt === 1 ? "" : "s"}`);
+    const nrows = sel.r1 - sel.r0 + 1;
+    const cells = nrows * (sel.c1 - sel.c0 + 1);
+    if (cells > LARGE_COPY_CELLS) {
+      // never capped, but say why it takes a moment (and let the toast paint first)
+      toast(`Copying ${cells.toLocaleString()} cells as ${copyFormatName(format)}…`, "info");
+      await new Promise((r) => window.setTimeout(r, 30));
+    }
+    const input = this.copyInput(header);
+    if (!input) return false;
+    await copyText(extract(format, input));
+    if (how === "toast") toast(copiedMessage(nrows, format), "ok");
+    else if (format === "tsv") this.flash(`Copied ${cells.toLocaleString()} cell${cells === 1 ? "" : "s"}`);
+    else this.flash(copiedMessage(nrows, format));
+    return true;
+  }
+
+  /** ⌘C / Copy: the default format ("⌘C copies as"). */
+  private copyDefault(): Promise<boolean> {
+    return this.copyAsFormat(this.defaultFormat(), false, "flash");
+  }
+
+  /** ⇧⌘C / Copy with column names. */
+  private copyWithNames(): Promise<boolean> {
+    const w = withNamesFormat(this.defaultFormat());
+    return this.copyAsFormat(w.format, w.header, "flash");
+  }
+
+  /** The Copy as entries (submenu of the cell menu, or the palette's menu). */
+  private copyAsItems(): MenuItem[] {
+    const plain = this.opts.plainMenu === true;
+    const why = this.updateReason();
+    return COPY_FORMATS.filter((f) => !plain || !f.sql).map((f): MenuItem => {
+      const off = f.id === "update" && !!why;
+      return {
+        label: f.name,
+        checked: lastCopyAs === f.id,
+        hint: off ? "no key" : f.hint,
+        disabled: off,
+        title: off ? why ?? undefined : undefined,
+        onActive: () => this.showPreview(f.id),
+        onClick: () => {
+          lastCopyAs = f.id;
+          if (this.preview) this.showPreview(f.id);
+          void this.copyAsFormat(f.id, false, "toast");
+        },
+      };
+    });
+  }
+
+  /** Copy, Copy with column names, Copy as ▸ — the top of the cell menu. */
+  private copyMenuItems(): MenuItem[] {
+    return [
+      { label: "Copy", icon: "copy", hint: formatBinding("Mod-C"), onClick: () => void this.copyDefault() },
+      { label: "Copy with column names", icon: "copy", hint: shortcutLabel("copyWithHeaders"), onClick: () => void this.copyWithNames() },
+      { label: "Copy as", icon: "copy", submenu: this.copyAsItems() },
+    ];
+  }
+
+  /** Palette "Copy selection as…": the formats as a menu at the selection (false = nothing selected). */
+  openCopyAsMenu(): boolean {
+    const sel = this.selRect();
+    if (!sel) {
+      toast("Select cells in the result first", "info");
+      return false;
+    }
+    this.focus();
+    const host = this.scroller.getBoundingClientRect();
+    const rowTop = host.top + (sel.r0 * ROW_H - this.scroller.scrollTop);
+    const y = Math.max(host.top + 8, Math.min(rowTop + ROW_H, host.bottom - 40));
+    showMenu(host.left + Math.min(this.rnW + 24, host.width / 2), y, this.copyAsItems(), { minWidth: 236, onClose: () => this.focus() });
+    return true;
+  }
+
+  private openCopyFormatMenu(): void {
+    const r = this.copyChip.getBoundingClientRect();
+    const cur = getSettings().grid.copyFormat;
+    const items: MenuItem[] = DEFAULT_COPY_CHOICES.map((f) => ({
+      label: f.name,
+      checked: f.id === cur,
+      onClick: () => updateSettings((s) => (s.grid.copyFormat = f.id)),
+    }));
+    showMenu(r.right - 210, r.top - 6, items, { above: true, width: 210, className: "copyfmt-menu" });
+  }
+
+  private syncCopyChip(): void {
+    const f = getSettings().grid.copyFormat;
+    const name = this.copyChip.querySelector(".cf-name");
+    if (name && name.textContent !== copyFormatName(f)) name.textContent = copyFormatName(f);
+    const key = this.copyChip.querySelector(".cf-key");
+    const label = formatBinding("Mod-C");
+    if (key && key.textContent !== label) key.textContent = label;
+    this.copyChip.title = `${label} copies the selected cells as ${copyFormatName(f)} — click to change`;
+    this.copyChip.setAttribute("aria-label", `${label} copies as ${copyFormatName(f)}. Change the default copy format`);
+  }
+
+  // ---------------------------------------------------------------- Copy as preview (v0.21)
+
+  /** Shows (or switches) the preview panel at the bottom of the result for `format`. */
+  private showPreview(format: CopyFormat): void {
+    this.previewFormat = format;
+    if (!this.preview) {
+      const title = h("b", { class: "gp-title" });
+      const meta = h("span", { class: "gp-meta" });
+      const table = h("span", { class: "gp-table mono" });
+      const tableWrap = h("span", { class: "gp-table-wrap" }, h("span", { class: "gp-table-label" }, "Table"), table);
+      const copy = h("button", { class: "pill-btn accent gp-copy", type: "button", onclick: () => void this.copyFromPreview() }, "Copy");
+      const close = h("button", { class: "gp-x", type: "button", title: "Close preview", "aria-label": "Close preview", onclick: () => this.closePreview() }, "✕");
+      const text = h("pre", { class: "gp-text mono", tabindex: "0", "aria-label": "Copy preview text" });
+      const note = h("div", { class: "gp-note" });
+      const el = h(
+        "div",
+        { class: "g-preview", role: "region", "aria-label": "Copy preview" },
+        h("div", { class: "gp-head" }, title, meta, h("span", { class: "gp-spacer" }), tableWrap, copy, close),
+        text,
+        note,
+      );
+      this.preview = { el, title, meta, tableWrap, table, copy, text, note };
+      this.el.insertBefore(el, this.pillWrap);
+      this.el.classList.add("has-preview");
+    }
+    this.renderPreview();
+  }
+
+  private renderPreview(): void {
+    const p = this.preview;
+    const f = this.previewFormat;
+    if (!p || !f) return;
+    const sel = this.selRect();
+    // the preview never builds more rows than it can show (copying always takes the whole selection)
+    const input = this.copyInput(false, PREVIEW_ROWS + 1);
+    if (!sel || !input) {
+      this.closePreview();
+      return;
+    }
+    const total = sel.r1 - sel.r0 + 1;
+    p.title.textContent = `Preview · ${copyFormatName(f)}`;
+    p.meta.textContent = selectionSize(total, input.columns.length);
+    const sqlTable = f === "insert" || f === "update";
+    p.tableWrap.hidden = !sqlTable;
+    p.table.textContent = input.table ?? "<table>";
+    p.tableWrap.title = input.table ? "Taken from the query" : "Unknown table: replace <table> after pasting";
+    const why = f === "update" ? this.updateReason() : null;
+    p.copy.disabled = !!why;
+    p.copy.title = why ?? "";
+    const pv = previewText(f, input);
+    p.text.textContent = pv.text;
+    p.note.textContent = pv.partial ? partialNote(total) : "";
+    p.note.hidden = !pv.partial;
+    if (!this.previewCopiedTimer) p.copy.textContent = "Copy";
+    this.pillWrap.style.bottom = p.el.offsetHeight + 16 + "px";
+  }
+
+  private async copyFromPreview(): Promise<void> {
+    const f = this.previewFormat;
+    if (!f || !this.preview) return;
+    if (!(await this.copyAsFormat(f, false, "toast"))) return;
+    lastCopyAs = f;
+    const btn = this.preview?.copy;
+    if (!btn) return;
+    btn.textContent = "Copied ✓";
+    window.clearTimeout(this.previewCopiedTimer);
+    this.previewCopiedTimer = window.setTimeout(() => {
+      this.previewCopiedTimer = 0;
+      if (this.preview) this.preview.copy.textContent = "Copy";
+    }, 1600);
+  }
+
+  /** The selection changed: the open preview follows it (debounced). */
+  private schedulePreview(): void {
+    if (!this.preview) return;
+    window.clearTimeout(this.previewTimer);
+    this.previewTimer = window.setTimeout(() => this.renderPreview(), 60);
+  }
+
+  private closePreview(): void {
+    window.clearTimeout(this.previewTimer);
+    this.previewFormat = null;
+    if (!this.preview) return;
+    this.preview.el.remove();
+    this.preview = null;
+    this.el.classList.remove("has-preview");
+    this.pillWrap.style.bottom = "";
   }
 
   private flashTimer = 0;
@@ -1108,7 +1358,6 @@ export class ResultGrid {
         this.anchor = { r: p.r, c: 0 };
         this.head = { r: p.r, c: last };
       } else this.anchor = this.head = p;
-      this.fullRefill = true;
       this.schedule();
       this.updateBar();
     }
@@ -1123,19 +1372,11 @@ export class ResultGrid {
       return false;
     })();
     if (this.opts.plainMenu) {
-      showMenu(e.clientX, e.clientY, [
-        { label: "Copy", icon: "copy", hint: MODK + "C", onClick: () => void this.copySelection(false) },
-        { label: "Copy with header", icon: "copy", hint: MODK + "⇧C", onClick: () => void this.copySelection(true) },
-      ]);
+      showMenu(e.clientX, e.clientY, this.copyMenuItems(), { minWidth: 230 });
       return;
     }
     showMenu(e.clientX, e.clientY, [
-      { label: "Copy", icon: "copy", hint: MODK + "C", onClick: () => void this.copySelection(false) },
-      { label: "Copy with header", icon: "copy", hint: MODK + "⇧C", onClick: () => void this.copySelection(true) },
-      { label: "Copy as CSV", icon: "copy", onClick: () => void this.copyAs("csv") },
-      { label: "Copy as JSON", icon: "copy", onClick: () => void this.copyAs("json") },
-      { label: "Copy as SQL INSERT", icon: "copy", onClick: () => void this.copyAs("sql") },
-      { label: "Copy as Markdown", icon: "copy", onClick: () => void this.copyAs("markdown") },
+      ...this.copyMenuItems(),
       { sep: true },
       { label: "Export…", icon: "download", hint: MODK + "⇧E", onClick: () => this.cb.onExport(true) },
       { sep: true },
@@ -1144,21 +1385,31 @@ export class ResultGrid {
       { label: "Set NULL", icon: "x", disabled: !editable, onClick: () => this.nullSelected() },
       { label: anyDeleted ? "Restore row" : "Delete row", icon: anyDeleted ? "undo" : "minus", danger: !anyDeleted, disabled: !editable, onClick: () => this.deleteSelected() },
       { label: "Add row", icon: "plus", disabled: !editable, onClick: () => this.addRow() },
-    ]);
+    ], { minWidth: 230 });
   }
 
   // ---------------------------------------------------------------- editing
 
-  private onDblClick(e: MouseEvent): void {
+  /**
+   * v0.20: the second press of a double-click on a cell starts the inline editor (long / JSON / binary values: the
+   * value viewer), on the press itself. `dblclick` is only sent when the browser pairs the presses and releases with
+   * the same node; the first press re-rendered the grid (selection), which moved / replaced that node, so the first
+   * double-click after selecting a cell was often lost and only Enter opened the editor.
+   */
+  private onMouseDown(e: MouseEvent): void {
+    if (e.button !== 0 || e.detail !== 2) return;
     const t = e.target as HTMLElement;
-    if (!t.closest(".g-body")) return;
+    if (!t.closest(".g-body") || t.closest(".g-edit")) return;
     const p = this.hit(e);
-    if (!p || p.c < 0) return;
-    // Long / JSON / binary values open the value viewer; short ones keep the inline editor.
-    const ri = this.order[p.r];
-    if (ri !== undefined && wantsViewer(this.cols[p.c]?.typeName ?? "", this.getCell(ri, p.c))) {
+    const ri = p && p.c >= 0 ? this.order[p.r] : undefined;
+    const viewer = !!p && ri !== undefined && wantsViewer(this.cols[p.c]?.typeName ?? "", this.getCell(ri, p.c));
+    const act = doubleClickAction(e.detail, ri === undefined ? null : p, viewer);
+    if (act === "none" || !p) return;
+    // the press's default action (focus the grid) would otherwise run after us and blur the inline editor
+    e.preventDefault();
+    this.dragging = false;
+    if (act === "viewer") {
       this.anchor = this.head = p;
-      this.fullRefill = true;
       this.schedule();
       this.openValueViewer();
       return;
@@ -1252,7 +1503,6 @@ export class ResultGrid {
     this.positionEditor();
     input.focus();
     input.select();
-    this.fullRefill = true;
     this.schedule();
   }
 
@@ -1324,7 +1574,6 @@ export class ResultGrid {
         o.set(c, v);
       }
     }
-    this.fullRefill = true;
     if (this.sortCol === c || this.filter) this.rebuildOrder();
     this.updateBar();
     this.schedule();
@@ -1471,5 +1720,7 @@ export class ResultGrid {
     this.btnNull.disabled = !this.selRect();
     this.pendingEl.textContent = pending ? `${pending} pending` : "";
     if (this.filter) this.filterWrap.classList.add("open");
+    this.syncCopyChip();
+    this.schedulePreview();
   }
 }

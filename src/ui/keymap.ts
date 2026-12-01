@@ -33,13 +33,17 @@ export type ActionId =
   | "openFile"
   | "help"
   | "explain"
-  | "showDdl";
+  | "showDdl"
+  | "copyWithHeaders"
+  | "toggleInlineResults";
 
 export interface ActionInfo {
   id: ActionId;
   name: string;
   /** Handled by CodeMirror itself (editor.ts builds its keymap from the registry); shown and remappable, not matched globally. */
   editor?: boolean;
+  /** v0.21: handled by the focused result grid (grid.ts matches it); shown and remappable. */
+  grid?: boolean;
 }
 
 export const ACTIONS: ActionInfo[] = [
@@ -68,6 +72,8 @@ export const ACTIONS: ActionInfo[] = [
   { id: "help", name: "Help" },
   { id: "explain", name: "Explain plan" },
   { id: "showDdl", name: "Show DDL" },
+  { id: "copyWithHeaders", name: "Copy with column names", grid: true },
+  { id: "toggleInlineResults", name: "Toggle results under statements" },
 ];
 
 type Table = Record<ActionId, string>;
@@ -98,6 +104,10 @@ const DATATRIP: Table = {
   help: "F1",
   explain: "Mod-Alt-E",
   showDdl: "Mod-Alt-D",
+  // v0.21: result grid; no preset or browser binding uses Mod-Shift-C (plain ⌘C stays the grid's fixed Copy)
+  copyWithHeaders: "Mod-Shift-C",
+  // v0.21: no default binding (assign one in Settings › Keymap)
+  toggleInlineResults: "",
 };
 
 export const PRESETS: Record<KeymapPreset, Table> = {

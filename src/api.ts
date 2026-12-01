@@ -217,6 +217,11 @@ export const api = {
   updateDownload: () => call<null>("update_download"),
   updateInstall: (restart: boolean) => call<null>("update_install", { restart }),
   updateOpenPage: (url: string) => call<null>("update_open_page", { url }),
+  // ── v0.21: unsaved files on quit / close (desktop only) ──
+  /** The frontend decides about quitting / closing the window (Tauri event "quit-requested"); false = exit as usual. */
+  setExitGuard: (enabled: boolean) => call<null>("set_exit_guard", { enabled }),
+  /** Quits DataTrip for real (after the unsaved-files check); not asked again. */
+  appExit: () => call<null>("app_exit"),
   // ── v0.15: SQL files ──
   /** Reads a text file for a console (max 8 MiB; larger → error "FILE_TOO_LARGE: …"). */
   sqlFileRead: (path: string) => call<TextFile>("sql_file_read", { path }),

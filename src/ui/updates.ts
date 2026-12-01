@@ -22,7 +22,7 @@ let lastCheck = 0;
 let lastError = "";
 let progress = { downloaded: 0, total: null as number | null };
 let card: HTMLElement | null = null;
-let beforeRestart: (() => void | Promise<void>) | null = null;
+let beforeRestart: (() => boolean | void | Promise<boolean | void>) | null = null;
 const listeners = new Set<() => void>();
 
 function emit(): void {
@@ -40,8 +40,11 @@ export function updateState(): { status: UpdateStatus | null; phase: Phase; info
   return { status, phase, info, lastCheck, error: lastError };
 }
 
-/** Saves what must survive the restart (the workspace) right before relaunching. */
-export function setBeforeRestart(f: () => void | Promise<void>): void {
+/**
+ * Saves what must survive the restart (the workspace) right before relaunching. v0.21: it first asks about unsaved
+ * SQL files like quitting does; `false` = the user stayed (Cancel, a save failed): no restart.
+ */
+export function setBeforeRestart(f: () => boolean | void | Promise<boolean | void>): void {
   beforeRestart = f;
 }
 
@@ -131,7 +134,7 @@ async function download(): Promise<void> {
 async function install(restart: boolean): Promise<void> {
   try {
     if (restart && beforeRestart) {
-      await beforeRestart();
+      if ((await beforeRestart()) === false) return;
       await new Promise((r) => window.setTimeout(r, 300));
     }
     await api.updateInstall(restart || status?.platform === "windows");

@@ -9,6 +9,10 @@ import { getDensity, setDensity } from "./prefs";
 import type { Density } from "./prefs";
 import { defaultSnippetSettings, mergeSnippetSettings } from "./snippets";
 import type { SnippetSettings } from "./snippets";
+import { defaultCopyFormat } from "./extractors";
+import type { CopyFormat } from "./extractors";
+import { DEFAULT_INLINE_ROWS, parseResultsMode } from "./inlineResults";
+import type { ResultsMode } from "./inlineResults";
 
 export type EditorFont = "jetbrains" | "sf" | "fira" | "cascadia" | "system";
 export type LineHeight = "tight" | "normal" | "loose";
@@ -129,6 +133,10 @@ export interface AppSettings {
   snippets: SnippetSettings;
   /** v0.16: Explain plan switches (remembered between runs). */
   explain: { analyze: boolean; buffers: boolean };
+  /** v0.21: result grid — what plain ⌘C copies (the toolbar chip "⌘C copies as"; never UPDATE). */
+  grid: { copyFormat: CopyFormat };
+  /** v0.21: Settings › Console — results panel or results under statements (new consoles), rows shown inline. */
+  console: { showResults: ResultsMode; inlineRows: number };
 }
 
 export const FONT_STACKS: Record<EditorFont, string> = {
@@ -162,6 +170,8 @@ export function defaultSettings(): AppSettings {
     ai: { provider: "codex", model: "", baseUrl: "", ollamaModel: "", autoTables: true, samples: false, blockProd: true },
     snippets: defaultSnippetSettings(),
     explain: { analyze: false, buffers: false },
+    grid: { copyFormat: "tsv" },
+    console: { showResults: "panel", inlineRows: DEFAULT_INLINE_ROWS },
   };
 }
 
@@ -286,6 +296,11 @@ export function mergeSettings(raw: unknown): AppSettings {
     },
     snippets: mergeSnippetSettings(raw.snippets),
     explain: { analyze: bool(ex.analyze, d.explain.analyze), buffers: bool(ex.buffers, d.explain.buffers) },
+    grid: { copyFormat: defaultCopyFormat(isObj(raw.grid) ? raw.grid.copyFormat : undefined) },
+    console: {
+      showResults: parseResultsMode(isObj(raw.console) ? raw.console.showResults : undefined) ?? d.console.showResults,
+      inlineRows: Math.round(num(isObj(raw.console) ? raw.console.inlineRows : undefined, d.console.inlineRows, 1, 100)),
+    },
   };
 }
 

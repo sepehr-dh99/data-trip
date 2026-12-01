@@ -21,7 +21,7 @@ import type { TabPane } from "./tabs";
 import { TabStrip, autoName } from "./tabRail";
 import { formatBinding, matchAction, shortcutLabel } from "./keymap";
 import { listenNativeMenu, showAppMenu } from "./appMenu";
-import { getPlatform, hasNativeMenu, isDesktop, preferences, setUnsavedFilesCheck } from "../platform";
+import { getPlatform, hasNativeMenu, isDesktop, listen, preferences, setUnsavedFilesCheck } from "../platform";
 import type { AppMenuEntry, AppMenuSection, MenuCommand } from "./appMenu";
 import { isPaletteOpen, openPalette } from "./palette";
 import type { PaletteItem } from "./palette";
@@ -49,6 +49,10 @@ import { initDataTools } from "./dataTools";
 import { importData, openDesigner, showDdl } from "./dataActions";
 import type { Workspace, WsSessions, WsTab } from "./workspace";
 import { DdlPane } from "./ddlPane";
+import { visibleGrid } from "./grid";
+import { resolveUnsavedFiles } from "./unsavedDialog";
+import { exitGate } from "./unsavedFiles";
+import type { ExitAction } from "./unsavedFiles";
 import type { FileMemo } from "./sqlFiles";
 
 const IS_MAC = /Mac/.test(navigator.userAgent);
@@ -106,6 +110,8 @@ export class App {
   private menuFocus: HTMLElement | null = null;
   /** Restore on launch: saves the open tabs (debounced). */
   private saver = new WorkspaceSaver(() => this.collectWorkspace());
+  /** v0.21: one quit / close / sign-out / restart decision at a time (unsaved SQL files). */
+  private exitGate = exitGate();
   /** False until the saved workspace was restored: nothing is saved before (it would overwrite it). */
   private wsReady = false;
   /** Restored Redis key / Kafka tabs being opened. */
@@ -245,11 +251,57 @@ export class App {
     window.addEventListener("paste", (e) => this.onPaste(e));
     // In-app updates: the open tabs are saved right before an update restarts the app.
     if (isDesktop()) {
-      setBeforeRestart(() => this.saver.flush());
+      // v0.21: an update restart asks about unsaved SQL files first, like quitting
+      setBeforeRestart(() => this.confirmLeave("restart"));
       void initUpdates();
+      // v0.21: closing the window / ⌘Q ask about unsaved SQL files first (src-tauri/src/exit.rs); the guard is on
+      // only while this page listens, so a page that failed to load never blocks closing.
+      void listen<string>("quit-requested", (e) => this.onQuitRequested(String(e.payload)))
+        .then(() => api.setExitGuard(true))
+        .catch(() => undefined);
+      window.addEventListener("pagehide", () => void api.setExitGuard(false).catch(() => undefined));
     }
     // Web: the browser's leave-page prompt covers consoles bound to a SQL file with unsaved changes.
     setUnsavedFilesCheck(() => this.tabs.some((t) => t instanceof ConsolePane && t.file.dirty));
+  }
+
+  // ------------------------------------------------------------------ v0.21: unsaved files on quit / close / sign out
+
+  /** Desktop: the window's close button, ⌘Q / Quit or the system asked to quit (Tauri event "quit-requested"). */
+  private onQuitRequested(kind: string): void {
+    // already decided to leave (e.g. a second request while exiting): no second dialog
+    if (this.exitGate.leaving) {
+      void api.appExit().catch(() => undefined);
+      return;
+    }
+    void this.leave(kind === "close" ? "close" : "quit", () => api.appExit());
+  }
+
+  /** Unsaved SQL files → the dialog; then the workspace is saved (at most 3 s). True = go ahead. */
+  private async confirmLeave(action: ExitAction): Promise<boolean> {
+    if (!this.exitGate.begin()) return false;
+    let ok = false;
+    try {
+      ok = await resolveUnsavedFiles(action, { consoles: () => this.tabs.filter((t): t is ConsolePane => t instanceof ConsolePane), activate: (c) => this.activate(c) }, !isDesktop());
+    } catch (e) {
+      toast(`Couldn’t check for unsaved files: ${errMsg(e)}`, "error");
+      ok = false;
+    }
+    // only quitting / closing the window ends this page for good; a restart or sign-out that fails leaves it usable
+    this.exitGate.end(ok && (action === "quit" || action === "close"));
+    if (ok) await Promise.race([this.saver.flush().catch(() => undefined), new Promise((r) => window.setTimeout(r, 3000))]);
+    return ok;
+  }
+
+  /** Asks (confirmLeave), then quits / closes / signs out; a failure keeps the app open and usable. */
+  private async leave(action: ExitAction, go: () => void | Promise<unknown>): Promise<void> {
+    if (!(await this.confirmLeave(action))) return;
+    try {
+      await go();
+    } catch (e) {
+      this.exitGate.reset();
+      toast(`Couldn’t ${action === "signOut" ? "sign out" : action === "close" ? "close DataTrip" : "quit DataTrip"}: ${errMsg(e)}`, "error");
+    }
   }
 
   private inEditable(t: EventTarget | null): boolean {
@@ -1100,8 +1152,15 @@ export class App {
         startTour();
         return;
       case "signOut":
-        void this.saver.flush().then(() => getPlatform().signOut?.());
+        // v0.21: unsaved SQL files are asked about first (board Y)
+        void this.leave("signOut", () => getPlatform().signOut?.());
         return;
+      case "copySelectionAs": {
+        const g = this.active ? visibleGrid(this.active.el) : null;
+        if (!g) toast("Run a query first: Copy as works on the selected cells of a result", "info");
+        else g.openCopyAsMenu();
+        return;
+      }
       case "checkUpdates":
         if (!isDesktop()) return;
         void checkForUpdates(true);
@@ -1120,6 +1179,9 @@ export class App {
         return;
       case "explain":
         if (needConsole() && c && !c.isLineBased) void c.explain();
+        return;
+      case "toggleInlineResults":
+        if (needConsole()) c?.toggleResultsMode();
         return;
       case "sessions": {
         const cid = this.active?.connId ?? this.selectedConn;
@@ -1263,6 +1325,7 @@ export class App {
     act("reconnect", curName ? `Reconnect ${curName}` : "Reconnect data source", "refresh", k("reconnect"), "connection", !cur);
     act("formatSql", "Format SQL", "sort", k("formatSql"), "beautify pretty", !c || c.isLineBased);
     act("explain", "Explain plan", "layers", k("explain"), "explain analyze query plan performance index slow", !c || c.isLineBased);
+    act("toggleInlineResults", "Toggle results under statements", "table", k("toggleInlineResults"), "inline results under statements below each statement panel toggle", !c);
     act("sessions", curName ? `Sessions & locks of ${curName}` : "Sessions & locks", "server", "", "processlist activity blocking kill cancel running queries locks", !cur);
     act("snippets", "Snippets…", "sliders", "", "live templates abbreviation expand settings");
     act("newConsole", "New console", "terminal", k("newConsole"));
@@ -1286,6 +1349,7 @@ export class App {
     act("saveFile", "Save SQL file", "download", k("saveFile"), "write disk", !c);
     act("saveFileAs", "Save SQL file as…", "download", k("saveFileAs"), "write disk rename", !c);
     act("exportSelection", "Export selection as .sql…", "download", "", "save file", !c);
+    act("copySelectionAs", "Copy selection as…", "copy", "", "copy as csv json markdown sql insert update where in list html tsv clipboard result cells");
     act("openFile", "Open SQL file…", "folder", k("openFile"), "load script disk");
     act("runSqlFile", "Run SQL file on a data source…", "playAll", "", "execute script seed dump import batch");
     act("help", "Help", "search", k("help"), "documentation docs guide manual how troubleshooting");
@@ -1492,6 +1556,12 @@ export class App {
         void c.explain();
         return;
       }
+      case "toggleInlineResults":
+        // v0.21: no default binding; a user binding works wherever a console is active
+        if (!c) return;
+        e.preventDefault();
+        c.toggleResultsMode();
+        return;
       case "runStatement":
       case "runAll":
         // The editor handles these itself while it has focus; elsewhere (grid, tab strip) they still run.

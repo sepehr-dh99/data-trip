@@ -60,7 +60,9 @@ export type MenuCommand =
   | "showDdl"
   | "importData"
   | "newTable"
-  | "designTable";
+  | "designTable"
+  | "copySelectionAs"
+  | "toggleInlineResults";
 
 export interface AppMenuEntry {
   id?: MenuCommand;

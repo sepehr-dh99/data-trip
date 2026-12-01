@@ -161,7 +161,7 @@ Open as many consoles as you like: the ones you haven't used lately sleep to sav
 > Lost the connection (VPN dropped, server restarted)? Read-only statements reconnect and run again by themselves; others show a Reconnect button. See [Connection lost](#trouble-connection-lost).`,
     keywords: "run execute statement cursor gutter cancel transaction commit rollback auto-commit manual history format paging load more count",
     tryIt: { label: "Try it in a new console", sql: "-- Put the cursor on a statement and press Run\nSELECT 1 AS one;\n\nSELECT 2 AS two;\n" },
-    related: ["results", "sql-files", "many-consoles", "shortcuts"],
+    related: ["results", "results-under-statements", "sql-files", "many-consoles", "shortcuts"],
   },
   {
     id: "many-consoles",
@@ -209,9 +209,35 @@ Table consoles have a filter bar: type a WHERE condition and an ORDER BY, or cli
 
 ## Export and copy
 - **Export…** (or {bind:Mod-Shift-E} in the grid): CSV, TSV, JSON, SQL INSERT or Markdown, with a preview — to a file (the whole query runs again without the row limit) or to the clipboard.
-- Select cells and copy with {bind:Mod-C}; right-click › Copy as CSV, JSON, SQL INSERT or Markdown.`,
+- Select cells and copy with {bind:Mod-C}; {key:copyWithHeaders} adds the column names. Right-click › **Copy as** turns the selection into CSV, JSON, Markdown, SQL INSERT / UPDATE, a WHERE clause, an IN list or HTML — see [Copy as](#copy-as).`,
     keywords: "grid edit cell update insert delete submit save export csv json tsv markdown copy filter sort where order by null",
-    related: ["consoles", "trouble-mssql-paging"],
+    related: ["copy-as", "consoles", "trouble-mssql-paging"],
+  },
+  {
+    id: "copy-as",
+    topic: "results",
+    title: "Copy as: CSV, JSON, SQL, WHERE clauses…",
+    lead: "Right-click a selection › Copy as turns exactly the selected cells into the text you need. A preview shows what lands on the clipboard.",
+    body: `Select cells (click, Shift-click, drag, or the row numbers for whole rows), right-click › **Copy as**, and pick a format. It's copied at once; hovering a format shows the exact text in a **preview** at the bottom of the result, with its own **Copy** button.
+
+- **Tab-separated** — Cells separated by tabs, one line per row — pastes into spreadsheets. NULL is empty.
+- **CSV** — A header row, then the rows (quoted where needed). NULL is empty.
+- **JSON** — An array of objects; numbers stay numbers (very large ones become strings), NULL is null.
+- **Markdown table** — Header, separator and rows; \`|\` is escaped.
+- **SQL INSERT** — One INSERT per row into the result's table (else \`<table>\` to fill in).
+- **SQL UPDATE** — One UPDATE per row: the selected columns are SET, the row's key goes into WHERE. Needs a result with a known key (a simple SELECT of one table including its primary key).
+- **WHERE clause** — One column: \`WHERE id = 7\` or \`WHERE id IN (…)\`; several columns: one condition per row, joined with OR. NULL becomes \`IS NULL\`.
+- **IN list** — \`(1, 2, 3)\`, or tuples for several columns.
+- **HTML table** — A \`<table>\` with escaped values.
+
+SQL values follow the data source's dialect: strings in quotes (MySQL also escapes backslashes, SQL Server uses N'…' for non-ASCII text), numbers as they are, booleans TRUE / FALSE (SQL Server 1 / 0), binary values as hex literals. Identifiers are quoted only when they need it.
+
+## The default copy format
+The chip “{bind:Mod-C} copies as: …” in the result toolbar (also Settings › Results grid) picks the format of plain Copy — Tab-separated by default. **Copy with column names** ({key:copyWithHeaders}) adds a header row to Tab-separated text; CSV, JSON, Markdown, HTML, INSERT and WHERE already name the columns.
+
+The preview shows the first 200 rows; copying always takes the whole selection. **Copy selection as…** in {key:commandPalette} opens the formats for the selection of the current result.`,
+    keywords: "copy as clipboard csv json markdown html sql insert update where in list tsv tab separated header column names preview format default",
+    related: ["results"],
   },
 
   // ------------------------------------------------------------------ SQL files
@@ -234,7 +260,23 @@ When a file changes outside DataTrip (git pull, another editor), the console sho
 Files keep their line endings (LF or CRLF) and byte-order mark. Consoles open files up to 8 MB; run bigger scripts with [Run SQL file](#run-sql-file).`,
     keywords: "file save open export sql txt disk changed reload recent drag drop",
     tryIt: { label: "Open SQL file…", command: "openFile" },
-    related: ["run-sql-file", "consoles"],
+    related: ["unsaved-files", "run-sql-file", "consoles"],
+  },
+  {
+    id: "unsaved-files",
+    topic: "files",
+    title: "Quitting with unsaved files",
+    lead: "When SQL files bound to consoles have unsaved changes, quitting DataTrip, closing its window or signing out (web) asks first.",
+    body: `The dialog lists each file with unsaved changes — its console and folder (on the web: "in this browser") and how much changed. Tick the files to save, then:
+- **Save N and quit** (close / sign out) saves them like {key:saveFile} and then leaves. If a file changed on disk meanwhile you're asked before it is overwritten; when a save is cancelled or fails, DataTrip stays open on that console.
+- **Don't save** (web: **Sign out without saving**) leaves without touching the files.
+- **Cancel** (or Escape) keeps DataTrip open.
+
+Untitled consoles aren't listed: their text comes back with the workspace next time anyway. An update restart asks the same question first.
+
+In the browser, closing the tab can only show the browser's own "Leave site?" prompt.`,
+    keywords: "quit close exit sign out unsaved changes save files dialog lose lost restart",
+    related: ["sql-files"],
   },
   {
     id: "run-sql-file",
@@ -634,6 +676,30 @@ WHERE customer_id = :customer_id AND created_at >= :from_date;
     keywords: "explain analyze query plan slow performance index seq scan cost buffers showplan statistics xml actual execution plan",
     tryIt: { label: "Explain the statement at the cursor", command: "explain" },
     related: ["consoles", "query-parameters"],
+  },
+  {
+    id: "results-under-statements",
+    topic: "console",
+    title: "Results under statements",
+    lead: "Show each statement's result right below it in the editor instead of in the result panel — handy for notebooks of small queries.",
+    body: `Each console has a **Results** switch in its toolbar: **Panel** (the result panel below the editor) or **Under statements**. New consoles start with **Settings › Console › Show results**; the switch of every console is saved with your tabs.
+
+## Under statements
+- Every statement you run — {key:runStatement}, a selection, **Run all** ({key:runAll}) or the ▶ in the gutter — gets a compact block under its last line: the table name, "3 rows · 14 ms", and the first rows (**Settings › Console › Rows shown inline**, 10 by default). Long values are cut; wide results scroll sideways inside the block.
+- A statement without rows shows "Updated 3 rows" / "3 rows affected"; a failed one shows the error in red with **What does this mean?**, **Fix with AI** and **Go to error** where available.
+- **▾** collapses a block, **✕** closes it until the statement runs again. Running a statement again replaces its block.
+- **Editing a statement fades its block** until you run it again (undoing the edit brings it back). Deleting or commenting out the statement removes its block.
+- Click cells in a block and copy them with {bind:Mod-C} (tab-separated; {bind:Mod-Shift-C} adds the column names).
+
+## Open in results ⤢
+The block is a preview; the full result is still a result tab. **Open in results** shows the result panel with that result — every row, paging, export, the value viewer and editing — and **Hide panel** goes back. Explain plan always shows in the panel.
+
+> Results you haven't looked at for a while may be released to save memory (see [Many consoles](#many-consoles)); their block then reads **Results released** — **Run again** brings them back.
+
+> **Toggle results under statements** is in {key:commandPalette}; give it a shortcut in Settings › Keymap. Redis and Kafka consoles show their replies under each command line the same way.`,
+    keywords: "inline results under statements below each statement notebook preview panel open in results collapse fade",
+    tryIt: { label: "Try it in a new console", sql: "SELECT 1 AS one;\n\nSELECT 'two' AS two, 2 AS n;\n" },
+    related: ["consoles", "results", "many-consoles"],
   },
   {
     id: "sessions-locks",

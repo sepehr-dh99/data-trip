@@ -4,6 +4,7 @@ pub mod ai;
 pub mod app_menu;
 pub mod commands;
 pub mod ddl;
+pub mod exit;
 pub mod import;
 pub mod sqlfile;
 pub mod updater;
@@ -19,6 +20,14 @@ pub fn run() {
     app_menu::with_app_menu(tauri::Builder::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        // v0.21: closing the window asks the frontend first (unsaved SQL files), see exit.rs.
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if exit::ask(window.app_handle(), "close") {
+                    api.prevent_close();
+                }
+            }
+        })
         .setup(|app| {
             let config_dir = app.path().app_config_dir()?;
             let data_dir = app.path().app_data_dir()?;
@@ -100,6 +109,8 @@ pub fn run() {
             updater::update_download,
             updater::update_install,
             updater::update_open_page,
+            exit::set_exit_guard,
+            exit::app_exit,
             sqlfile::sql_file_read,
             sqlfile::sql_file_write,
             sqlfile::file_mtime,
@@ -111,6 +122,18 @@ pub fn run() {
             import::import_run,
             import::import_cancel,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running DataTrip");
+        .build(tauri::generate_context!())
+        .expect("error while building DataTrip")
+        .run(|app, event| {
+            // v0.21: an exit without a code (e.g. the system quitting the app) asks the frontend while the window is
+            // still there; app_exit and the updater's restart carry a code and always go through.
+            if let tauri::RunEvent::ExitRequested {
+                code: None, api, ..
+            } = &event
+            {
+                if app.get_webview_window("main").is_some() && exit::ask(app, "quit") {
+                    api.prevent_exit();
+                }
+            }
+        });
 }

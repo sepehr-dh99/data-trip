@@ -46,6 +46,11 @@ import { confirmProdCommands, confirmProdEdits, prodBar } from "./prodUi";
 import { analyzeSupported } from "./explainPlan";
 import { renderPlanView } from "./explainView";
 import { updateSettings } from "./settings";
+import { inlineTitle, normSql, okBody, okMeta, errorMeta, rowsFooter, rowsMeta } from "./inlineResults";
+import type { ResultsMode } from "./inlineResults";
+import { buildInlineBlock, setInlineRunning } from "./inlineView";
+import type { InlineBlockSpec } from "./inlineView";
+import type { Runnable } from "./editor";
 
 const DEFAULT_MAX_ROWS = 500;
 const MOD = /Mac/.test(navigator.userAgent) ? "⌘" : "Ctrl+";
@@ -96,7 +101,19 @@ interface ResultItem {
    * view; `released` = the row count when the rows were dropped too ("Results released to save memory").
    */
   hib?: { state: GridViewState | null; slot: HTMLElement; released: number | null };
+  /** v0.21: what the tab shows ("plan" = Explain). */
+  kind?: "rows" | "ok" | "err" | "plan";
+  /** v0.21: a statement without rows: rows affected and time (inline block). */
+  ok?: { affected: number | null; elapsedMs: number };
+  /** v0.21: a failed statement (inline block: message, buttons, time). */
+  err?: { msg: string; reconnect: boolean; fed: boolean; spot: { from: number; to: number; where: string } | null; elapsedMs: number | null };
+  /** v0.21: "Under statements": the editor anchor of this result's block, and the block's element. */
+  inlineKey?: number;
+  inlineEl?: HTMLElement;
 }
+
+/** v0.21: result ids of inline blocks (a new id = a new block DOM). */
+let inlineResultIds = 0;
 
 /** An extra data source attached to a console for cross-source queries. */
 interface FedAttach {
@@ -323,6 +340,13 @@ export class ConsolePane implements TabPane {
   private paramBarEl: HTMLElement = h("div", { class: "pr-host", hidden: true });
   /** v0.16: PRODUCTION · <name> bar. */
   private prod: { el: HTMLElement; refresh: () => void; dispose: () => void };
+  /** v0.21: Results "Panel" | "Under statements" (board Y); the switch in the console's capsule controls. */
+  private mode: ResultsMode = "panel";
+  private resultsBtns: { mode: ResultsMode; btn: HTMLButtonElement }[] = [];
+  /** v0.21: inline anchor key → the result tab behind that block. */
+  private inline = new Map<number, ResultItem>();
+  /** v0.21: anchors of the running statements that show a "Running…" placeholder (no result yet). */
+  private placeholders = new Set<number>();
   /** SQL files (v0.15): the .sql file this console is bound to, File ▾, changed-on-disk banner. */
   readonly file: FileBinding = new FileBinding({
     view: () => this.editor.cmView,
@@ -378,7 +402,18 @@ export class ConsolePane implements TabPane {
       { class: "cap-btn ghost explain-btn", type: "button", title: `Explain plan (${shortcutLabel("explain") || "⌥⌘E"})`, onclick: () => void this.explain() },
       "Explain",
     );
-    this.controls = h("div", { class: "cap-controls" }, this.file.button, this.btnAi, this.btnRun, this.btnStop, this.btnRunAll, this.btnExplain, this.btnFed, this.btnTx);
+    // v0.21: Results switch (Panel | Under statements)
+    const resultsSeg = h("div", { class: "seg", role: "radiogroup", "aria-label": "Show results" });
+    for (const [m, label, tip] of [
+      ["panel", "Panel", "Results in the panel below the editor"],
+      ["under", "Under statements", "Each statement's result right below it in the editor"],
+    ] as [ResultsMode, string, string][]) {
+      const b = h("button", { class: "seg-btn", type: "button", role: "radio", title: tip, onclick: () => this.setResultsMode(m) }, label);
+      this.resultsBtns.push({ mode: m, btn: b });
+      resultsSeg.appendChild(b);
+    }
+    const resultsSwitch = h("div", { class: "cap-results" }, h("span", { class: "cap-results-label", "aria-hidden": "true" }, "Results"), resultsSeg);
+    this.controls = h("div", { class: "cap-controls" }, this.file.button, this.btnAi, this.btnRun, this.btnStop, this.btnRunAll, this.btnExplain, this.btnFed, this.btnTx, resultsSwitch);
     this.btnTx.hidden = driver === "redis" || driver === "kafka";
     this.syncTxLabel();
     this.waitText = h("span", null, "Running…");
@@ -428,14 +463,22 @@ export class ConsolePane implements TabPane {
     // Gutter ▶: run just that statement (Alt/Option-click: keep the current results, add a result tab).
     this.editor.onRunStatement((r, o) => {
       const list = this.editor.splitText(r.text);
-      if (list.length) void this.runList(list, { append: o.newTab });
+      if (list.length) void this.runList(list, { append: o.newTab, anchors: list.length === 1 ? [r] : undefined });
     });
     this.tabsEl = h("div", { class: "r-tabs", role: "tablist", "aria-label": "Results" });
     this.bodyEl = h("div", { class: "r-body" });
     const splitter = h("div", { class: "c-split", role: "separator", "aria-orientation": "horizontal", "aria-label": "Resize editor", title: "Drag to resize" });
     this.bindSplitter(splitter);
     this.bar = new FilterBar(driver, { onApply: (where, order) => this.applyBar(where, order) });
-    const results = h("div", { class: "c-results" }, this.tabsEl, this.bar.el, this.paramBarEl, this.bodyEl);
+    // v0.21: "Under statements" hides the panel; Open in results shows it again with this strip on top
+    const peek = h(
+      "div",
+      { class: "r-peek" },
+      h("span", null, "Result panel"),
+      h("div", { class: "spacer" }),
+      h("button", { class: "btn sm ghost", type: "button", title: "Back to results under statements", onclick: () => this.setPeek(false) }, icon("x", 12), "Hide panel"),
+    );
+    const results = h("div", { class: "c-results" }, peek, this.tabsEl, this.bar.el, this.paramBarEl, this.bodyEl);
     this.fedEl = h("div", { class: "fed-strip", role: "group", "aria-label": "Sources", hidden: true });
     this.prod = prodBar(() => this.connId);
     this.el = h("div", { class: "console" }, this.prod.el, this.fedEl, this.file.banner, this.editorWrap, splitter, results);
@@ -451,6 +494,8 @@ export class ConsolePane implements TabPane {
     this.loadSchema();
     if (driver === "kafka") void loadOverview(connId);
     this.editorWrap.addEventListener("focusin", () => (this.lastUse = Date.now()));
+    this.mode = getSettings().console.showResults;
+    this.syncResultsUi();
     touchConsole(this);
   }
 
@@ -525,6 +570,8 @@ export class ConsolePane implements TabPane {
       h("pre", { class: "r-sql" }, it.sql),
       btn,
     );
+    // v0.21: its block under the statement releases its rows too (collapsed, "Results released — Run again")
+    if (it.inlineKey !== undefined) this.renderInline(it);
   }
 
   /** Rebuilds a hibernated item's grid from the kept result (scroll, selection, widths, sort, filter restored). */
@@ -558,6 +605,7 @@ export class ConsolePane implements TabPane {
     this.syncBar();
     await this.rerun(it);
     if (this.alive && it.grid && state && it.last && it.last.columns.length === state.widths.length) it.grid.restoreView({ ...state, meta: "" });
+    if (this.alive) this.syncInline(it);
   }
 
   /** The active result of a console that is shown again gets its grid back. */
@@ -723,6 +771,7 @@ export class ConsolePane implements TabPane {
       crossSource: this.crossSource,
       file: this.file.snapshot(),
       params: this.paramMemory?.remember ? this.paramMemory : null,
+      results: this.mode,
     };
   }
 
@@ -736,6 +785,7 @@ export class ConsolePane implements TabPane {
     this.dbHint = ws.dbHint;
     if (ws.file) this.file.restore(ws.file);
     this.paramMemory = parseRemembered(ws.params);
+    this.setResultsMode(ws.results ?? getSettings().console.showResults, false);
     this.schemaExplicit = ws.schemaExplicit && this.schema !== null;
     this.editor.setCursor(Math.min(ws.cursor, ws.sql.length));
     if (!this.isLineBased && FED_DRIVERS.has(this.driver)) {
@@ -1121,16 +1171,20 @@ export class ConsolePane implements TabPane {
       toast("Nothing to run at the cursor", "info");
       return;
     }
-    await this.runList(list);
+    // v0.21: where each statement sits (results under statements); dropped when the split disagrees
+    const parts = this.mode === "under" ? this.editor.runnablesIn(r.from, r.to) : [];
+    const anchors = parts.length === list.length && parts.every((p, i) => normSql(p.text) === normSql(list[i])) ? parts : undefined;
+    await this.runList(list, { anchors });
   }
 
   async runAll(): Promise<void> {
-    const all = this.editor.getAllStatements().map((s) => s.text);
+    const stmts = this.editor.getAllStatements();
+    const all = stmts.map((s) => s.text);
     if (all.length === 0) {
       toast("Nothing to run", "info");
       return;
     }
-    await this.runList(all);
+    await this.runList(all, { anchors: stmts });
   }
 
   private setRunning(on: boolean, text: string): void {
@@ -1166,11 +1220,12 @@ export class ConsolePane implements TabPane {
    * (gutter ▶ with Alt/Option). A statement that refers to other data sources (`source.database.table`, attached
    * aliases) runs as a cross-source query; the others run on the console's session.
    */
-  private async runList(stmts: string[], opts: { append?: boolean } = {}): Promise<void> {
+  private async runList(stmts: string[], opts: { append?: boolean; anchors?: Runnable[] } = {}): Promise<void> {
     if (this.running || stmts.length === 0) return;
     // v0.16: parameters (:name, ?, $n) → popover → values substituted as literals
     const prepared = await this.prepareRun(stmts, "Run");
     if (!prepared || this.running) return;
+    const originals = stmts.map((s, i) => prepared.info[i]?.original ?? s);
     stmts = prepared.stmts;
     if (!(await this.confirmWrites(stmts))) return;
     if (this.running) return;
@@ -1179,101 +1234,118 @@ export class ConsolePane implements TabPane {
     this.idleClosedMin = 0;
     const routes = stmts.map((sql) => this.routeOf(sql));
     const allFed = routes.every((r) => r.kind !== "native");
-    const base = opts.append ? this.items.length : 0;
+    // v0.21: "Under statements": a block per statement (re-running one replaces its block); the results stay in the
+    // result tabs too (one tab per block, for Open in results), so the panel is not cleared
+    const placed = this.mode === "under" ? this.inlineBegin(originals, opts.anchors) : null;
+    const keys = placed ? placed.keys : null;
+    const base = opts.append || keys ? this.items.length : 0;
     const total = base + stmts.length;
     this.setRunning(true, allFed ? "Running across sources…" : "Connecting…");
-    if (opts.append && this.items.length > 0) this.waitEl.remove();
+    if (keys) {
+      this.waitEl.remove();
+      this.bodyEl.querySelector(":scope > .r-empty")?.remove();
+    } else if (opts.append && this.items.length > 0) this.waitEl.remove();
     else this.clearResults();
     this.items.forEach((it) => it.view.classList.add("hidden"));
     this.bodyEl.appendChild(this.waitEl);
     let schemaTouched = false;
     let autoCount: ResultItem | null = null;
     let sess: SessionInfo | null = null;
+    let unplaced = false;
     try {
       for (let i = 0; i < stmts.length; i++) {
-        const sql = stmts[i];
-        const route = routes[i];
-        const label = stmts.length > 1 ? `Running ${i + 1} of ${stmts.length}` : "Running";
-        if (route.kind === "error") {
-          this.addError(sql, route.message, base + i + 1, total, false, true);
-          toast(route.message, "error");
-          break;
-        }
-        if (route.kind === "federated") {
-          this.setRunning(true, `${label} across sources…`);
-          const sources = this.fedSourcesFor(route);
-          try {
-            const fr = await api.federatedExecute(sources, sql, DEFAULT_MAX_ROWS);
-            if (!this.alive) return;
-            this.addFedResult(sql, fr, base + i + 1, total, sources);
-            this.tagParams(prepared.info[i]);
-          } catch (e) {
-            if (!this.alive) return;
-            this.addError(prepared.info[i]?.original ?? sql, errMsg(e), base + i + 1, total, false, true);
-            if (!handleActionError(e)) toast(errMsg(e), "error");
+        const before = this.items.length;
+        const t0 = performance.now();
+        if (keys) this.inlineRunning(keys[i], originals[i], true);
+        try {
+          const sql = stmts[i];
+          const route = routes[i];
+          const label = stmts.length > 1 ? `Running ${i + 1} of ${stmts.length}` : "Running";
+          if (route.kind === "error") {
+            this.addError(sql, route.message, base + i + 1, total, false, true);
+            toast(route.message, "error");
             break;
           }
-          continue;
-        }
-        if (!sess) {
+          if (route.kind === "federated") {
+            this.setRunning(true, `${label} across sources…`);
+            const sources = this.fedSourcesFor(route);
+            try {
+              const fr = await api.federatedExecute(sources, sql, DEFAULT_MAX_ROWS);
+              if (!this.alive) return;
+              this.addFedResult(sql, fr, base + i + 1, total, sources);
+              this.tagParams(prepared.info[i]);
+            } catch (e) {
+              if (!this.alive) return;
+              this.addError(prepared.info[i]?.original ?? sql, errMsg(e), base + i + 1, total, false, true);
+              if (!handleActionError(e)) toast(errMsg(e), "error");
+              break;
+            }
+            continue;
+          }
+          if (!sess) {
+            try {
+              // A console restored on launch connects its data source on first use.
+              if (this.needsConnect) await this.wake();
+              sess = await this.ensureSession();
+            } catch (e) {
+              this.addError("", `Could not open a session: ${errMsg(e)}`, base + i + 1, total);
+              toast(errMsg(e), "error");
+              break;
+            }
+          }
+          const sid = sess.sessionId;
+          this.setRunning(true, `${label}…`);
+          /** Runs the statement; returns its result when it should get an automatic row count. */
+          const runOne = async (): Promise<ResultItem | null> => {
+            const size = stmts.length === 1 ? this.pageSizeFor(sql) : 0;
+            if (size > 0) {
+              // A single SELECT: run its first page (n + 1 rows tell whether more exist).
+              const pg = await this.fetchPage(sid, sql, 0, size);
+              const firstOnly = pagingFirstPageOnly(this.driver, sql);
+              const paging: PagingState = { offset: 0, pageSize: size, hasMore: pg.hasMore, total: null, enabled: !firstOnly, disabledReason: firstOnly ? MSSQL_PAGE_REASON : undefined };
+              const item = this.addResult(sql, pg.res, size, base + i + 1, total, paging);
+              return item && getSettings().results.countRows && !firstOnly ? item : null;
+            }
+            const res = await api.execute(sid, sql, DEFAULT_MAX_ROWS);
+            this.addResult(sql, res, DEFAULT_MAX_ROWS, base + i + 1, total);
+            return null;
+          };
           try {
-            // A console restored on launch connects its data source on first use.
-            if (this.needsConnect) await this.wake();
-            sess = await this.ensureSession();
+            let counted: ResultItem | null;
+            try {
+              counted = await runOne();
+            } catch (e) {
+              // Connection dropped (idle timeout, server restart…): reconnect silently and run a read-only
+              // statement once more (Settings › Data › Auto-reconnect). Anything else surfaces the error.
+              if (!this.alive || !(await this.reconnectForRetry(sql, e))) throw e;
+              this.setRunning(true, "Reconnected · running again…");
+              counted = await runOne();
+            }
+            if (counted) autoCount = counted;
+            this.tagParams(prepared.info[i]);
+            this.trackTx(sql);
+            if (!this.isLineBased && /^\s*(create|alter|drop|rename)\b/i.test(sql)) schemaTouched = true;
+            if (this.isKafka && /^\s*(create|delete)\s+topic\b/i.test(sql)) void loadOverview(this.connId, true);
           } catch (e) {
-            this.addError("", `Could not open a session: ${errMsg(e)}`, base + i + 1, total);
+            if (!this.alive) return;
+            // v0.15: underline where the statement failed (when the driver reported a position / line)
+            const ran = (e as { executed?: unknown }).executed;
+            const pr = prepared.info[i];
+            const executed = typeof ran === "string" ? ran : sql;
+            // parameterized statements: positions are mapped back to the text with its :name / ? / $n tokens
+            const spot = this.isLineBased ? null : pr ? this.errorSpot(paramError(e, pr, executed), pr.original, pr.original) : this.errorSpot(e, sql, executed);
+            this.addError(pr?.original ?? sql, errMsg(e), base + i + 1, total, isConnectionLost(rawMsg(e)), false, spot);
             toast(errMsg(e), "error");
             break;
           }
-        }
-        const sid = sess.sessionId;
-        this.setRunning(true, `${label}…`);
-        /** Runs the statement; returns its result when it should get an automatic row count. */
-        const runOne = async (): Promise<ResultItem | null> => {
-          const size = stmts.length === 1 ? this.pageSizeFor(sql) : 0;
-          if (size > 0) {
-            // A single SELECT: run its first page (n + 1 rows tell whether more exist).
-            const pg = await this.fetchPage(sid, sql, 0, size);
-            const firstOnly = pagingFirstPageOnly(this.driver, sql);
-            const paging: PagingState = { offset: 0, pageSize: size, hasMore: pg.hasMore, total: null, enabled: !firstOnly, disabledReason: firstOnly ? MSSQL_PAGE_REASON : undefined };
-            const item = this.addResult(sql, pg.res, size, base + i + 1, total, paging);
-            return item && getSettings().results.countRows && !firstOnly ? item : null;
-          }
-          const res = await api.execute(sid, sql, DEFAULT_MAX_ROWS);
-          this.addResult(sql, res, DEFAULT_MAX_ROWS, base + i + 1, total);
-          return null;
-        };
-        try {
-          let counted: ResultItem | null;
-          try {
-            counted = await runOne();
-          } catch (e) {
-            // Connection dropped (idle timeout, server restart…): reconnect silently and run a read-only
-            // statement once more (Settings › Data › Auto-reconnect). Anything else surfaces the error.
-            if (!this.alive || !(await this.reconnectForRetry(sql, e))) throw e;
-            this.setRunning(true, "Reconnected · running again…");
-            counted = await runOne();
-          }
-          if (counted) autoCount = counted;
-          this.tagParams(prepared.info[i]);
-          this.trackTx(sql);
-          if (!this.isLineBased && /^\s*(create|alter|drop|rename)\b/i.test(sql)) schemaTouched = true;
-          if (this.isKafka && /^\s*(create|delete)\s+topic\b/i.test(sql)) void loadOverview(this.connId, true);
-        } catch (e) {
-          if (!this.alive) return;
-          // v0.15: underline where the statement failed (when the driver reported a position / line)
-          const ran = (e as { executed?: unknown }).executed;
-          const pr = prepared.info[i];
-          const executed = typeof ran === "string" ? ran : sql;
-          // parameterized statements: positions are mapped back to the text with its :name / ? / $n tokens
-          const spot = this.isLineBased ? null : pr ? this.errorSpot(paramError(e, pr, executed), pr.original, pr.original) : this.errorSpot(e, sql, executed);
-          this.addError(pr?.original ?? sql, errMsg(e), base + i + 1, total, isConnectionLost(rawMsg(e)), false, spot);
-          toast(errMsg(e), "error");
-          break;
+        } finally {
+          // v0.21: the statement's result (or error) goes into its block
+          if (placed) unplaced = this.inlineSettle(placed.keys[i], placed.texts[i], before, t0) || unplaced;
         }
       }
     } finally {
       this.waitEl.remove();
+      if (keys) this.inlineEnd(keys, unplaced);
       if (this.items.length > 0 && this.activeItem >= 0) this.activate(this.activeItem);
       this.setRunning(false, this.status.text.startsWith("Running") || this.status.text === "Connecting…" ? "Done" : this.status.text);
       this.host.onExecuted(this.connId);
@@ -1362,6 +1434,7 @@ export class ConsolePane implements TabPane {
       }
       if (item.filter) item.grid.setServerSort(orderMarks(item.filter.order, this.driver));
       item.grid.setPaging(item.paging);
+      this.syncInline(item);
       this.status.rows = item.last?.rows.length ?? null;
       this.status.elapsedMs = item.last?.elapsedMs ?? null;
     } catch (e) {
@@ -1384,6 +1457,7 @@ export class ConsolePane implements TabPane {
       if (Number.isFinite(n) && item.paging) {
         item.paging = { ...item.paging, total: n };
         item.grid?.setPaging(item.paging);
+        this.syncInline(item);
       }
     } catch (e) {
       toast(`Could not count rows: ${errMsg(e)}`, "error");
@@ -1447,13 +1521,16 @@ export class ConsolePane implements TabPane {
 
   private addItem(label: string, sql: string, view: HTMLElement, kind: "rows" | "ok" | "err"): ResultItem {
     const idx = this.items.length;
+    // v0.21: tabs can be removed (results under statements), so a tab looks its item up when clicked
+    let ref: ResultItem | null = null;
     const tab = h(
       "button",
-      { class: "r-tab " + kind, type: "button", role: "tab", title: sql, onclick: () => this.activate(idx) },
+      { class: "r-tab " + kind, type: "button", role: "tab", title: sql, onclick: () => this.activate(ref ? this.items.indexOf(ref) : -1) },
       kind === "err" ? icon("alert", 13) : kind === "rows" ? icon("table", 13) : icon("check", 13),
       h("span", { class: "r-label" }, label),
     );
-    const item: ResultItem = { tab, view, sql, maxRows: DEFAULT_MAX_ROWS };
+    const item: ResultItem = { tab, view, sql, maxRows: DEFAULT_MAX_ROWS, kind };
+    ref = item;
     this.items.push(item);
     this.waitEl.remove();
     this.tabsEl.appendChild(tab);
@@ -1521,7 +1598,8 @@ export class ConsolePane implements TabPane {
         h("div", { class: "r-message-sub" }, `${res.elapsedMs} ms`),
         h("pre", { class: "r-sql" }, sql),
       );
-      this.addItem(total > 1 ? `Statement ${n}` : "OK", sql, view, "ok");
+      const okItem = this.addItem(total > 1 ? `Statement ${n}` : "OK", sql, view, "ok");
+      okItem.ok = { affected: aff, elapsedMs: res.elapsedMs };
       return null;
     }
     let ref!: ResultItem;
@@ -1633,17 +1711,7 @@ export class ConsolePane implements TabPane {
     this.status.text = "Error";
     this.status.rows = null;
     this.status.affected = null;
-    let btn: HTMLButtonElement | null = null;
-    if (reconnect) {
-      const b = h("button", { class: "btn sm", type: "button", title: "Reconnect this data source, then run the statement again" }, icon("refresh", 13), "Reconnect");
-      b.addEventListener("click", () => {
-        b.disabled = true;
-        void this.host.reconnect(this.connId).finally(() => {
-          b.disabled = false;
-        });
-      });
-      btn = b;
-    }
+    const btn = reconnect ? this.reconnectButton() : null;
     const view = h(
       "div",
       { class: "r-message err", role: "alert" },
@@ -1657,12 +1725,30 @@ export class ConsolePane implements TabPane {
       // v0.17: the driver picks Redis / Kafka articles (command syntax, not SQL); the failed command adds its syntax
       errorHelpButton(msg, { vault: store.conns.get(this.connId)?.config.authMethod === "vault", driver: this.driver, command: this.isLineBased ? sql : undefined }),
     );
-    this.addItem(total > 1 ? `Error · ${n}` : "Error", sql, view, "err");
+    const item = this.addItem(total > 1 ? `Error · ${n}` : "Error", sql, view, "err");
+    item.err = { msg, reconnect, fed, spot, elapsedMs: null };
+  }
+
+  /** "Reconnect" after a lost connection (result panel and inline block). */
+  private reconnectButton(): HTMLButtonElement {
+    const b = h("button", { class: "btn sm", type: "button", title: "Reconnect this data source, then run the statement again" }, icon("refresh", 13), "Reconnect");
+    b.addEventListener("click", () => {
+      b.disabled = true;
+      void this.host.reconnect(this.connId).finally(() => {
+        b.disabled = false;
+      });
+    });
+    return b;
   }
 
   /** v0.15: underlines the failing token in the editor and offers "Go to error" (caret there). */
   private goToErrorButton(spot: { from: number; to: number; where: string }, msg: string): HTMLElement {
     this.editor.setErrorMark(spot.from, spot.to, msg);
+    return this.goToErrorBtn(spot);
+  }
+
+  /** The "Go to error" button alone (the underline is already set). */
+  private goToErrorBtn(spot: { where: string }): HTMLElement {
     const b = h("button", { class: "btn sm r-goto-err", type: "button", title: "Put the caret where the statement failed" }, icon("search", 13), `Go to error · ${spot.where}`);
     b.addEventListener("click", () => {
       const m = this.editor.errorMark;
@@ -1675,6 +1761,319 @@ export class ConsolePane implements TabPane {
       this.editor.focus();
     });
     return b;
+  }
+
+  // ---------------------------------------------------------------- v0.21 results under statements
+
+  /** The console's Results switch: "panel" (result panel) or "under" (a block under each statement). */
+  get resultsMode(): ResultsMode {
+    return this.mode;
+  }
+
+  /** "Toggle results under statements" (palette / keymap). */
+  toggleResultsMode(): void {
+    this.setResultsMode(this.mode === "panel" ? "under" : "panel");
+    this.editor.focus();
+  }
+
+  /**
+   * Switches where results show. To "Under statements": the results already in the panel get a block under their
+   * statement when it is still in the editor. To "Panel": the blocks go away (the results stay as result tabs).
+   */
+  setResultsMode(mode: ResultsMode, save = true): void {
+    if (mode !== this.mode) {
+      this.mode = mode;
+      if (mode === "panel") this.dropInline();
+      else this.adoptPanelResults();
+      if (save) this.host.onWorkspace();
+    }
+    this.setPeek(false);
+    this.syncResultsUi();
+  }
+
+  private syncResultsUi(): void {
+    this.el.classList.toggle("inline-results", this.mode === "under");
+    for (const { mode, btn } of this.resultsBtns) {
+      btn.classList.toggle("on", mode === this.mode);
+      btn.setAttribute("aria-checked", String(mode === this.mode));
+    }
+  }
+
+  /** "Under statements": shows (Open in results, Explain) or hides the result panel. */
+  private setPeek(on: boolean): void {
+    this.el.classList.toggle("peek", on && this.mode === "under");
+  }
+
+  /** Removes every block; their results stay in the result tabs. */
+  private dropInline(): void {
+    this.editor.removeInline(-1);
+    for (const it of this.inline.values()) {
+      it.inlineKey = undefined;
+      it.inlineEl = undefined;
+    }
+    this.inline.clear();
+    this.placeholders.clear();
+  }
+
+  /** Results of the panel whose statement is still in the editor get a block (newest first wins a statement). */
+  private adoptPanelResults(): void {
+    const doc = this.editor.getText();
+    for (const it of [...this.items].reverse()) {
+      if (it.kind === "plan" || it.inlineKey !== undefined || !it.sql) continue;
+      const at = this.locateStatement(doc, it.sql);
+      const r = at >= 0 ? this.editor.statementRangeAt(at) : null;
+      if (!r) continue;
+      const existing = this.editor.findInline(r.from, r.to);
+      if (existing !== null && this.inline.has(existing)) continue;
+      // anchored with the text that ran: an edited statement's block starts faded
+      this.bindInline(this.editor.anchorInline(r.from, r.to, it.sql), it, false);
+    }
+  }
+
+  /**
+   * Before a run under statements: results whose block is gone (closed, statement deleted) and results without a
+   * block (Explain, statements not found in the editor) leave the panel — never ones with pending edits.
+   */
+  private pruneInline(): void {
+    const live = new Set(this.editor.inlineAnchors().map((a) => a.key));
+    for (const [key, it] of [...this.inline]) {
+      if (live.has(key)) continue;
+      this.inline.delete(key);
+      it.inlineKey = undefined;
+      it.inlineEl = undefined;
+    }
+    for (const it of [...this.items]) if (it.inlineKey === undefined && !it.grid?.hasPending()) this.removeItem(it);
+  }
+
+  /**
+   * Anchors each statement of a run (`originals`: the texts as written) to its place in the editor: the key of its
+   * existing block (re-run: replaced when the new result arrives) or a new anchor; null = not found in the editor.
+   * `texts`: the editor text of each statement (later edits are compared with it).
+   */
+  private inlineBegin(originals: string[], anchors?: Runnable[]): { keys: (number | null)[]; texts: string[] } {
+    this.pruneInline();
+    const doc = this.editor.getText();
+    const used = new Set<number>();
+    const texts: string[] = [];
+    const keys = originals.map((sql, i) => {
+      let r: Runnable | null = anchors && anchors.length === originals.length ? anchors[i] : null;
+      if (!r) {
+        const at = this.locateStatement(doc, sql);
+        r = at >= 0 ? this.editor.statementRangeAt(at) : null;
+      }
+      texts.push(r ? r.text : sql);
+      if (!r) return null;
+      const key = this.editor.findInline(r.from, r.to) ?? this.editor.anchorInline(r.from, r.to, r.text);
+      if (used.has(key)) return null;
+      used.add(key);
+      return key;
+    });
+    return { keys, texts };
+  }
+
+  /** The statement of `key` starts running: its block dims ("Running…"), or a placeholder block shows. */
+  private inlineRunning(key: number | null, sql: string, on: boolean): void {
+    if (key === null) return;
+    const it = this.inline.get(key);
+    if (it?.inlineEl) {
+      setInlineRunning(it.inlineEl, on);
+      return;
+    }
+    if (!on) return;
+    const id = ++inlineResultIds;
+    const el = buildInlineBlock({
+      id,
+      kind: "running",
+      title: inlineTitle(sql, this.isLineBased),
+      meta: "Running…",
+      collapsed: true,
+      onClose: () => {
+        this.placeholders.delete(key);
+        this.editor.removeInline(key);
+      },
+    });
+    this.placeholders.add(key);
+    this.editor.setInlineContent(key, { id, el, estHeight: 46 });
+  }
+
+  /**
+   * A statement finished: the result tab it added (if any) backs its block, replacing the block's previous result
+   * (that tab leaves the panel). True when the result has no block (shown in the panel instead).
+   */
+  private inlineSettle(key: number | null, text: string, before: number, t0: number): boolean {
+    if (key !== null) this.inlineRunning(key, "", false);
+    if (this.items.length <= before) return false;
+    const it = this.items[this.items.length - 1];
+    if (it.err && it.err.elapsedMs === null) it.err.elapsedMs = performance.now() - t0;
+    if (key === null) return true;
+    this.placeholders.delete(key);
+    this.editor.rebaseInline(key, text);
+    this.bindInline(key, it, true);
+    // statements merged by an edit: the fresh result replaces the other (faded) blocks on that statement
+    for (const k of this.editor.dropInlineOverlapping(key)) {
+      const o = this.inline.get(k);
+      this.inline.delete(k);
+      this.placeholders.delete(k);
+      if (!o) continue;
+      o.inlineKey = undefined;
+      o.inlineEl = undefined;
+      if (!o.grid?.hasPending()) this.removeItem(o);
+    }
+    return false;
+  }
+
+  /** After a run: statements that never ran (an earlier one failed, Cancel) drop their placeholders. */
+  private inlineEnd(keys: (number | null)[], unplaced: boolean): void {
+    for (const key of keys) {
+      if (key === null) continue;
+      this.inlineRunning(key, "", false);
+      if (this.placeholders.delete(key)) this.editor.removeInline(key);
+      else if (!this.inline.has(key)) this.editor.removeInline(key);
+    }
+    // a result that could not be placed (the statement is not in the editor) shows in the panel
+    if (unplaced) this.setPeek(true);
+    this.showEmptyIfNoResults();
+  }
+
+  /** `it` becomes the result behind block `key` (`removeOld`: the block's previous result leaves the panel). */
+  private bindInline(key: number, it: ResultItem, removeOld: boolean): void {
+    const old = this.inline.get(key);
+    if (old && old !== it) {
+      old.inlineKey = undefined;
+      old.inlineEl = undefined;
+      if (removeOld && !old.grid?.hasPending()) this.removeItem(old);
+    }
+    this.inline.set(key, it);
+    it.inlineKey = key;
+    // one tab per block: name the tab like its block
+    if (it.kind === "rows" && it.last) {
+      const label = it.tab.querySelector(".r-label");
+      const more = it.last.truncated || it.paging?.hasMore === true;
+      if (label) label.textContent = `${inlineTitle(it.sql, this.isLineBased)} · ${it.last.rows.length.toLocaleString()}${more ? "+" : ""}`;
+    }
+    this.renderInline(it);
+  }
+
+  /** The block of a result after its result changed (first page only: later pages stay in the panel). */
+  private syncInline(it: ResultItem): void {
+    if (it.inlineKey === undefined || (it.paging && it.paging.offset > 0)) return;
+    this.renderInline(it, it.inlineEl?.classList.contains("collapsed") === true);
+  }
+
+  /** After the statement text was rewritten (filter bar / header sort): the block follows the new statement. */
+  private reanchorInline(it: ResultItem): void {
+    const key = it.inlineKey;
+    if (key === undefined) return;
+    const at = this.locateStatement(this.editor.getText(), it.sql);
+    const r = at >= 0 ? this.editor.statementRangeAt(at) : null;
+    if (!r) return this.syncInline(it);
+    const k = this.editor.anchorInline(r.from, r.to, r.text);
+    if (k !== key) {
+      this.editor.removeInline(key);
+      this.inline.delete(key);
+      this.bindInline(k, it, false);
+    } else this.syncInline(it);
+  }
+
+  /** (Re)builds the block of a result from what the result tab holds. */
+  private renderInline(it: ResultItem, collapsed = false): void {
+    const key = it.inlineKey;
+    if (key === undefined) return;
+    const spec = this.inlineSpec(it, collapsed);
+    if (!spec) {
+      it.inlineEl = undefined;
+      this.editor.setInlineContent(key, null);
+      return;
+    }
+    const el = buildInlineBlock(spec);
+    it.inlineEl = el;
+    const rows = spec.rows?.length ?? 0;
+    const est = spec.collapsed ? 46 : spec.kind === "rows" ? 32 + 26 + rows * 25 + 26 + 18 : spec.kind === "err" ? 110 : 80;
+    this.editor.setInlineContent(key, { id: spec.id, el, estHeight: est });
+  }
+
+  private inlineSpec(it: ResultItem, collapsed: boolean): InlineBlockSpec | null {
+    const lineBased = this.isLineBased;
+    const title = inlineTitle(it.sql, lineBased);
+    const base = { id: ++inlineResultIds, title, collapsed, onClose: () => this.closeInline(it), onOpen: () => this.openInPanel(it) };
+    if (it.hib && it.hib.released !== null) {
+      const n = it.hib.released;
+      return {
+        ...base,
+        kind: "released",
+        meta: `Results released · ${n.toLocaleString()} row${n === 1 ? "" : "s"}`,
+        message: "Results released to save memory — Run again to see them",
+        collapsed: true,
+        onRunAgain: () => void this.runAgain(it),
+      };
+    }
+    if (it.kind === "err" && it.err) {
+      const e = it.err;
+      return {
+        ...base,
+        kind: "err",
+        meta: errorMeta(e.elapsedMs),
+        error: e.msg,
+        extras: [
+          e.reconnect ? this.reconnectButton() : null,
+          e.spot ? this.goToErrorBtn(e.spot) : null,
+          e.reconnect || e.fed ? null : this.ai.fixActions(it.sql, e.msg),
+          errorHelpButton(e.msg, { vault: store.conns.get(this.connId)?.config.authMethod === "vault", driver: this.driver, command: lineBased ? it.sql : undefined }),
+        ],
+      };
+    }
+    if (it.kind === "ok" && it.ok) return { ...base, kind: "ok", meta: lineBased ? `Done · ${it.ok.elapsedMs.toLocaleString()} ms` : okMeta(it.sql, it.ok.affected, it.ok.elapsedMs), message: okBody(it.ok.affected) };
+    if (it.kind === "rows" && it.last) {
+      const res = it.last;
+      const rows = res.rows.slice(0, Math.max(1, getSettings().console.inlineRows));
+      const counts = { shown: rows.length, loaded: res.rows.length, more: res.truncated || it.paging?.hasMore === true, total: it.paging?.total ?? null };
+      return { ...base, kind: "rows", meta: rowsMeta(counts, res.elapsedMs), columns: res.columns, rows, footer: rowsFooter(counts) };
+    }
+    return null;
+  }
+
+  /** ✕ on a block: it goes away until the statement runs again (its result tab stays until the next run). */
+  private closeInline(it: ResultItem): void {
+    const key = it.inlineKey;
+    if (key === undefined) return;
+    this.inline.delete(key);
+    it.inlineKey = undefined;
+    it.inlineEl = undefined;
+    this.editor.removeInline(key);
+  }
+
+  /** Open in results ⤢: the result panel comes up with that result's tab (Hide panel goes back). */
+  private openInPanel(it: ResultItem): void {
+    const i = this.items.indexOf(it);
+    if (i < 0) {
+      toast("This result is no longer in the result panel — run the statement again", "info");
+      return;
+    }
+    this.setPeek(true);
+    this.activate(i);
+    it.grid?.focus();
+  }
+
+  /** Takes a result tab out of the panel (its block was replaced, closed or its statement deleted). */
+  private removeItem(it: ResultItem): void {
+    const i = this.items.indexOf(it);
+    if (i < 0) return;
+    const wasActive = i === this.activeItem;
+    it.grid?.dispose();
+    it.tab.remove();
+    it.view.remove();
+    this.items.splice(i, 1);
+    if (it.inlineKey !== undefined && this.inline.get(it.inlineKey) === it) this.inline.delete(it.inlineKey);
+    it.inlineKey = undefined;
+    it.inlineEl = undefined;
+    if (this.activeItem > i) this.activeItem--;
+    this.tabsEl.classList.toggle("multi", this.items.length > 1);
+    if (this.items.length === 0) {
+      this.activeItem = -1;
+      this.bar.hide();
+      this.syncParamBar();
+      this.showEmptyIfNoResults();
+    } else if (wasActive) this.activate(Math.min(i, this.items.length - 1));
   }
 
   // ---------------------------------------------------------------- filter bar
@@ -1805,7 +2204,14 @@ export class ConsolePane implements TabPane {
     const buffers = buffersOverride ?? st.buffers;
     if (analyzeOverride !== undefined || buffersOverride !== undefined) updateSettings((s) => (s.explain = { analyze, buffers }));
     this.editor.clearErrorMark();
-    this.clearResults();
+    // v0.21: the plan stays in the panel; under statements the blocks' results are kept and the panel shows the plan
+    const under = this.mode === "under";
+    if (under) {
+      this.pruneInline();
+      this.bodyEl.querySelector(":scope > .r-empty")?.remove();
+      this.items.forEach((it) => it.view.classList.add("hidden"));
+      this.setPeek(true);
+    } else this.clearResults();
     this.bodyEl.appendChild(this.waitEl);
     this.setRunning(true, analyze ? "Explaining (ANALYZE runs the statement)…" : "Explaining…");
     try {
@@ -1817,6 +2223,7 @@ export class ConsolePane implements TabPane {
       if (!this.alive) return;
       if (!out) {
         this.waitEl.remove();
+        if (under && this.activeItem >= 0) this.activate(this.activeItem);
         this.showEmptyIfNoResults();
         return;
       }
@@ -1832,6 +2239,7 @@ export class ConsolePane implements TabPane {
         onToggle: (a, b) => void this.explain(a, b),
       });
       const item = this.addItem("Plan", sql, h("div", { class: "pv-host" }, view), "rows");
+      item.kind = "plan";
       item.params = prepared.info[0];
       this.syncParamBar();
       this.status.text = "Plan";
@@ -1926,6 +2334,8 @@ export class ConsolePane implements TabPane {
         if (item.paging) item.grid.setPaging(item.paging);
       }
       this.setItemLabel(item, res.rows.length, res.truncated || more);
+      // v0.21: the statement text changed: its block follows the new statement
+      this.reanchorInline(item);
       this.status.rows = res.rows.length;
       this.status.elapsedMs = res.elapsedMs;
     } catch (e) {
@@ -1953,6 +2363,7 @@ export class ConsolePane implements TabPane {
         item.grid.setResult(fr.result, null, "Cross-source results are read-only", item.maxRows);
         item.view.querySelector(".fed-plan")?.replaceWith(this.planEl(fr.plan));
         this.setItemLabel(item, fr.result.rows.length, fr.result.truncated);
+        this.syncInline(item);
         this.status.rows = fr.result.rows.length;
       } catch (e) {
         toast(errMsg(e), "error");
@@ -1975,6 +2386,7 @@ export class ConsolePane implements TabPane {
       if (item.grid) this.applyGrid(item.grid, res, item.maxRows);
       const label = item.tab.querySelector(".r-label");
       if (label) label.textContent = `${(label.textContent ?? "Result").split(" · ")[0]} · ${res.rows.length.toLocaleString()}${res.truncated ? "+" : ""}`;
+      this.syncInline(item);
       this.status.rows = res.rows.length;
       this.status.elapsedMs = res.elapsedMs;
     } catch (e) {

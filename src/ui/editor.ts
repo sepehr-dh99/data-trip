@@ -12,6 +12,7 @@ import {
   keymap,
   lineNumbers,
   placeholder,
+  WidgetType,
 } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory, redo, toggleComment, undo } from "@codemirror/commands";
 import { highlightSelectionMatches, openSearchPanel, searchKeymap } from "@codemirror/search";
@@ -20,8 +21,12 @@ import type { Completion, CompletionContext, CompletionResult } from "@codemirro
 import { HighlightStyle, StreamLanguage, bracketMatching, indentOnInput, syntaxHighlighting } from "@codemirror/language";
 import { MSSQL, MySQL, PostgreSQL, SQLite, sql } from "@codemirror/lang-sql";
 import { tags as t } from "@lezer/highlight";
-import { splitStatements, statementAt } from "../sqlsplit";
-import type { SplitOptions } from "../sqlsplit";
+import { resplitStatements, splitStatements, statementAt } from "../sqlsplit";
+import type { SplitOptions, Statement } from "../sqlsplit";
+import { activeRunStmt, layoutRunStmts, runMarkerAt } from "./runGutter";
+import type { RawRunStmt, RunLayout } from "./runGutter";
+import { findAnchor, normSql, relocateAnchors, statementFor } from "./inlineResults";
+import type { ChangedRange, InlineAnchor } from "./inlineResults";
 import type { Driver } from "../types";
 import { filterCompletions, splitOptionsFor } from "./sqlutil";
 import { codeMirrorKey, matchAction, shortcutLabel } from "./keymap";
@@ -289,70 +294,72 @@ const theme = EditorView.theme(
 
 // ---- Run gutter: a ▶ on the first line of every statement (one per command line for Redis / Kafka). The
 // statement under the caret gets a soft line highlight and an accent-colored ▶.
-
-interface RunStmt {
-  text: string;
-  from: number;
-  /** End of the statement text (terminator excluded). */
-  to: number;
-  /** End including the terminating `;` (the caret counts as inside up to here). */
-  reach: number;
-  /** Offset of the start of the statement's first line (the line that carries the ▶). */
-  lineFrom: number;
-}
+// v0.20: the ▶ sits on the statement's first line that is not only comment (runGutter.ts) and the statements are
+// re-split incrementally after an edit (`resplitStatements`): only the text the edit can affect is scanned again.
 
 interface RunState {
   driver: Driver;
-  stmts: RunStmt[];
-  byLine: Map<number, number>;
-  /** Index into stmts of the statement holding the caret, or -1. */
+  /** The splitter's statements (SQL drivers; empty for Redis / Kafka), kept for the incremental re-split. */
+  raw: Statement[];
+  layout: RunLayout;
+  /** Index into layout.stmts of the statement holding the caret, or -1. */
   active: number;
 }
 
 const setRunDriver = StateEffect.define<Driver>();
 
-function computeRunStmts(state: EditorState, driver: Driver): { stmts: RunStmt[]; byLine: Map<number, number> } {
-  const doc = state.doc;
-  const text = doc.toString();
-  const stmts: RunStmt[] = [];
-  const byLine = new Map<number, number>();
-  const lineBased = driver === "redis" || driver === "kafka";
-  const raw: { text: string; from: number; to: number; reach: number }[] = lineBased
-    ? splitRedisLines(text).map((l) => ({ text: l.text, from: l.from, to: l.to, reach: l.to }))
-    : splitStatements(text, splitOptsFor(driver)).map((x) => ({ text: x.text, from: x.start, to: x.end, reach: x.endWithTerminator }));
-  for (const r of raw) {
-    const lineFrom = doc.lineAt(r.from).from;
-    byLine.set(lineFrom, stmts.length);
-    stmts.push({ text: r.text, from: r.from, to: r.to, reach: r.reach, lineFrom });
-  }
-  return { stmts, byLine };
+function isLineBased(driver: Driver): boolean {
+  return driver === "redis" || driver === "kafka";
 }
 
-function activeStmt(state: EditorState, stmts: RunStmt[]): number {
+function runLayout(state: EditorState, driver: Driver, raw: Statement[]): RunLayout {
+  const doc = state.doc;
+  const list: RawRunStmt[] = isLineBased(driver)
+    ? splitRedisLines(doc.toString()).map((l) => ({ text: l.text, from: l.from, to: l.to, reach: l.to, content: l.from }))
+    : raw.map((x) => ({ text: x.text, from: x.start, to: x.end, reach: x.endWithTerminator, content: x.contentStart }));
+  return layoutRunStmts(list, (pos) => doc.lineAt(Math.min(pos, doc.length)));
+}
+
+function activeStmt(state: EditorState, layout: RunLayout): number {
   const head = state.selection.main.head;
-  const lineEnd = state.doc.lineAt(head).to;
-  for (let i = 0; i < stmts.length; i++) {
-    const s = stmts[i];
-    if (head < s.from) break;
-    if (head <= s.reach || (head <= lineEnd && lineEnd <= s.reach)) return i;
-  }
-  return -1;
+  return activeRunStmt(layout.stmts, head, state.doc.lineAt(head).to);
+}
+
+function fullRunState(state: EditorState, driver: Driver): RunState {
+  const raw = isLineBased(driver) ? [] : splitStatements(state.doc.toString(), splitOptsFor(driver));
+  const layout = runLayout(state, driver, raw);
+  return { driver, raw, layout, active: activeStmt(state, layout) };
 }
 
 function makeRunField(initial: Driver): StateField<RunState> {
   return StateField.define<RunState>({
     create(state: EditorState): RunState {
-      const c = computeRunStmts(state, initial);
-      return { driver: initial, stmts: c.stmts, byLine: c.byLine, active: activeStmt(state, c.stmts) };
+      return fullRunState(state, initial);
     },
     update(v: RunState, tr: Transaction): RunState {
       let driver = v.driver;
       for (const e of tr.effects) if (e.is(setRunDriver)) driver = e.value;
-      if (tr.docChanged || driver !== v.driver) {
-        const c = computeRunStmts(tr.state, driver);
-        return { driver, stmts: c.stmts, byLine: c.byLine, active: activeStmt(tr.state, c.stmts) };
+      if (driver !== v.driver) return fullRunState(tr.state, driver);
+      if (tr.docChanged) {
+        if (isLineBased(driver)) return fullRunState(tr.state, driver);
+        // one span covering every changed range of the transaction
+        let fromA = -1;
+        let toA = 0;
+        let toB = 0;
+        tr.changes.iterChangedRanges((fa: number, ta: number, _fb: number, tb: number) => {
+          if (fromA < 0) fromA = fa;
+          toA = ta;
+          toB = tb;
+        });
+        if (fromA < 0) return fullRunState(tr.state, driver);
+        const raw = resplitStatements(v.raw, tr.state.doc.toString(), { fromA, toA, fromB: fromA, toB }, splitOptsFor(driver));
+        const layout = runLayout(tr.state, driver, raw);
+        return { driver, raw, layout, active: activeStmt(tr.state, layout) };
       }
-      if (tr.selection) return { ...v, active: activeStmt(tr.state, v.stmts) };
+      if (tr.selection) {
+        const active = activeStmt(tr.state, v.layout);
+        return active === v.active ? v : { ...v, active };
+      }
       return v;
     },
   });
@@ -380,8 +387,7 @@ interface RunHolder {
   cb: ((r: Runnable, opts: { newTab: boolean }) => void) | null;
 }
 
-function runGutterExtensions(initial: Driver, holder: RunHolder): Extension {
-  const field = makeRunField(initial);
+function runGutterExtensions(field: StateField<RunState>, holder: RunHolder): Extension {
   return [
     field,
     gutter({
@@ -389,9 +395,9 @@ function runGutterExtensions(initial: Driver, holder: RunHolder): Extension {
       renderEmptyElements: false,
       lineMarker(view: EditorView, line: { from: number }): GutterMarker | null {
         const st = view.state.field(field);
-        const i = st.byLine.get(line.from);
-        if (i === undefined) return null;
-        return i === st.active ? RUN_ON : RUN_OFF;
+        const m = runMarkerAt(st.layout, st.active, line.from);
+        if (!m) return null;
+        return m.on ? RUN_ON : RUN_OFF;
       },
       lineMarkerChange: (u: { docChanged: boolean; selectionSet: boolean; transactions: readonly Transaction[] }): boolean =>
         u.docChanged || u.selectionSet || u.transactions.some((tr) => tr.effects.some((e) => e.is(setRunDriver))),
@@ -399,11 +405,11 @@ function runGutterExtensions(initial: Driver, holder: RunHolder): Extension {
       domEventHandlers: {
         mousedown(view: EditorView, line: { from: number }, event: Event): boolean {
           const st = view.state.field(field);
-          const i = st.byLine.get(line.from);
-          if (i === undefined) return false;
-          const s = st.stmts[i];
+          const m = runMarkerAt(st.layout, st.active, line.from);
+          if (!m) return false;
+          const s = st.layout.stmts[m.index];
           event.preventDefault();
-          view.dispatch({ selection: { anchor: s.from }, scrollIntoView: true });
+          view.dispatch({ selection: { anchor: s.content }, scrollIntoView: true });
           view.focus();
           if (holder.cb) holder.cb({ text: s.text, from: s.from, to: s.to }, { newTab: (event as MouseEvent).altKey });
           return true;
@@ -413,15 +419,156 @@ function runGutterExtensions(initial: Driver, holder: RunHolder): Extension {
     EditorView.decorations.compute([field], (state: EditorState) => {
       const st = state.field(field);
       if (st.active < 0) return Decoration.none;
-      const s = st.stmts[st.active];
+      const s = st.layout.stmts[st.active];
       const deco = Decoration.line({ class: "cm-run-active" });
       const ranges: ReturnType<typeof deco.range>[] = [];
       const last = state.doc.lineAt(Math.min(s.to, state.doc.length)).number;
-      for (let n = state.doc.lineAt(s.from).number; n <= last; n++) ranges.push(deco.range(state.doc.line(n).from));
+      for (let n = state.doc.lineAt(Math.min(s.hlFrom, state.doc.length)).number; n <= last; n++) ranges.push(deco.range(state.doc.line(n).from));
       return Decoration.set(ranges);
     }),
   ];
 }
+
+// ---- v0.21: results under statements. Each anchor follows its statement through edits (inlineResults.ts:
+// relocateAnchors, with the run field's statements) and, once it has content, is drawn as a block widget after the
+// statement's last line. The widget's DOM is the console's element for that result (built once); `eq` compares the
+// result id, so typing never rebuilds it — a fade change only toggles a class (`updateDOM`).
+
+/** What an inline block shows: built by the console (inlineView.ts), reused until the result changes. */
+export interface InlineContent {
+  /** Result id: a new id draws a new block. */
+  id: number;
+  el: HTMLElement;
+  /** Height estimate (px) before the block was measured. */
+  estHeight: number;
+}
+
+interface InlineEntry extends InlineAnchor {
+  content: InlineContent | null;
+}
+
+interface InlineState {
+  entries: InlineEntry[];
+  deco: DecorationSet;
+}
+
+/** Adds an anchor, or re-anchors `key` (re-run: fresh again, content kept until the new result arrives). */
+const inlineAnchorEffect = StateEffect.define<{ key: number; from: number; to: number; sql: string }>();
+const inlineContentEffect = StateEffect.define<{ key: number; content: InlineContent | null }>();
+/** Removes one anchor (-1: all of them). */
+const inlineRemoveEffect = StateEffect.define<number>();
+
+class InlineWidget extends WidgetType {
+  constructor(
+    readonly c: InlineContent,
+    readonly stale: boolean,
+  ) {
+    super();
+  }
+  eq(other: WidgetType): boolean {
+    return other instanceof InlineWidget && other.c.id === this.c.id && other.stale === this.stale;
+  }
+  toDOM(): HTMLElement {
+    // A fresh host per draw (CodeMirror owns it); the block itself is the console's element, moved in — never rebuilt.
+    const host = document.createElement("div");
+    host.className = "ir-host";
+    this.c.el.classList.toggle("ir-stale", this.stale);
+    host.appendChild(this.c.el);
+    return host;
+  }
+  updateDOM(dom: HTMLElement): boolean {
+    if (dom.firstChild !== this.c.el) return false;
+    this.c.el.classList.toggle("ir-stale", this.stale);
+    return true;
+  }
+  get estimatedHeight(): number {
+    return this.c.estHeight;
+  }
+  ignoreEvent(): boolean {
+    // the block handles its own clicks, keys and selection; the editor's caret never goes into it
+    return true;
+  }
+}
+
+/** One decoration per (content, faded) pair, so rebuilding the set after an edit allocates nothing new. */
+const decoCache = new WeakMap<InlineContent, [ReturnType<typeof Decoration.widget> | null, ReturnType<typeof Decoration.widget> | null]>();
+function inlineDeco(c: InlineContent, stale: boolean): ReturnType<typeof Decoration.widget> {
+  let pair = decoCache.get(c);
+  if (!pair) {
+    pair = [null, null];
+    decoCache.set(c, pair);
+  }
+  const i = stale ? 1 : 0;
+  let d = pair[i];
+  if (!d) {
+    d = Decoration.widget({ widget: new InlineWidget(c, stale), block: true, side: 1 });
+    pair[i] = d;
+  }
+  return d;
+}
+
+function buildInlineDeco(state: EditorState, entries: readonly InlineEntry[]): DecorationSet {
+  const doc = state.doc;
+  const ranges: { pos: number; from: number; d: ReturnType<typeof Decoration.widget> }[] = [];
+  for (const e of entries) {
+    if (!e.content) continue;
+    ranges.push({ pos: doc.lineAt(Math.min(e.to, doc.length)).to, from: e.from, d: inlineDeco(e.content, e.stale) });
+  }
+  if (ranges.length === 0) return Decoration.none;
+  ranges.sort((a, b) => a.pos - b.pos || a.from - b.from);
+  return Decoration.set(ranges.map((r) => r.d.range(r.pos)));
+}
+
+function makeInlineField(runField: StateField<RunState>): StateField<InlineState> {
+  return StateField.define<InlineState>({
+    create: (): InlineState => ({ entries: [], deco: Decoration.none }),
+    update(v: InlineState, tr: Transaction): InlineState {
+      let entries = v.entries;
+      let changed = false;
+      if (tr.docChanged && entries.length) {
+        const ranges: ChangedRange[] = [];
+        tr.changes.iterChangedRanges((fa: number, ta: number) => ranges.push({ fromA: fa, toA: ta }));
+        const stmts = tr.state.field(runField).layout.stmts;
+        entries = relocateAnchors(entries, stmts, ranges, (p, assoc) => tr.changes.mapPos(p, assoc));
+        changed = true;
+      }
+      for (const e of tr.effects) {
+        if (e.is(inlineAnchorEffect)) {
+          const a = e.value;
+          const len = tr.state.doc.length;
+          const from = Math.max(0, Math.min(len, a.from));
+          const to = Math.max(from, Math.min(len, a.to));
+          const i = entries.findIndex((x) => x.key === a.key);
+          // faded right away when the statement was edited after it started running
+          const stmts = tr.state.field(runField).layout.stmts;
+          const at = statementFor(stmts, from, to);
+          const stale = at >= 0 && normSql(stmts[at].text) !== normSql(a.sql);
+          const next: InlineEntry = { key: a.key, from, to, sql: a.sql, stale, content: i >= 0 ? entries[i].content : null };
+          entries = i >= 0 ? entries.map((x, k) => (k === i ? next : x)) : [...entries, next];
+          changed = true;
+        } else if (e.is(inlineContentEffect)) {
+          const { key, content } = e.value;
+          if (entries.some((x) => x.key === key)) {
+            entries = entries.map((x) => (x.key === key ? { ...x, content } : x));
+            changed = true;
+          }
+        } else if (e.is(inlineRemoveEffect)) {
+          const key = e.value;
+          const next = key < 0 ? [] : entries.filter((x) => x.key !== key);
+          if (next.length !== entries.length) {
+            entries = next;
+            changed = true;
+          }
+        }
+      }
+      if (!changed) return v;
+      return { entries, deco: buildInlineDeco(tr.state, entries) };
+    },
+    provide: (f: StateField<InlineState>) => EditorView.decorations.from(f, (s: InlineState) => s.deco),
+  });
+}
+
+let inlineKeys = 0;
 
 // ---- Cross-source helpers: `source.` / `source.db.` / `source.db.schema.` completion, marks of unknown data
 // source names with a quick fix.
@@ -578,6 +725,9 @@ export class SqlEditor {
   private keys = new Compartment();
   private offSettings: (() => void) | null = null;
   private fedHolder: FedHolder = { hooks: null, current: [] };
+  /** v0.21: statement list of the run gutter and the inline result blocks that follow it. */
+  private runField: StateField<RunState>;
+  private inlineField: StateField<InlineState>;
 
   constructor(parent: HTMLElement, opts: EditorOptions) {
     this.driver = opts.driver;
@@ -586,9 +736,12 @@ export class SqlEditor {
     this.kafkaNames = opts.kafkaNames ?? (() => ({ topics: [], groups: [] }));
     const onChange = opts.onChange;
     const onCursor = opts.onCursor;
+    this.runField = makeRunField(opts.driver);
+    this.inlineField = makeInlineField(this.runField);
     const extensions: Extension[] = [
       lineNumbers(),
-      runGutterExtensions(opts.driver, this.runHolder),
+      runGutterExtensions(this.runField, this.runHolder),
+      this.inlineField,
       aiEditorExtension(),
       fedExtensions(this.fedHolder),
       errorMarkExtension(),
@@ -871,6 +1024,70 @@ export class SqlEditor {
       from: s.start,
       to: s.end,
     }));
+  }
+
+  // ---------------------------------------------------------------- v0.21: results under statements
+
+  /** The statements of [from, to) (a selection) with document offsets. */
+  runnablesIn(from: number, to: number): Runnable[] {
+    const slice = this.state.sliceDoc(from, to);
+    if (this.lineBased()) return splitRedisLines(slice).map((l) => ({ text: l.text, from: from + l.from, to: from + l.to }));
+    return splitStatements(slice, splitOptsFor(this.driver)).map((s) => ({ text: s.text, from: from + s.start, to: from + s.end }));
+  }
+
+  /** The statement (Redis / Kafka: command line) holding `pos`, from the run gutter's statement list; null = none. */
+  statementRangeAt(pos: number): Runnable | null {
+    const stmts = this.state.field(this.runField).layout.stmts;
+    for (const s of stmts) {
+      if (s.from > pos) break;
+      if (pos <= s.reach) return { text: s.text, from: s.from, to: s.to };
+    }
+    return null;
+  }
+
+  /** Inline result anchors (statement ranges, faded or not, whether a block is drawn). */
+  inlineAnchors(): readonly { key: number; from: number; to: number; stale: boolean; shown: boolean }[] {
+    return this.state.field(this.inlineField).entries.map((e) => ({ key: e.key, from: e.from, to: e.to, stale: e.stale, shown: e.content !== null }));
+  }
+
+  /** The key of the block anchored at the statement [from, to] (exact range, else overlapping), or null. */
+  findInline(from: number, to: number): number | null {
+    return findAnchor(this.state.field(this.inlineField).entries, from, to)?.key ?? null;
+  }
+
+  /** Anchors the statement [from, to] that ran as `sql`: its existing block's key (re-run), else a new key. */
+  anchorInline(from: number, to: number, sql: string): number {
+    const key = this.findInline(from, to) ?? ++inlineKeys;
+    this.dispatch({ effects: inlineAnchorEffect.of({ key, from, to, sql }) });
+    return key;
+  }
+
+  /** A new result for block `key` ran as `sql`: compare later edits with that text (the block keeps its place). */
+  rebaseInline(key: number, sql: string): void {
+    const e = this.state.field(this.inlineField).entries.find((x) => x.key === key);
+    if (e && e.sql !== sql) this.dispatch({ effects: inlineAnchorEffect.of({ key, from: e.from, to: e.to, sql }) });
+  }
+
+  /** Shows (or, with null, hides) the block of anchor `key`. */
+  setInlineContent(key: number, content: InlineContent | null): void {
+    if (!this.state.field(this.inlineField).entries.some((e) => e.key === key)) return;
+    this.dispatch({ effects: inlineContentEffect.of({ key, content }) });
+  }
+
+  /** Removes the other blocks on the statement of `key` (statements merged by an edit); returns their keys. */
+  dropInlineOverlapping(key: number): number[] {
+    const entries = this.state.field(this.inlineField).entries;
+    const me = entries.find((e) => e.key === key);
+    if (!me) return [];
+    const gone = entries.filter((e) => e.key !== key && e.from < me.to && e.to > me.from).map((e) => e.key);
+    if (gone.length) this.dispatch({ effects: gone.map((k) => inlineRemoveEffect.of(k)) });
+    return gone;
+  }
+
+  /** Removes one inline block and its anchor (-1: all of them). */
+  removeInline(key: number): void {
+    if (this.state.field(this.inlineField).entries.length === 0) return;
+    this.dispatch({ effects: inlineRemoveEffect.of(key) });
   }
 
   /** The CodeMirror view, for the AI assistant (aiPanel.ts / aiEditor.ts). */

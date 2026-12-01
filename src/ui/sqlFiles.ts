@@ -342,6 +342,16 @@ export class FileBinding {
     return this.path ? baseName(this.path) : this.hooks.title();
   }
 
+  /**
+   * v0.21: what the unsaved-files dialog (quit / close / sign out) needs: the bound file, its state, the baseline and
+   * the text (only read for a bound console with unsaved changes). Read-only compare tabs count as unbound.
+   */
+  unsavedState(): { path: string | null; dirty: boolean; saved: string | null; text: string; neverSaved: boolean } {
+    const path = this.readOnly ? null : this.path;
+    if (!path || !this.isDirty) return { path, dirty: false, saved: null, text: "", neverSaved: false };
+    return { path, dirty: true, saved: this.baselineDeferred ? null : this.saved, text: this.text(), neverSaved: !this.baselineDeferred && this.mtime === null && this.saved === "" };
+  }
+
   /** Editor text changed (debounced dirty check: length first, then the text). */
   onEdit(): void {
     if (!this.path) return;
