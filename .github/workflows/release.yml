@@ -67,6 +67,9 @@ jobs:
       - name: Shared operation registration
         run: node scripts/check-operation-parity.mjs
 
+      - name: Tauri npm and Rust versions match
+        run: node scripts/check-tauri-versions.mjs
+
       # Clippy only lints the package it is run for (path dependencies are not linted), so the
       # shared crates are linted from their own manifests. Their lockfiles are not committed
       # (crates/*/Cargo.lock is ignored): each run is seeded from the desktop lockfile so the
