@@ -43,8 +43,6 @@ import { parseRemembered } from "./params";
 import type { RememberedParams } from "./params";
 import { closeParamsPopover } from "./paramsPopover";
 import { confirmProdCommands, confirmProdEdits, prodBar } from "./prodUi";
-import { analyzeSupported } from "./explainPlan";
-import { renderPlanView } from "./explainView";
 import { updateSettings } from "./settings";
 import { inlineTitle, normSql, okBody, okMeta, errorMeta, rowsFooter, rowsMeta } from "./inlineResults";
 import type { ResultsMode } from "./inlineResults";
@@ -2218,6 +2216,8 @@ export class ConsolePane implements TabPane {
       if (this.needsConnect) await this.wake();
       const sess = await this.ensureSession();
       const ver = this.status.serverVersion || sess.serverVersion;
+      // The plan parser and view load on first use (kept out of the initial bundle).
+      const [{ analyzeSupported }, { renderPlanView }] = await Promise.all([import("./explainPlan"), import("./explainView")]);
       const can = analyzeSupported(this.driver, ver);
       const out = await runExplain(sess.sessionId, this.driver, sql, { analyze: analyze && can, buffers: buffers && analyze && can, serverVersion: ver, manualTx: !this.autoCommit || this.typedTx });
       if (!this.alive) return;

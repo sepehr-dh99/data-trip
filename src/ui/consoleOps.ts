@@ -11,7 +11,6 @@ import { askParams, lastUsedNote } from "./paramsPopover";
 import { classifyStatement, estimateSql, formatEstimate, parseEstimate, prodOptions } from "./prodSafety";
 import type { StatementClass } from "./prodSafety";
 import { confirmProdWrites } from "./prodUi";
-import { explainRequest, parsePlan } from "./explainPlan";
 import type { Plan } from "./explainPlan";
 import { confirmDialog } from "./confirm";
 
@@ -196,6 +195,8 @@ export async function runExplain(
   o: { analyze: boolean; buffers: boolean; serverVersion: string; manualTx: boolean; askedWrite?: boolean },
 ): Promise<ExplainRun | null> {
   const c = classifyStatement(sql, driver);
+  // Loaded on first use: the plan parsers aren't needed until someone explains a statement.
+  const { explainRequest, parsePlan } = await import("./explainPlan");
   const req = explainRequest(driver, sql, o);
   if (!req) throw new Error("Nothing to explain");
   if (c.ddl) throw new Error(`EXPLAIN can't show a plan for ${c.kind} statements`);

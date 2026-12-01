@@ -1611,3 +1611,6 @@ widgets in `src/ui/editor.ts`, wiring in `src/ui/console.ts`, styles in `src/sty
   "Results released · N rows", collapsed, with **Run again** (`runAgain`, the same statement and parameter values).
 - Unchanged: parameters popover (asked before the run), production confirmations, risky-statement confirmation,
   cross-source results (shown inline like any other), Redis / Kafka consoles (replies inline per command line).
+
+### v0.21 — initial bundle
+The web build's initial JavaScript must stay under 400 kB gzip (checked in `scripts/test-web-browser.mjs`). The help center and article texts (`src/ui/helpView.ts`, `src/help/articles.ts`) and the explain plan parser and view (`src/ui/explainPlan.ts`, `src/ui/explainView.ts`) now load on first use. `src/ui/help.ts` keeps the entry points (`openHelp`, `errorHelpButton`, `helpHint`) and the error → article matching (`src/help/errorHelp.ts`), so whether an error gets a "What does this mean?" button is still decided at once.
