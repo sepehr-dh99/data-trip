@@ -548,3 +548,26 @@ fn finishing_statements() {
         "CREATE VIEW v AS SELECT 1\nGO\n"
     );
 }
+
+#[test]
+fn pg_view_with_comments_on_but_no_comment() {
+    // Comments are wanted but the view has none: no COMMENT ON line.
+    assert_eq!(
+        pg_view_ddl("public", "v", false, "SELECT 1", None, ALL),
+        "CREATE OR REPLACE VIEW public.v AS\nSELECT 1;\n"
+    );
+}
+
+#[test]
+fn mysql_index_strip_edge_cases() {
+    // Nothing removed and the line before ")" already has no comma: unchanged.
+    let plain = "CREATE TABLE `t` (\n  `id` int NOT NULL\n) ENGINE=InnoDB";
+    assert_eq!(strip_mysql_indexes(plain), plain);
+    // No closing ")" line at all (e.g. a view or a truncated text): lines kept as they are.
+    assert_eq!(
+        strip_mysql_indexes("CREATE VIEW `v` AS select 1"),
+        "CREATE VIEW `v` AS select 1"
+    );
+    // ")" on the first line: nothing before it to fix.
+    assert_eq!(strip_mysql_indexes(") x"), ") x");
+}

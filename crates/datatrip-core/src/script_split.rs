@@ -139,17 +139,17 @@ impl Splitter {
     }
 
     fn push(&mut self) {
-        if self.content {
+        // Content always puts a non-space character in `buf`; the trim check only guards against ever emitting an
+        // empty statement.
+        if self.content && !self.buf.trim().is_empty() {
             let s = std::mem::take(&mut self.buf);
             let t = s.trim();
-            if !t.is_empty() {
-                let sql = if t.len() == s.len() { s } else { t.to_string() };
-                self.out.push(Stmt {
-                    line: self.start_line,
-                    sql,
-                    end_byte: 0,
-                });
-            }
+            let sql = if t.len() == s.len() { s } else { t.to_string() };
+            self.out.push(Stmt {
+                line: self.start_line,
+                sql,
+                end_byte: 0,
+            });
         }
         self.buf.clear();
         self.content = false;

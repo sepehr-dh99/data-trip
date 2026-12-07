@@ -339,3 +339,14 @@ fn fuzz_split_round_trips() {
         }
     }
 }
+
+#[test]
+fn nested_comment_before_a_statement_is_dropped() {
+    // PostgreSQL / SQL Server nest block comments; one before any statement text is not kept.
+    for cfg in [pg(), ms()] {
+        assert_eq!(
+            texts(cfg, "/* a /* b */ c */ SELECT 1;\n"),
+            vec!["SELECT 1".to_string()]
+        );
+    }
+}
