@@ -916,7 +916,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "datatrip"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "chrono",
  "datatrip-core",
@@ -935,7 +935,7 @@ dependencies = [
 
 [[package]]
 name = "datatrip-core"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -963,7 +963,7 @@ dependencies = [
 
 [[package]]
 name = "datatrip-import-format"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "serde",
  "serde_json",
