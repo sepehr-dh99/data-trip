@@ -31,6 +31,10 @@ test("viewer: which cells open it", () => {
   assert.equal(wantsViewer("int4", 5), false);
   assert.equal(wantsViewer("text", null), false);
   assert.equal(defaultMode("bytea", "0x0102"), "hex");
+  assert.equal(defaultMode("BLOB", "0x"), "hex");
+  // MySQL _bin-collation text arrives typed VARBINARY / BLOB but as plain text: opens as text / JSON.
+  assert.equal(defaultMode("VARBINARY", "O'Brien"), "text");
+  assert.equal(defaultMode("BLOB", '{"a":1}'), "json");
   assert.equal(defaultMode("text", '{"a":1}'), "json");
   assert.equal(defaultMode("text", "hello"), "text");
 });

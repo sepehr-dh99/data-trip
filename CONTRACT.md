@@ -1748,3 +1748,6 @@ See [docs/sql-safety.md](docs/sql-safety.md). No command, argument or wire-type 
 - CI: `.github/workflows/sql-safety.yml` (PostgreSQL 16 + 13, MySQL 8.4, MariaDB 11, SQL Server 2022, SQLite);
   the gated modules are listed in `scripts/rust-sql-coverage.json`; the standard fixture is
   `docs/sql-fixture-schema.json`.
+
+### v0.23 — MySQL `_bin` collation text
+MySQL sets the BINARY flag on text columns with a `_bin` collation (e.g. `utf8mb4_bin`), and sqlx 0.8 reports them as VARBINARY / BLOB without exposing the character set, so their values were shown as `0x…` hex. Found by the real-database edit tests. `db/mysql.rs` `binary_as_text` now sends a BINARY/BLOB-typed value as text when its bytes are valid UTF-8 with no control characters other than tab / CR / LF; real binary data (and BIT / GEOMETRY) stays `0x…`. Grid edits are unaffected (they use the catalog type, and the same bytes are written back); the value viewer opens such text in Text / JSON mode (`valueFormat.defaultMode` only picks Hex for `0x…` values or non-text cells of binary columns).

@@ -144,6 +144,26 @@ fn is_binary_type(type_name: &str) -> bool {
     u.contains("BLOB") || u.contains("BINARY") || u == "BIT" || u == "GEOMETRY"
 }
 
+/// MySQL sets the column's BINARY flag for text columns with a `_bin` collation too (e.g. `utf8mb4_bin`), and
+/// sqlx reports those as VARBINARY / BLOB without exposing the character set. So a BINARY/BLOB-named value is
+/// shown as text when its bytes are valid UTF-8 with no control characters other than tab / CR / LF; anything
+/// else (real binary data) stays hex. BIT and GEOMETRY are always hex. Editing is unaffected: the same bytes go
+/// back either way.
+fn binary_as_text(type_name: &str, bytes: &[u8]) -> Option<String> {
+    let u = type_name.to_uppercase();
+    if !(u.contains("BLOB") || u.contains("BINARY")) {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+    {
+        return None;
+    }
+    Some(text.to_string())
+}
+
 fn columns_of(row: &MySqlRow) -> Vec<ColumnMeta> {
     row.columns()
         .iter()
@@ -160,7 +180,10 @@ fn cells_of(row: &MySqlRow) -> Vec<Value> {
         let tn = col.type_info().name().to_string();
         if is_binary_type(&tn) {
             match row.try_get_unchecked::<Option<Vec<u8>>, _>(i) {
-                Ok(Some(bytes)) => out.push(hex_value(&bytes)),
+                Ok(Some(bytes)) => match binary_as_text(&tn, &bytes) {
+                    Some(text) => out.push(Value::String(text)),
+                    None => out.push(hex_value(&bytes)),
+                },
                 Ok(None) => out.push(Value::Null),
                 Err(_) => out.push(Value::String(format!("<{}>", tn))),
             }
@@ -356,4 +379,30 @@ pub fn list_server_objects<'a>(
             })
         })])
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::binary_as_text;
+
+    #[test]
+    fn bin_collation_text_shows_as_text_real_binary_stays_hex() {
+        // utf8mb4_bin VARCHAR / TEXT arrive as VARBINARY / BLOB.
+        assert_eq!(
+            binary_as_text("VARBINARY", b"O'Brien \\ \"x\"; --").as_deref(),
+            Some("O'Brien \\ \"x\"; --")
+        );
+        assert_eq!(
+            binary_as_text("BLOB", "سارا\nline 2\ttab".as_bytes()).as_deref(),
+            Some("سارا\nline 2\ttab")
+        );
+        assert_eq!(binary_as_text("binary", b"").as_deref(), Some(""));
+        // Real binary data: invalid UTF-8 or control bytes.
+        assert_eq!(binary_as_text("VARBINARY", &[0xff, 0x00, 0x10]), None);
+        assert_eq!(binary_as_text("BLOB", b"ab\x00cd"), None);
+        assert_eq!(binary_as_text("LONGBLOB", b"\x1b[0m"), None);
+        // BIT and GEOMETRY always stay hex.
+        assert_eq!(binary_as_text("BIT", b"A"), None);
+        assert_eq!(binary_as_text("GEOMETRY", b"abc"), None);
+    }
 }

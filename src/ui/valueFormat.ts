@@ -58,7 +58,10 @@ export function wantsViewer(typeName: string, v: Cell): boolean {
 }
 
 export function defaultMode(typeName: string, v: Cell): ValueMode {
-  if (isBinaryType(typeName) || (typeof v === "string" && isHexBlob(v) && v.length > 2)) return "hex";
+  // Binary cells arrive as "0x…". A binary-typed column can also hold plain text (MySQL `_bin` collations are
+  // reported as VARBINARY / BLOB; the backend sends those values as text), which opens in Text / JSON.
+  if (typeof v === "string" && isHexBlob(v) && (isBinaryType(typeName) || v.length > 2)) return "hex";
+  if (isBinaryType(typeName) && typeof v !== "string") return "hex";
   const s = cellText(v);
   if (isJsonType(typeName) || looksLikeJson(s)) return "json";
   return "text";
