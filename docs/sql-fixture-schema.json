@@ -301,7 +301,7 @@
       "postgres": "varchar(20)",
       "mysql": "varchar(20)",
       "mariadb": "varchar(20)",
-      "mssql": "nvarchar(20)",
+      "mssql": "nvarchar(40)",
       "sqlite": "VARCHAR(20)"
      }
     },

@@ -176,6 +176,11 @@ is_write_command`) was aligned with the frontend classifier (see below).
   `1e2` is accepted by the importer but refused by SQL Server for a `decimal` column (the row fails, no wrong data).
 - MySQL tables on non-transactional engines (MyISAM) can't roll back a refused grid edit.
 - The read-only guard refuses some harmless statements (see above).
+- SQL Server counts `nvarchar(n)` in UTF-16 units, so text with emoji or other characters outside the BMP can be
+  too long for a column where PostgreSQL / MySQL (which count characters) accept it. SQL Server's "would be
+  truncated" error then quotes the cut value ending in half a surrogate pair, which the driver (tiberius) can't
+  decode: the app shows "Invalid UTF-16 data" instead of the truncation message. Nothing is written. The fixture's
+  `select.from` is nvarchar(40) on SQL Server so the hostile 20-character value (21 UTF-16 units) fits.
 
 ## Tests
 
@@ -227,7 +232,7 @@ namespace (`CREATE TABLE <ns>.<name> (…, PRIMARY KEY (…))`) and filled with 
 |---|---|---|
 | `users` | **id** int, name varchar(100) NOT NULL, email varchar(200), age int, active bool NOT NULL, balance decimal(12,2), created_at timestamp, notes text | 4: Ada Lovelace (1); `O'Brien` with NULLs and notes `It's "quoted"; DROP TABLE users; --` (2); Unicode name, `2024-02-29 23:59:59` (3); `back\slash`, notes with a newline (4) |
 | `order items` (space) | **order_id** int, **line_no** int, product varchar(50), qty int, price decimal(10,2), `Note` varchar(100) | 3: (100,1), (100,2), (101,1) |
-| `select` (reserved) | **id** int, `from` varchar(20), `group` int | (1,'a',10), (2,'b',20) |
+| `select` (reserved) | **id** int, `from` varchar(20) (SQL Server nvarchar(40)), `group` int | (1,'a',10), (2,'b',20) |
 | `MixedCase` | **ID** int, `MixedCol` varchar(30), `lower` varchar(30) | 2 |
 | `no_key` (no primary key) | a int, b varchar(20) | (1,'dup') twice, (2,'single'), (NULL,NULL) |
 | `quo"te'tbl` | **id** int, `va"l'ue` varchar(40) | (1,'x'), (2,'it''s') |
