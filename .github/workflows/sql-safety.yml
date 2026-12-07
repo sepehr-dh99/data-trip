@@ -113,17 +113,17 @@ jobs:
       - name: Import format SQL (unit tests, coverage)
         run: |
           cargo llvm-cov --no-report --manifest-path crates/datatrip-import-format/Cargo.toml
-          cargo llvm-cov report --manifest-path crates/datatrip-import-format/Cargo.toml --json --summary-only --output-path "$RUNNER_TEMP/cov-import-format.json"
+          cargo llvm-cov report --manifest-path crates/datatrip-import-format/Cargo.toml --lcov --output-path "$RUNNER_TEMP/cov-import-format.info"
           cargo llvm-cov report --manifest-path crates/datatrip-import-format/Cargo.toml --show-missing-lines
 
       - name: Core SQL (unit + real-database integration tests, coverage)
         run: |
           cargo llvm-cov --no-report --manifest-path crates/datatrip-core/Cargo.toml -- --nocapture
-          cargo llvm-cov report --manifest-path crates/datatrip-core/Cargo.toml --json --summary-only --output-path "$RUNNER_TEMP/cov-core.json"
+          cargo llvm-cov report --manifest-path crates/datatrip-core/Cargo.toml --lcov --output-path "$RUNNER_TEMP/cov-core.info"
           cargo llvm-cov report --manifest-path crates/datatrip-core/Cargo.toml --show-missing-lines
 
       - name: 100% line coverage of the SQL modules
         run: |
           node scripts/check-rust-sql-coverage.mjs \
-            "crates/datatrip-core=$RUNNER_TEMP/cov-core.json" \
-            "crates/datatrip-import-format=$RUNNER_TEMP/cov-import-format.json"
+            "crates/datatrip-core=$RUNNER_TEMP/cov-core.info" \
+            "crates/datatrip-import-format=$RUNNER_TEMP/cov-import-format.info"

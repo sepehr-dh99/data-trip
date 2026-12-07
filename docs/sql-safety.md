@@ -275,7 +275,7 @@ directory passes with a note. Each line:
 
 ## Coverage gate
 
-`scripts/check-rust-sql-coverage.mjs` reads the `cargo llvm-cov report --json --summary-only` output of each
+`scripts/check-rust-sql-coverage.mjs` reads the per-line `cargo llvm-cov report --lcov` output (`DA:` records, the same line data `--show-missing-lines` prints; the JSON summary counted one line differently) of each
 crate and requires `covered == count` (and `count > 0`) for every file in `scripts/rust-sql-coverage.json`
 (the ten modules of the Design table). The step before prints the missing lines
 (`--show-missing-lines`). There are **no exclusions**: `#[coverage(off)]` is not available on stable, so all
