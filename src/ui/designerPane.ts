@@ -12,14 +12,11 @@ import { toast } from "./toast";
 import { showMenu } from "./menu";
 import { isProdConnection } from "./ai";
 import type { DCol, DFk, DIdx, DesignOrig, DesignState, Dialect, Stmt } from "./designerSql";
-import { DIALECT_NAMES, TYPE_LISTS, designSql, runnable, sameType, transactionalDdl } from "./designerSql";
+import { DIALECT_NAMES, TYPE_LISTS, applyPlan, designSql, runnable, sameType, transactionalDdl } from "./designerSql";
 import { renderSqlLines } from "./ddlPane";
 import type { DbTarget } from "./dataTools";
 import { consoleDb, findTable, sessionFor } from "./dataTools";
 
-const BEGIN: Record<Dialect, string> = { postgres: "BEGIN", mysql: "START TRANSACTION", sqlite: "BEGIN", mssql: "BEGIN TRANSACTION" };
-const COMMIT: Record<Dialect, string> = { postgres: "COMMIT", mysql: "COMMIT", sqlite: "COMMIT", mssql: "COMMIT TRANSACTION" };
-const ROLLBACK: Record<Dialect, string> = { postgres: "ROLLBACK", mysql: "ROLLBACK", sqlite: "ROLLBACK", mssql: "ROLLBACK TRANSACTION" };
 const ON_DELETE = ["", "CASCADE", "SET NULL", "SET DEFAULT", "RESTRICT"];
 
 function dialectOf(d: Driver): Dialect {
@@ -522,27 +519,27 @@ export class DesignerPane implements TabPane {
     let sid: string | null = null;
     let inTx = false;
     let failedAt: string | null = null;
+    let rollback: string | null = null;
     try {
       sid = (await api.openSession(this.connId, this.database)).sessionId;
-      // SQLite: PRAGMA foreign_keys has no effect inside a transaction.
-      const pre = stmts.filter((s) => d === "sqlite" && /^PRAGMA foreign_keys\s*=\s*OFF/i.test(s));
-      const post = stmts.filter((s) => d === "sqlite" && /^PRAGMA foreign_keys\s*=\s*ON/i.test(s));
-      const main = stmts.filter((s) => !pre.includes(s) && !post.includes(s));
-      for (const s of pre) await api.execute(sid, s, 1);
-      if (transactionalDdl(d)) {
-        await api.execute(sid, BEGIN[d], 1);
+      // SQLite: PRAGMA foreign_keys has no effect inside a transaction (applyPlan puts it around it).
+      const plan = applyPlan(d, stmts);
+      rollback = plan.rollback;
+      for (const s of plan.pre) await api.execute(sid, s, 1);
+      if (plan.begin) {
+        await api.execute(sid, plan.begin, 1);
         inTx = true;
       }
-      for (const s of main) {
+      for (const s of plan.main) {
         failedAt = s;
         await api.execute(sid, s, 1);
       }
       failedAt = null;
-      if (inTx) {
-        await api.execute(sid, COMMIT[d], 1);
+      if (inTx && plan.commit) {
+        await api.execute(sid, plan.commit, 1);
         inTx = false;
       }
-      for (const s of post) await api.execute(sid, s, 1);
+      for (const s of plan.post) await api.execute(sid, s, 1);
       const ms = Math.round(performance.now() - started);
       const newName = this.st.name;
       await store.refreshDb(this.connId, this.target.database ?? store.conns.get(this.connId)?.defaultDb ?? "").catch(() => undefined);
@@ -552,7 +549,7 @@ export class DesignerPane implements TabPane {
       this.appliedEl.textContent = `✓ Applied ${stmts.length} statement${stmts.length === 1 ? "" : "s"} in ${ms} ms · table reloaded`;
       toast(`${newName}: changes applied`, "ok");
     } catch (err) {
-      if (inTx && sid) await api.execute(sid, ROLLBACK[d], 1).catch(() => undefined);
+      if (inTx && sid && rollback) await api.execute(sid, rollback, 1).catch(() => undefined);
       this.appliedEl.className = "ds-applied bad";
       this.appliedEl.textContent = `✕ ${errMsg(err)}${failedAt ? ` — in: ${failedAt.split("\n")[0].slice(0, 120)}` : ""}${inTx ? " · rolled back, nothing changed" : d === "mysql" && failedAt ? " · statements before it were applied" : ""}`;
       if (d === "mysql") await store.refreshDb(this.connId, this.target.database ?? "").catch(() => undefined);

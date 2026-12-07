@@ -1063,12 +1063,78 @@ fn refused_command(name: &str) -> Option<&'static str> {
 }
 
 /// True for commands that modify data or server state (used for read-only mode and rowsAffected).
+/// Commands that write, mirroring the frontend's `classifyRedisCommand` (src/ui/prodSafety.ts): read-only
+/// connections refuse them.
 fn is_write_command(name: &str, args: &[Vec<u8>]) -> bool {
     let sub = args
         .first()
         .map(|a| String::from_utf8_lossy(a).to_uppercase())
         .unwrap_or_default();
+    // Container commands: only the listed subcommands read; anything else changes server state.
+    let read_subs: Option<&[&str]> = match name {
+        "CLIENT" => Some(&[
+            "ID",
+            "INFO",
+            "LIST",
+            "GETNAME",
+            "GETREDIR",
+            "TRACKINGINFO",
+            "HELP",
+            "SETNAME",
+            "SETINFO",
+            "REPLY",
+            "CACHING",
+            "TRACKING",
+            "NO-TOUCH",
+        ]),
+        "CLUSTER" => Some(&[
+            "INFO",
+            "NODES",
+            "SLOTS",
+            "SHARDS",
+            "KEYSLOT",
+            "COUNTKEYSINSLOT",
+            "GETKEYSINSLOT",
+            "MYID",
+            "MYSHARDID",
+            "LINKS",
+            "REPLICAS",
+            "SLAVES",
+            "COUNT-FAILURE-REPORTS",
+            "HELP",
+        ]),
+        "MODULE" => Some(&["LIST", "HELP"]),
+        "MEMORY" => Some(&["USAGE", "STATS", "DOCTOR", "MALLOC-STATS", "HELP"]),
+        "LATENCY" => Some(&["LATEST", "HISTORY", "GRAPH", "DOCTOR", "HISTOGRAM", "HELP"]),
+        "SLOWLOG" => Some(&["GET", "LEN", "HELP"]),
+        "OBJECT" => Some(&["ENCODING", "FREQ", "IDLETIME", "REFCOUNT", "HELP"]),
+        "XINFO" => Some(&["STREAM", "GROUPS", "CONSUMERS", "HELP"]),
+        "PUBSUB" => Some(&[
+            "CHANNELS",
+            "NUMSUB",
+            "NUMPAT",
+            "SHARDCHANNELS",
+            "SHARDNUMSUB",
+            "HELP",
+        ]),
+        "COMMAND" => Some(&[
+            "COUNT",
+            "DOCS",
+            "GETKEYS",
+            "GETKEYSANDFLAGS",
+            "INFO",
+            "LIST",
+            "HELP",
+        ]),
+        _ => None,
+    };
+    if let Some(reads) = read_subs {
+        return !sub.is_empty() && !reads.contains(&sub.as_str());
+    }
     match name {
+        "SCRIPT" | "FUNCTION" => {
+            !matches!(sub.as_str(), "EXISTS" | "LIST" | "DUMP" | "STATS" | "HELP")
+        }
         "SET" | "SETEX" | "SETNX" | "PSETEX" | "MSET" | "MSETNX" | "APPEND" | "GETSET"
         | "GETDEL" | "GETEX" | "DEL" | "UNLINK" | "PERSIST" | "MOVE" | "COPY" | "RESTORE"
         | "HSET" | "HSETNX" | "HMSET" | "HDEL" | "LPOP" | "RPOP" | "LSET" | "LREM" | "LTRIM"
@@ -1077,14 +1143,61 @@ fn is_write_command(name: &str, args: &[Vec<u8>]) -> bool {
         | "BZMPOP" | "BZPOPMIN" | "BZPOPMAX" | "ZRANGESTORE" | "XADD" | "XDEL" | "XTRIM"
         | "XGROUP" | "XACK" | "XCLAIM" | "XAUTOCLAIM" | "XSETID" | "PFADD" | "PFMERGE"
         | "GEOADD" | "GEOSEARCHSTORE" | "SETRANGE" | "SETBIT" | "BITOP" | "BITFIELD"
-        | "FLUSHDB" | "FLUSHALL" | "SWAPDB" | "SCRIPT" | "FUNCTION" | "SHUTDOWN" | "DEBUG"
-        | "MIGRATE" | "REPLICAOF" | "SLAVEOF" | "JSON.SET" | "JSON.DEL" | "JSON.FORGET"
-        | "JSON.ARRAPPEND" | "JSON.ARRINSERT" | "JSON.ARRPOP" | "JSON.ARRTRIM"
-        | "JSON.NUMINCRBY" | "JSON.NUMMULTBY" | "JSON.STRAPPEND" | "JSON.TOGGLE" | "JSON.CLEAR"
-        | "JSON.MERGE" | "JSON.MSET" => true,
+        | "FLUSHDB" | "FLUSHALL" | "SWAPDB" | "SHUTDOWN" | "DEBUG" | "MIGRATE" | "REPLICAOF"
+        | "SLAVEOF" | "XREADGROUP" | "PUBLISH" | "SPUBLISH" | "SAVE" | "BGSAVE"
+        | "BGREWRITEAOF" | "RESTORE-ASKING" | "FAILOVER" => true,
+        "GEORADIUS" | "GEORADIUSBYMEMBER" => args
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(b"STORE") || a.eq_ignore_ascii_case(b"STOREDIST")),
         "CONFIG" => matches!(sub.as_str(), "SET" | "REWRITE" | "RESETSTAT"),
-        "ACL" => !matches!(sub.as_str(), "WHOAMI" | "LIST" | "USERS" | "CAT"),
+        "ACL" => !matches!(
+            sub.as_str(),
+            "WHOAMI" | "LIST" | "USERS" | "CAT" | "GETUSER" | "LOG" | "GENPASS" | "DRYRUN" | "HELP"
+        ),
         "SORT" => args.iter().any(|a| a.eq_ignore_ascii_case(b"STORE")),
+        // Module commands (JSON.SET, FT.CREATE, TS.ADD …): only the known reads pass.
+        _ if name.contains('.') => {
+            let verb = &name[name.find('.').map(|i| i + 1).unwrap_or(0)..];
+            !matches!(
+                verb,
+                "GET"
+                    | "MGET"
+                    | "TYPE"
+                    | "STRLEN"
+                    | "ARRLEN"
+                    | "ARRINDEX"
+                    | "OBJLEN"
+                    | "OBJKEYS"
+                    | "RESP"
+                    | "DEBUG"
+                    | "SEARCH"
+                    | "AGGREGATE"
+                    | "EXPLAIN"
+                    | "EXPLAINCLI"
+                    | "PROFILE"
+                    | "INFO"
+                    | "_LIST"
+                    | "TAGVALS"
+                    | "SPELLCHECK"
+                    | "DICTDUMP"
+                    | "SUGGET"
+                    | "SUGLEN"
+                    | "SYNDUMP"
+                    | "EXISTS"
+                    | "MEXISTS"
+                    | "RANGE"
+                    | "REVRANGE"
+                    | "MRANGE"
+                    | "MREVRANGE"
+                    | "QUERYINDEX"
+                    | "CARD"
+                    | "COUNT"
+                    | "QUERY"
+                    | "LIST"
+                    | "SCANDUMP"
+                    | "CURSOR"
+            )
+        }
         _ => {
             name.starts_with("INCR")
                 || name.starts_with("DECR")
@@ -1774,4 +1887,82 @@ pub fn list_server_objects<'a>(c: &'a mut RedisConn) -> BoxFuture<'a, AppResult<
             ),
         ])
     })
+}
+
+#[cfg(test)]
+mod write_command_tests {
+    use super::is_write_command;
+
+    fn w(line: &str) -> bool {
+        let mut parts = line.split_whitespace();
+        let name = parts.next().unwrap_or("").to_uppercase();
+        let args: Vec<Vec<u8>> = parts.map(|p| p.as_bytes().to_vec()).collect();
+        is_write_command(&name, &args)
+    }
+
+    #[test]
+    fn writes_match_the_frontend_classifier() {
+        for line in [
+            "SET k v",
+            "DEL k",
+            "INCRBY k 1",
+            "EXPIREAT k 1",
+            "SUNIONSTORE d a b",
+            "ZINTERSTORE d 2 a b",
+            "GEORADIUS g 0 0 1 km STORE dst",
+            "GEORADIUSBYMEMBER g m 1 km STOREDIST dst",
+            "XREADGROUP GROUP g c STREAMS s >",
+            "PUBLISH ch msg",
+            "SPUBLISH ch msg",
+            "CLIENT KILL ID 5",
+            "CLIENT PAUSE 100",
+            "CLUSTER RESET",
+            "MODULE LOAD /x.so",
+            "MEMORY PURGE",
+            "SLOWLOG RESET",
+            "CONFIG SET maxmemory 1",
+            "ACL SETUSER x",
+            "SCRIPT FLUSH",
+            "FUNCTION DELETE lib",
+            "SORT k STORE d",
+            "JSON.SET k $ 1",
+            "FT.CREATE idx SCHEMA x TEXT",
+            "TS.ADD k * 1",
+            "BF.ADD k x",
+            "SAVE",
+            "BGSAVE",
+            "FAILOVER",
+            "FLUSHALL",
+            "EVAL_RO s 0",
+        ] {
+            assert!(w(line), "{}", line);
+        }
+        for line in [
+            "GET k",
+            "MGET a b",
+            "SCAN 0",
+            "GEORADIUS g 0 0 1 km",
+            "CLIENT LIST",
+            "CLIENT INFO",
+            "CLUSTER INFO",
+            "MEMORY USAGE k",
+            "SLOWLOG GET",
+            "OBJECT ENCODING k",
+            "XINFO STREAM s",
+            "PUBSUB CHANNELS",
+            "COMMAND COUNT",
+            "CONFIG GET *",
+            "ACL WHOAMI",
+            "SCRIPT EXISTS abc",
+            "FUNCTION LIST",
+            "SORT k",
+            "JSON.GET k",
+            "FT.SEARCH idx x",
+            "TS.RANGE k - +",
+            "XREAD STREAMS s 0",
+            "CLIENT",
+        ] {
+            assert!(!w(line), "{}", line);
+        }
+    }
 }

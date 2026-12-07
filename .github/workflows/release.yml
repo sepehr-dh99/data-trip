@@ -67,6 +67,11 @@ jobs:
       - name: Shared operation registration
         run: node scripts/check-operation-parity.mjs
 
+      # docs/sql-safety-ts.md: the SQL tests, 100% line + branch coverage of the SQL modules listed in
+      # scripts/sql-coverage.json, and the real-DB fixtures (target/sql-fixtures/ts-*.jsonl) validated by the emitter.
+      - name: SQL safety tests + coverage gate (TypeScript)
+        run: npm run test:sql
+
       - name: Tauri npm and Rust versions match
         run: node scripts/check-tauri-versions.mjs
 

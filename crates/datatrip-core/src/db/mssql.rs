@@ -1,7 +1,8 @@
 //! SQL Server driver (tiberius over tokio TcpStream).
 
+use super::sqlgen::{is_showplan_column, mssql_batch, MssqlBatch};
 use super::{
-    first_keyword, float_value, hex_value, int_value, make_group, truthy, CatRow, CatalogExtras,
+    catalog, float_value, hex_value, int_value, make_group, truthy, CatRow, CatalogExtras,
     Connected, DbConn, RowSink, StreamEnd, TextRows,
 };
 use crate::error::AppResult;
@@ -51,12 +52,12 @@ pub fn connect<'a>(
         tcp.set_nodelay(true)?;
         let mut client = Client::connect(config, tcp.compat_write()).await?;
 
-        let version = scalar(&mut client, "SELECT @@VERSION")
+        let version = scalar(&mut client, catalog::MSSQL_VERSION)
             .await?
             .unwrap_or_default();
         let server_version = version.lines().next().unwrap_or("").trim().to_string();
-        let default_schema = scalar(&mut client, "SELECT SCHEMA_NAME()").await?;
-        let database = scalar(&mut client, "SELECT DB_NAME()").await?;
+        let default_schema = scalar(&mut client, catalog::MSSQL_SCHEMA_NAME).await?;
+        let database = scalar(&mut client, catalog::MSSQL_DB_NAME).await?;
         Ok(Connected {
             conn: DbConn::Mssql(client),
             server_version,
@@ -159,15 +160,6 @@ fn cell_to_value(row: &tiberius::Row, idx: usize, data: &ColumnData<'static>) ->
     }
 }
 
-/// Prefix of a statement DataTrip explains under `SET SHOWPLAN_XML ON` / `SET STATISTICS XML ON`
-/// (frontend `MSSQL_SHOWPLAN_MARKER`): only the showplan result sets are returned, one row each.
-const SHOWPLAN_MARKER: &str = "/*datatrip:showplan*/";
-
-/// The XML showplan result set's column ("Microsoft SQL Server 2005 XML Showplan").
-fn is_showplan_column(name: &str) -> bool {
-    name.to_ascii_lowercase().contains("showplan")
-}
-
 pub fn stream<'a>(
     client: &'a mut MssqlClient,
     sql: &'a str,
@@ -175,23 +167,12 @@ pub fn stream<'a>(
 ) -> futures::future::BoxFuture<'a, AppResult<StreamEnd>> {
     Box::pin(async move {
         // Explain: the statement's own results (rows of an analyzed SELECT) are skipped, the plans are the result.
-        let plan_mode = sql.trim_start().starts_with(SHOWPLAN_MARKER);
-        let kw = first_keyword(sql);
-        // For plain DML, append SELECT @@ROWCOUNT to learn the affected row count.
-        let dml = !plan_mode
-            && matches!(kw.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE")
-            && !sql.to_uppercase().contains("OUTPUT");
-        let batch = if dml {
-            let sep = if sql.trim_end().ends_with(';') {
-                "\n"
-            } else {
-                "\n;"
-            };
-            format!("{}{}SELECT @@ROWCOUNT", sql, sep)
-        } else {
-            sql.to_string()
-        };
-
+        // Plain DML gets `SELECT @@ROWCOUNT` appended to learn the affected row count.
+        let MssqlBatch {
+            batch,
+            plan_mode,
+            dml,
+        } = mssql_batch(sql);
         let mut qs = client.simple_query(batch).await?;
         let mut sets: usize = 0;
         let mut count: Option<u64> = None;
@@ -284,27 +265,47 @@ pub fn exec_params<'a>(
     params: &'a [Value],
 ) -> futures::future::BoxFuture<'a, AppResult<u64>> {
     Box::pin(async move {
-        let mut q = tiberius::Query::new(sql.to_string());
-        // VERIFY: IntoSql is implemented for bool, i64, f64, String and Option<String>.
-        for p in params {
-            match p {
-                Value::Null => q.bind(Option::<String>::None),
-                Value::Bool(b) => q.bind(*b),
-                Value::Number(n) => {
-                    if let Some(i) = n.as_i64() {
-                        q.bind(i)
-                    } else if let Some(f) = n.as_f64() {
-                        q.bind(f)
-                    } else {
-                        q.bind(n.to_string())
-                    }
-                }
-                Value::String(s) => q.bind(s.clone()),
-                other => q.bind(other.to_string()),
-            };
-        }
+        let q = query_with(sql, params);
         let res = q.execute(&mut *client).await?;
         Ok(res.total())
+    })
+}
+
+/// A parameterized query with `params` bound in order (`@P1`, `@P2`, …).
+fn query_with<'a>(sql: &str, params: &[Value]) -> tiberius::Query<'a> {
+    let mut q = tiberius::Query::new(sql.to_string());
+    // VERIFY: IntoSql is implemented for bool, i64, f64, String and Option<String>.
+    for p in params {
+        match p {
+            Value::Null => q.bind(Option::<String>::None),
+            Value::Bool(b) => q.bind(*b),
+            Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    q.bind(i)
+                } else if let Some(f) = n.as_f64() {
+                    q.bind(f)
+                } else {
+                    q.bind(n.to_string())
+                }
+            }
+            Value::String(s) => q.bind(s.clone()),
+            other => q.bind(other.to_string()),
+        };
+    }
+    q
+}
+
+/// Like `exec_params`, but the rows affected by the statement itself: its own count comes last, after
+/// the counts of statements its triggers ran (grid edits check it is exactly one).
+pub fn exec_params_last<'a>(
+    client: &'a mut MssqlClient,
+    sql: &'a str,
+    params: &'a [Value],
+) -> futures::future::BoxFuture<'a, AppResult<u64>> {
+    Box::pin(async move {
+        let q = query_with(sql, params);
+        let res = q.execute(&mut *client).await?;
+        Ok(res.rows_affected().last().copied().unwrap_or(0))
     })
 }
 
@@ -319,93 +320,17 @@ fn rows_of<'a>(
     })
 }
 
-const SCHEMA_OK: &str =
-    "{s}.name NOT IN ('sys', 'INFORMATION_SCHEMA', 'guest') AND {s}.name NOT LIKE 'db[_]%'";
-
 pub fn introspect<'a>(
     client: &'a mut MssqlClient,
 ) -> futures::future::BoxFuture<'a, AppResult<Vec<SchemaNode>>> {
     Box::pin(async move {
-        let cols_sql = "SELECT c.TABLE_SCHEMA, c.TABLE_NAME, \
-                CASE WHEN t.TABLE_TYPE = 'VIEW' THEN 'view' ELSE 'table' END, \
-                c.COLUMN_NAME, \
-                CASE \
-                  WHEN c.DATA_TYPE IN ('varchar','nvarchar','char','nchar','varbinary','binary') \
-                    THEN c.DATA_TYPE + '(' + CASE WHEN c.CHARACTER_MAXIMUM_LENGTH = -1 THEN 'max' \
-                         ELSE CAST(c.CHARACTER_MAXIMUM_LENGTH AS varchar(10)) END + ')' \
-                  WHEN c.DATA_TYPE IN ('decimal','numeric') \
-                    THEN c.DATA_TYPE + '(' + CAST(c.NUMERIC_PRECISION AS varchar(10)) + ',' \
-                         + CAST(c.NUMERIC_SCALE AS varchar(10)) + ')' \
-                  ELSE c.DATA_TYPE END, \
-                CASE WHEN c.IS_NULLABLE = 'YES' THEN '1' ELSE '0' END, \
-                c.COLUMN_DEFAULT, \
-                CAST(c.ORDINAL_POSITION AS varchar(10)) \
-             FROM INFORMATION_SCHEMA.COLUMNS c \
-             JOIN INFORMATION_SCHEMA.TABLES t \
-               ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME \
-             WHERE c.TABLE_SCHEMA NOT IN ('sys', 'INFORMATION_SCHEMA', 'guest') \
-               AND c.TABLE_SCHEMA NOT LIKE 'db[_]%' \
-             ORDER BY c.TABLE_SCHEMA, c.TABLE_NAME, c.ORDINAL_POSITION";
-        let pk_sql = "SELECT kcu.TABLE_SCHEMA, kcu.TABLE_NAME, kcu.COLUMN_NAME \
-             FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc \
-             JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu \
-               ON kcu.CONSTRAINT_NAME = tc.CONSTRAINT_NAME \
-              AND kcu.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA \
-              AND kcu.TABLE_NAME = tc.TABLE_NAME \
-             WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY' \
-             ORDER BY kcu.TABLE_SCHEMA, kcu.TABLE_NAME, kcu.ORDINAL_POSITION";
-        let schemas_sql = format!(
-            "SELECT s.name FROM sys.schemas s WHERE {} ORDER BY s.name",
-            SCHEMA_OK.replace("{s}", "s")
-        );
-        let idx_sql = format!(
-            "SELECT s.name, t.name, i.name, \
-                    CASE WHEN i.is_unique = 1 THEN '1' ELSE '0' END, \
-                    CASE WHEN i.is_primary_key = 1 THEN '1' ELSE '0' END, c.name \
-             FROM sys.indexes i \
-             JOIN sys.tables t ON t.object_id = i.object_id \
-             JOIN sys.schemas s ON s.schema_id = t.schema_id \
-             JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
-                                      AND ic.is_included_column = 0 \
-             JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
-             WHERE i.type > 0 AND i.is_hypothetical = 0 AND i.name IS NOT NULL AND {} \
-             ORDER BY s.name, t.name, i.name, ic.key_ordinal, ic.index_column_id",
-            SCHEMA_OK.replace("{s}", "s")
-        );
-        let fk_sql = format!(
-            "SELECT s.name, t.name, fk.name, pc.name, rs.name, rt.name, rc.name \
-             FROM sys.foreign_keys fk \
-             JOIN sys.tables t ON t.object_id = fk.parent_object_id \
-             JOIN sys.schemas s ON s.schema_id = t.schema_id \
-             JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id \
-             JOIN sys.columns pc ON pc.object_id = fkc.parent_object_id AND pc.column_id = fkc.parent_column_id \
-             JOIN sys.tables rt ON rt.object_id = fk.referenced_object_id \
-             JOIN sys.schemas rs ON rs.schema_id = rt.schema_id \
-             JOIN sys.columns rc ON rc.object_id = fkc.referenced_object_id AND rc.column_id = fkc.referenced_column_id \
-             WHERE {} \
-             ORDER BY s.name, t.name, fk.name, fkc.constraint_column_id",
-            SCHEMA_OK.replace("{s}", "s")
-        );
-        // Arguments are best effort (FOR XML PATH escapes &, < and > in names).
-        let routine_sql = format!(
-            "SELECT s.name, o.name, CASE WHEN o.type = 'P' THEN 'procedure' ELSE 'function' END, \
-                    '(' + ISNULL(STUFF((SELECT ', ' + p.name + ' ' + TYPE_NAME(p.user_type_id) \
-                                        FROM sys.parameters p \
-                                        WHERE p.object_id = o.object_id AND p.parameter_id > 0 \
-                                        ORDER BY p.parameter_id FOR XML PATH('')), 1, 2, ''), '') + ')', \
-                    (SELECT TYPE_NAME(p.user_type_id) FROM sys.parameters p \
-                     WHERE p.object_id = o.object_id AND p.parameter_id = 0) \
-             FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id \
-             WHERE o.type IN ('P', 'FN', 'IF', 'TF') AND o.is_ms_shipped = 0 AND {} \
-             ORDER BY s.name, o.name",
-            SCHEMA_OK.replace("{s}", "s")
-        );
-        let seq_sql = format!(
-            "SELECT s.name, q.name FROM sys.sequences q \
-             JOIN sys.schemas s ON s.schema_id = q.schema_id \
-             WHERE {} ORDER BY s.name, q.name",
-            SCHEMA_OK.replace("{s}", "s")
-        );
+        let cols_sql = catalog::MSSQL_COLUMNS;
+        let pk_sql = catalog::MSSQL_PRIMARY_KEYS;
+        let schemas_sql = catalog::mssql_schemas();
+        let idx_sql = catalog::mssql_indexes();
+        let fk_sql = catalog::mssql_foreign_keys();
+        let routine_sql = catalog::mssql_routines();
+        let seq_sql = catalog::mssql_sequences();
 
         let cols = rows_of(client, cols_sql).await?;
         let pks = rows_of(client, pk_sql).await?;
@@ -430,8 +355,7 @@ pub fn list_databases<'a>(
     client: &'a mut MssqlClient,
 ) -> futures::future::BoxFuture<'a, AppResult<Vec<DatabaseNode>>> {
     Box::pin(async move {
-        let sql = "SELECT name, CASE WHEN name = DB_NAME() THEN 1 ELSE 0 END, database_id \
-                   FROM sys.databases WHERE HAS_DBACCESS(name) = 1";
+        let sql = catalog::MSSQL_LIST_DATABASES;
         let rows = rows_of(client, sql).await?;
         Ok(rows
             .iter()
@@ -459,8 +383,7 @@ pub fn list_server_objects<'a>(
     client: &'a mut MssqlClient,
 ) -> futures::future::BoxFuture<'a, AppResult<Vec<ObjectGroup>>> {
     Box::pin(async move {
-        let sql = "SELECT name, LOWER(type_desc) FROM sys.server_principals \
-                   WHERE type IN ('S', 'U', 'G') AND name NOT LIKE '##%' ORDER BY name";
+        let sql = catalog::MSSQL_LOGINS;
         let logins = rows_of(client, sql).await;
         Ok(vec![make_group("Logins", logins, |r| {
             Some(ObjectItem {

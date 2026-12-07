@@ -172,7 +172,7 @@ test("designer: alter mysql, mssql, pk and drops", () => {
   cm.cols[2].name = "label";
   const ms = runnable(designSql("mssql", cm, om).stmts);
   assert.deepEqual(ms, [
-    "EXEC sp_rename N'dbo.customers.name', N'label', N'COLUMN';",
+    "EXEC sp_rename N'[dbo].[customers].[name]', N'label', N'COLUMN';",
     "ALTER TABLE dbo.customers DROP CONSTRAINT DF__customers__score__12;",
     "ALTER TABLE dbo.customers ADD CONSTRAINT DF_customers_score DEFAULT 1 FOR score;",
     "ALTER TABLE dbo.customers DROP CONSTRAINT PK__cust__1;",

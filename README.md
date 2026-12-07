@@ -231,3 +231,12 @@ After `npm ci`, use `npm run local` for desktop or `npm run local -- web` for br
 
 DataTrip also has an independent headless web build. See [WEB.md](WEB.md) for launch commands,
 instance configuration, packaging, and the current workflow validation status.
+
+## SQL safety tests
+
+`npm run test:sql` runs the SQL tests with a 100 % line + branch coverage gate over the SQL modules and writes the
+real-database fixtures (`target/sql-fixtures/ts-*.jsonl`). See [docs/sql-safety-ts.md](docs/sql-safety-ts.md).
+
+Rust: `.github/workflows/sql-safety.yml` runs the unit tests and the real-database tests of every SQL statement the
+backend builds (PostgreSQL, MySQL, MariaDB, SQL Server, SQLite), executes the TypeScript fixtures, and requires
+100 % line coverage of the Rust SQL modules. See [docs/sql-safety.md](docs/sql-safety.md).

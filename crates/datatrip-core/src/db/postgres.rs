@@ -1,8 +1,8 @@
 //! PostgreSQL driver (sqlx, simple-query/text protocol for ad-hoc SQL).
 
 use super::{
-    first_keyword, is_query_like, make_group, text_to_value, truthy, value_to_text, CatRow,
-    CatalogExtras, Connected, DbConn, RowSink, StreamEnd, TextRows,
+    catalog, first_keyword, is_query_like, make_group, text_to_value, truthy, value_to_text,
+    CatRow, CatalogExtras, Connected, DbConn, RowSink, StreamEnd, TextRows,
 };
 use crate::error::AppResult;
 use crate::model::{
@@ -75,18 +75,14 @@ pub fn connect<'a>(
         let opts = options(cfg, password, hosted);
         let mut conn = PgConnection::connect_with(&opts).await?;
         if cfg.read_only {
-            run_simple(
-                &mut conn,
-                "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
-            )
-            .await?;
+            run_simple(&mut conn, catalog::PG_READ_ONLY_SESSION).await?;
         }
-        let server_version = scalar(&mut conn, "SHOW server_version")
+        let server_version = scalar(&mut conn, catalog::PG_SERVER_VERSION)
             .await?
             .unwrap_or_default();
-        let default_schema = scalar(&mut conn, "SELECT current_schema()").await?;
-        let database = scalar(&mut conn, "SELECT current_database()").await?;
-        let backend_id = scalar(&mut conn, "SELECT pg_backend_pid()")
+        let default_schema = scalar(&mut conn, catalog::PG_CURRENT_SCHEMA).await?;
+        let database = scalar(&mut conn, catalog::PG_CURRENT_DATABASE).await?;
+        let backend_id = scalar(&mut conn, catalog::PG_BACKEND_PID)
             .await?
             .and_then(|s| s.trim().parse::<i64>().ok());
         Ok(Connected {
@@ -115,7 +111,7 @@ pub fn cancel<'a>(
     Box::pin(async move {
         let opts = options(cfg, password, hosted);
         let mut conn = PgConnection::connect_with(&opts).await?;
-        let sql = format!("SELECT pg_cancel_backend({})", backend_id);
+        let sql = super::sqlgen::pg_cancel_sql(backend_id);
         let res = run_simple(&mut conn, &sql).await;
         let _ = conn.close().await;
         res
@@ -260,9 +256,6 @@ pub fn exec_params<'a>(
     })
 }
 
-const NOT_SYSTEM: &str = "n.nspname NOT IN ('pg_catalog', 'information_schema') \
-     AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%'";
-
 fn rows_of<'a>(
     conn: &'a mut PgConnection,
     sql: &'a str,
@@ -274,130 +267,25 @@ fn rows_of<'a>(
     })
 }
 
-/// Not extension-owned (hides e.g. PostGIS functions).
-const NOT_EXTENSION: &str =
-    "NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend dep WHERE dep.objid = {oid} AND dep.deptype = 'e')";
-
 pub fn introspect<'a>(
     conn: &'a mut PgConnection,
 ) -> futures::future::BoxFuture<'a, AppResult<Vec<SchemaNode>>> {
     Box::pin(async move {
-        let cols_sql = format!(
-            "SELECT n.nspname, c.relname, \
-                    CASE c.relkind WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized' ELSE 'table' END, \
-                    a.attname, format_type(a.atttypid, a.atttypmod), \
-                    CASE WHEN a.attnotnull THEN '0' ELSE '1' END, \
-                    pg_get_expr(d.adbin, d.adrelid), \
-                    a.attnum::text \
-             FROM pg_catalog.pg_class c \
-             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
-             LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum \
-             WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND {} \
-             ORDER BY n.nspname, c.relname, a.attnum",
-            NOT_SYSTEM
-        );
-        let pk_sql = format!(
-            "SELECT n.nspname, c.relname, a.attname \
-             FROM pg_catalog.pg_index i \
-             JOIN pg_catalog.pg_class c ON c.oid = i.indrelid \
-             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) \
-             JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum \
-             WHERE i.indisprimary AND {} \
-             ORDER BY n.nspname, c.relname, k.ord",
-            NOT_SYSTEM
-        );
-        let schemas_sql = format!(
-            "SELECT n.nspname FROM pg_catalog.pg_namespace n WHERE {} ORDER BY n.nspname",
-            NOT_SYSTEM
-        );
-        // Works on PG 9.6+: indnatts exists everywhere (on 11+ it also counts INCLUDE columns).
-        // One row per index key column, in index order; expression columns use the index definition text.
-        let idx_sql = format!(
-            "SELECT n.nspname, t.relname, i.relname, \
-                    CASE WHEN x.indisunique THEN '1' ELSE '0' END, \
-                    CASE WHEN x.indisprimary THEN '1' ELSE '0' END, \
-                    COALESCE(a.attname::text, pg_get_indexdef(x.indexrelid, k.n, true)) \
-             FROM pg_catalog.pg_index x \
-             JOIN pg_catalog.pg_class t ON t.oid = x.indrelid \
-             JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid \
-             JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace \
-             CROSS JOIN LATERAL generate_series(1, x.indnatts::int) AS k(n) \
-             LEFT JOIN pg_catalog.pg_attribute a \
-               ON a.attrelid = t.oid AND a.attnum = x.indkey[k.n - 1] \
-             WHERE t.relkind IN ('r', 'p', 'm') AND {} \
-             ORDER BY n.nspname, t.relname, i.relname, k.n",
-            NOT_SYSTEM
-        );
-        let fk_sql = format!(
-            "SELECT n.nspname, t.relname, c.conname, a.attname, rn.nspname, rt.relname, ra.attname \
-             FROM pg_catalog.pg_constraint c \
-             JOIN pg_catalog.pg_class t ON t.oid = c.conrelid \
-             JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace \
-             JOIN pg_catalog.pg_class rt ON rt.oid = c.confrelid \
-             JOIN pg_catalog.pg_namespace rn ON rn.oid = rt.relnamespace \
-             CROSS JOIN LATERAL unnest(c.conkey, c.confkey) WITH ORDINALITY AS k(attnum, rattnum, ord) \
-             JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum \
-             JOIN pg_catalog.pg_attribute ra ON ra.attrelid = c.confrelid AND ra.attnum = k.rattnum \
-             WHERE c.contype = 'f' AND {} \
-             ORDER BY n.nspname, t.relname, c.conname, k.ord",
-            NOT_SYSTEM
-        );
-        let comment_sql = format!(
-            "SELECT n.nspname, c.relname, obj_description(c.oid, 'pg_class') \
-             FROM pg_catalog.pg_class c \
-             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND {} \
-               AND obj_description(c.oid, 'pg_class') IS NOT NULL",
-            NOT_SYSTEM
-        );
-        let routine_sql_11 = format!(
-            "SELECT n.nspname, p.proname, \
-                    CASE WHEN p.prokind = 'p' THEN 'procedure' ELSE 'function' END, \
-                    '(' || pg_get_function_identity_arguments(p.oid) || ')', \
-                    CASE WHEN p.prokind = 'p' THEN NULL ELSE pg_get_function_result(p.oid) END \
-             FROM pg_catalog.pg_proc p \
-             JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
-             WHERE p.prokind IN ('f', 'p') AND {} AND {} \
-             ORDER BY n.nspname, p.proname, p.oid",
-            NOT_SYSTEM,
-            NOT_EXTENSION.replace("{oid}", "p.oid")
-        );
-        let seq_sql = format!(
-            "SELECT n.nspname, c.relname \
-             FROM pg_catalog.pg_class c \
-             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE c.relkind = 'S' AND {} AND {} \
-             ORDER BY n.nspname, c.relname",
-            NOT_SYSTEM,
-            NOT_EXTENSION.replace("{oid}", "c.oid")
-        );
-
-        // pg_proc.prokind only exists from PG 11; PG 10 and older use proisagg/proiswindow and have no procedures.
-        let routine_sql_10 = format!(
-            "SELECT n.nspname, p.proname, 'function', \
-                    '(' || pg_get_function_identity_arguments(p.oid) || ')', \
-                    pg_get_function_result(p.oid) \
-             FROM pg_catalog.pg_proc p \
-             JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
-             WHERE NOT p.proisagg AND NOT p.proiswindow AND {} AND {} \
-             ORDER BY n.nspname, p.proname, p.oid",
-            NOT_SYSTEM,
-            NOT_EXTENSION.replace("{oid}", "p.oid")
-        );
-        let version_num: i64 = rows_of(conn, "SHOW server_version_num")
+        let cols_sql = catalog::pg_columns();
+        let pk_sql = catalog::pg_primary_keys();
+        let schemas_sql = catalog::pg_schemas();
+        let idx_sql = catalog::pg_indexes();
+        let fk_sql = catalog::pg_foreign_keys();
+        let comment_sql = catalog::pg_comments();
+        let seq_sql = catalog::pg_sequences();
+        let version_num: i64 = rows_of(conn, catalog::PG_SERVER_VERSION_NUM)
             .await
             .ok()
             .and_then(|rows| rows.into_iter().next())
             .and_then(|row| row.into_iter().next().flatten())
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(110_000);
-        let routine_sql = if version_num >= 110_000 {
-            routine_sql_11
-        } else {
-            routine_sql_10
-        };
+        let routine_sql = catalog::pg_routines(version_num);
 
         let cols = rows_of(conn, &cols_sql).await?;
         let pks = rows_of(conn, &pk_sql).await?;
@@ -423,14 +311,7 @@ pub fn list_databases<'a>(
     conn: &'a mut PgConnection,
 ) -> futures::future::BoxFuture<'a, AppResult<Vec<DatabaseNode>>> {
     Box::pin(async move {
-        let sql = "SELECT d.datname, \
-                          CASE WHEN d.datname = current_database() THEN '1' ELSE '0' END, \
-                          CASE WHEN has_database_privilege(d.datname, 'CONNECT') \
-                               THEN pg_database_size(d.datname) END, \
-                          shobj_description(d.oid, 'pg_database') \
-                   FROM pg_database d \
-                   WHERE NOT d.datistemplate AND d.datallowconn \
-                     AND has_database_privilege(d.datname, 'CONNECT')";
+        let sql = catalog::PG_LIST_DATABASES;
         let rows = rows_of(conn, sql).await?;
         Ok(rows
             .iter()
@@ -455,12 +336,9 @@ pub fn list_server_objects<'a>(
     conn: &'a mut PgConnection,
 ) -> futures::future::BoxFuture<'a, AppResult<Vec<ObjectGroup>>> {
     Box::pin(async move {
-        let roles_sql = "SELECT rolname, CASE WHEN rolsuper THEN '1' ELSE '0' END, \
-                                CASE WHEN rolcanlogin THEN '1' ELSE '0' END \
-                         FROM pg_roles WHERE rolname NOT LIKE 'pg\\_%' ORDER BY rolname";
+        let roles_sql = catalog::PG_ROLES;
         let roles = rows_of(conn, roles_sql).await;
-        let ts_sql = "SELECT t.spcname, pg_get_userbyid(t.spcowner) \
-                      FROM pg_tablespace t ORDER BY t.spcname";
+        let ts_sql = catalog::PG_TABLESPACES;
         let spaces = rows_of(conn, ts_sql).await;
         Ok(vec![
             make_group("Roles", roles, |r| {

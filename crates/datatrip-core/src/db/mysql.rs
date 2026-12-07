@@ -1,8 +1,8 @@
 //! MySQL / MariaDB driver (sqlx, text protocol for ad-hoc SQL).
 
 use super::{
-    first_keyword, hex_value, is_query_like, make_group, text_to_value, CatRow, CatalogExtras,
-    Connected, DbConn, RowSink, StreamEnd, TextRows,
+    catalog, first_keyword, hex_value, is_query_like, make_group, text_to_value, CatRow,
+    CatalogExtras, Connected, DbConn, RowSink, StreamEnd, TextRows,
 };
 use crate::error::AppResult;
 use crate::model::{
@@ -68,13 +68,13 @@ pub fn connect<'a>(
         let opts = options(cfg, password);
         let mut conn = MySqlConnection::connect_with(&opts).await?;
         if cfg.read_only {
-            run_simple(&mut conn, "SET SESSION TRANSACTION READ ONLY").await?;
+            run_simple(&mut conn, catalog::MYSQL_READ_ONLY_SESSION).await?;
         }
-        let server_version = scalar(&mut conn, "SELECT VERSION()")
+        let server_version = scalar(&mut conn, catalog::MYSQL_VERSION)
             .await?
             .unwrap_or_default();
-        let default_schema = scalar(&mut conn, "SELECT DATABASE()").await?;
-        let backend_id = scalar(&mut conn, "SELECT CONNECTION_ID()")
+        let default_schema = scalar(&mut conn, catalog::MYSQL_DATABASE).await?;
+        let backend_id = scalar(&mut conn, catalog::MYSQL_CONNECTION_ID)
             .await?
             .and_then(|s| s.trim().parse::<i64>().ok());
         Ok(Connected {
@@ -102,7 +102,7 @@ pub fn cancel<'a>(
     Box::pin(async move {
         let opts = options(cfg, password);
         let mut conn = MySqlConnection::connect_with(&opts).await?;
-        let sql = format!("KILL QUERY {}", backend_id);
+        let sql = super::sqlgen::mysql_kill_query_sql(backend_id);
         let res = run_simple(&mut conn, &sql).await;
         let _ = conn.close().await;
         res
@@ -276,8 +276,6 @@ pub fn exec_params<'a>(
     })
 }
 
-const SYSTEM_DBS: &str = "('information_schema', 'mysql', 'performance_schema', 'sys')";
-
 fn rows_of<'a>(
     conn: &'a mut MySqlConnection,
     sql: &'a str,
@@ -289,82 +287,19 @@ fn rows_of<'a>(
     })
 }
 
-/// Schema filter on `col`: the session's database, or every non-system database if none is selected.
-fn schema_filter(col: &str, has_db: bool) -> String {
-    if has_db {
-        format!("{} = DATABASE()", col)
-    } else {
-        format!("{} NOT IN {}", col, SYSTEM_DBS)
-    }
-}
-
 pub fn introspect<'a>(
     conn: &'a mut MySqlConnection,
 ) -> futures::future::BoxFuture<'a, AppResult<Vec<SchemaNode>>> {
     Box::pin(async move {
-        let current = scalar(conn, "SELECT DATABASE()").await?;
+        let current = scalar(conn, catalog::MYSQL_DATABASE).await?;
         let has_db = current.is_some();
         // Everything is cast to CHAR: some MySQL 8 information_schema columns are reported as binary.
-        let cols_sql = format!(
-            "SELECT CAST(c.TABLE_SCHEMA AS CHAR), CAST(c.TABLE_NAME AS CHAR), \
-                    CAST(CASE WHEN t.TABLE_TYPE = 'VIEW' THEN 'view' ELSE 'table' END AS CHAR), \
-                    CAST(c.COLUMN_NAME AS CHAR), CAST(c.COLUMN_TYPE AS CHAR), \
-                    CAST(CASE WHEN c.IS_NULLABLE = 'YES' THEN '1' ELSE '0' END AS CHAR), \
-                    CAST(c.COLUMN_DEFAULT AS CHAR), CAST(c.ORDINAL_POSITION AS CHAR) \
-             FROM information_schema.COLUMNS c \
-             JOIN information_schema.TABLES t \
-               ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME \
-             WHERE {} \
-             ORDER BY c.TABLE_SCHEMA, c.TABLE_NAME, c.ORDINAL_POSITION",
-            schema_filter("c.TABLE_SCHEMA", has_db)
-        );
-        let pk_sql = format!(
-            "SELECT CAST(TABLE_SCHEMA AS CHAR), CAST(TABLE_NAME AS CHAR), CAST(COLUMN_NAME AS CHAR) \
-             FROM information_schema.KEY_COLUMN_USAGE \
-             WHERE CONSTRAINT_NAME = 'PRIMARY' AND {} \
-             ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION",
-            schema_filter("TABLE_SCHEMA", has_db)
-        );
-        let idx_sql = format!(
-            "SELECT CAST(TABLE_SCHEMA AS CHAR), CAST(TABLE_NAME AS CHAR), CAST(INDEX_NAME AS CHAR), \
-                    CAST(CASE WHEN NON_UNIQUE = 0 THEN '1' ELSE '0' END AS CHAR), \
-                    CAST(CASE WHEN INDEX_NAME = 'PRIMARY' THEN '1' ELSE '0' END AS CHAR), \
-                    CAST(COLUMN_NAME AS CHAR) \
-             FROM information_schema.STATISTICS \
-             WHERE {} \
-             ORDER BY TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX",
-            schema_filter("TABLE_SCHEMA", has_db)
-        );
-        let fk_sql = format!(
-            "SELECT CAST(TABLE_SCHEMA AS CHAR), CAST(TABLE_NAME AS CHAR), CAST(CONSTRAINT_NAME AS CHAR), \
-                    CAST(COLUMN_NAME AS CHAR), CAST(REFERENCED_TABLE_SCHEMA AS CHAR), \
-                    CAST(REFERENCED_TABLE_NAME AS CHAR), CAST(REFERENCED_COLUMN_NAME AS CHAR) \
-             FROM information_schema.KEY_COLUMN_USAGE \
-             WHERE REFERENCED_TABLE_NAME IS NOT NULL AND {} \
-             ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION",
-            schema_filter("TABLE_SCHEMA", has_db)
-        );
-        let comment_sql = format!(
-            "SELECT CAST(TABLE_SCHEMA AS CHAR), CAST(TABLE_NAME AS CHAR), CAST(TABLE_COMMENT AS CHAR) \
-             FROM information_schema.TABLES \
-             WHERE TABLE_COMMENT <> '' AND TABLE_COMMENT <> 'VIEW' AND {}",
-            schema_filter("TABLE_SCHEMA", has_db)
-        );
-        let routine_sql = format!(
-            "SELECT CAST(r.ROUTINE_SCHEMA AS CHAR), CAST(r.ROUTINE_NAME AS CHAR), \
-                    CAST(LOWER(r.ROUTINE_TYPE) AS CHAR), \
-                    CAST(CONCAT('(', IFNULL((SELECT GROUP_CONCAT(CONCAT_WS(' ', p.PARAMETER_MODE, p.PARAMETER_NAME, p.DTD_IDENTIFIER) \
-                                                    ORDER BY p.ORDINAL_POSITION SEPARATOR ', ') \
-                                             FROM information_schema.PARAMETERS p \
-                                             WHERE p.SPECIFIC_SCHEMA = r.ROUTINE_SCHEMA \
-                                               AND p.SPECIFIC_NAME = r.SPECIFIC_NAME \
-                                               AND p.ORDINAL_POSITION > 0), ''), ')') AS CHAR), \
-                    CAST(CASE WHEN r.ROUTINE_TYPE = 'FUNCTION' THEN r.DTD_IDENTIFIER END AS CHAR) \
-             FROM information_schema.ROUTINES r \
-             WHERE {} \
-             ORDER BY r.ROUTINE_SCHEMA, r.ROUTINE_NAME",
-            schema_filter("r.ROUTINE_SCHEMA", has_db)
-        );
+        let cols_sql = catalog::mysql_columns(has_db);
+        let pk_sql = catalog::mysql_primary_keys(has_db);
+        let idx_sql = catalog::mysql_indexes(has_db);
+        let fk_sql = catalog::mysql_foreign_keys(has_db);
+        let comment_sql = catalog::mysql_comments(has_db);
+        let routine_sql = catalog::mysql_routines(has_db);
 
         let cols = rows_of(conn, &cols_sql).await?;
         let pks = rows_of(conn, &pk_sql).await?;
@@ -385,8 +320,7 @@ pub fn list_databases<'a>(
     conn: &'a mut MySqlConnection,
 ) -> futures::future::BoxFuture<'a, AppResult<Vec<DatabaseNode>>> {
     Box::pin(async move {
-        let sql = "SELECT CAST(SCHEMA_NAME AS CHAR), CAST(DATABASE() AS CHAR) \
-                   FROM information_schema.SCHEMATA";
+        let sql = catalog::MYSQL_LIST_DATABASES;
         let rows = rows_of(conn, sql).await?;
         Ok(rows
             .iter()
@@ -413,8 +347,7 @@ pub fn list_server_objects<'a>(
     conn: &'a mut MySqlConnection,
 ) -> futures::future::BoxFuture<'a, AppResult<Vec<ObjectGroup>>> {
     Box::pin(async move {
-        let sql =
-            "SELECT CAST(user AS CHAR), CAST(host AS CHAR) FROM mysql.user ORDER BY user, host";
+        let sql = catalog::MYSQL_USERS;
         let users = rows_of(conn, sql).await;
         Ok(vec![make_group("Users", users, |r| {
             Some(ObjectItem {

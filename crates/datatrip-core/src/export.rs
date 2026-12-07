@@ -368,42 +368,16 @@ pub fn json_close(any: bool, le: &str) -> String {
     }
 }
 
-fn sql_string(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
-}
-
-pub fn sql_value(v: &Value, driver: Driver) -> String {
-    match v {
-        Value::Null => "NULL".to_string(),
-        Value::Bool(b) => match (driver, b) {
-            (Driver::Mssql, true) => "1".to_string(),
-            (Driver::Mssql, false) => "0".to_string(),
-            (_, true) => "TRUE".to_string(),
-            (_, false) => "FALSE".to_string(),
-        },
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => sql_string(s),
-        other => sql_string(&other.to_string()),
-    }
-}
+pub use crate::export_sql::sql_value;
 
 pub fn sql_insert_line(row: &[Value], names: &[String], r: &Resolved, driver: Driver) -> String {
-    let vals: Vec<String> = row.iter().map(|v| sql_value(v, driver)).collect();
-    let cols = if r.include_header {
-        let q: Vec<String> = names
-            .iter()
-            .map(|n| crate::db::quote_ident(driver, n))
-            .collect();
-        format!(" ({})", q.join(", "))
-    } else {
-        String::new()
-    };
-    format!(
-        "INSERT INTO {}{} VALUES ({});{}",
-        r.table_name,
-        cols,
-        vals.join(", "),
-        r.line_ending
+    crate::export_sql::insert_line(
+        row,
+        names,
+        r.include_header,
+        &r.table_name,
+        &r.line_ending,
+        driver,
     )
 }
 

@@ -15,7 +15,7 @@ import type { GridViewState, PagingState } from "./grid";
 import { LIVE_CONSOLES, planHibernation } from "./hibernate";
 import type { HibConsole } from "./hibernate";
 import { store } from "./state";
-import { buildCompletionSchema, buildFilteredSql, connColor, countSql, detectEditContext, nextOrder, orderMarks, pagedSql, pagingFirstPageOnly, parseFilterable, qualifiedName, quoteIdent } from "./sqlutil";
+import { buildCompletionSchema, buildFilteredSql, connColor, countSql, detectEditContext, filterProblem, nextOrder, orderMarks, pagedSql, pagingFirstPageOnly, parseFilterable, qualifiedName, quoteIdent } from "./sqlutil";
 import { getSettings } from "./settings";
 import { handleActionError } from "./recovery";
 import { FED_DRIVERS, aliasSlug, defaultSchemaOf, droppedTable, fedSourcesFor, findTableRefs, hasTableDrag, isAlias, refPart, resolveSource, routeStatement, sourceRef, tableDrag, tableRef, uniqueAlias } from "./federation";
@@ -37,6 +37,8 @@ import { AiAssist } from "./aiPanel";
 import { docWithoutPending } from "./aiEditor";
 import { FileBinding } from "./sqlFiles";
 import { errorHelpButton } from "./help";
+import { isReadOnlyStatement, riskOf, txEffect } from "./runSafety";
+import { searchPathSql } from "./sqlTemplates";
 import { confirmWrites, paramBar, paramError, prepareParams, runExplain } from "./consoleOps";
 import type { ParamRun, PreparedRun } from "./consoleOps";
 import { parseRemembered } from "./params";
@@ -124,47 +126,6 @@ interface FedAttach {
 const SERVER_DRIVERS: ReadonlySet<Driver> = new Set<Driver>(["postgres", "mysql", "mssql"]);
 
 const MSSQL_PAGE_REASON = "SQL Server can't page a query that has ORDER BY without TOP — only the first page is shown";
-
-/** Strips leading comments so the statement's first keyword can be checked. */
-function headOf(sql: string): string {
-  return sql.replace(/^(?:\s+|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*/, "");
-}
-
-/** Why a statement is risky (UPDATE / DELETE without WHERE, DROP, TRUNCATE), or null. */
-function riskOf(sql: string): string | null {
-  const t = headOf(sql)
-    .replace(/'(?:[^']|'')*'/g, "''")
-    .replace(/--[^\n]*/g, " ")
-    .replace(/\/\*[\s\S]*?\*\//g, " ");
-  const kw = /^([A-Za-z]+)/.exec(t)?.[1]?.toLowerCase();
-  if (kw === "drop") return "DROP";
-  if (kw === "truncate") return "TRUNCATE";
-  if ((kw === "delete" || kw === "update") && !/\bwhere\b/i.test(t)) return `${kw.toUpperCase()} without WHERE`;
-  return null;
-}
-
-/** Text with string literals, quoted identifiers and comments blanked out (keyword checks). */
-function codeOnly(sql: string): string {
-  return sql
-    .replace(/'(?:[^']|'')*'/g, "''")
-    .replace(/"(?:[^"]|"")*"/g, '""')
-    .replace(/`(?:[^`]|``)*`/g, "``")
-    .replace(/\[[^\]]*\]/g, "[]")
-    .replace(/--[^\n]*/g, " ")
-    .replace(/\/\*[\s\S]*?\*\//g, " ");
-}
-
-/**
- * A statement that only reads, so re-running it after a reconnect is harmless: SELECT / WITH / SHOW / EXPLAIN /
- * DESCRIBE without any data-changing keyword anywhere (WITH … DELETE, EXPLAIN ANALYZE UPDATE, SELECT … INTO,
- * SELECT … FOR UPDATE are all refused).
- */
-export function isReadOnlyStatement(sql: string): boolean {
-  const t = codeOnly(headOf(sql)).trim();
-  const kw = /^([A-Za-z]+)/.exec(t)?.[1]?.toLowerCase();
-  if (!kw || !["select", "with", "show", "explain", "describe", "desc"].includes(kw)) return false;
-  return !/\b(insert|update|delete|merge|upsert|replace|into|drop|truncate|alter|create|grant|revoke|call|exec|execute|lock|set|copy|vacuum|analyze|do)\b/i.test(t.slice(kw.length));
-}
 
 /** Conservative check for "the connection is gone" errors (worth a reconnect), not SQL errors. */
 export function isConnectionLost(message: string): boolean {
@@ -639,14 +600,8 @@ export class ConsolePane implements TabPane {
 
   /** Statements typed to open / end a transaction (only blocks the idle disconnect). */
   private trackTx(sql: string): void {
-    const t = headOf(sql).toLowerCase();
-    if (this.isRedis) {
-      if (/^multi\b/.test(t)) this.typedTx = true;
-      else if (/^(?:exec|discard)\b/.test(t)) this.typedTx = false;
-      return;
-    }
-    if (/^(?:begin|start\s+transaction|savepoint|set\s+transaction)\b/.test(t)) this.typedTx = true;
-    else if (/^(?:commit|end)\b/.test(t) || (/^rollback\b/.test(t) && !/^rollback\s+(?:work\s+)?to\b/.test(t))) this.typedTx = false;
+    const fx = txEffect(sql, this.isRedis ? "redis" : this.driver);
+    if (fx) this.typedTx = fx === "open";
   }
 
   /** Doc offset where `sql` (a statement that ran) sits in the editor: the copy at / nearest the caret; -1 = gone. */
@@ -1021,7 +976,7 @@ export class ConsolePane implements TabPane {
     const e = store.conns.get(this.connId);
     if (e?.config.driver !== "postgres" || !this.schemaExplicit || !this.schema) return;
     try {
-      await api.execute(s.sessionId, `SET search_path TO ${quoteIdent("postgres", this.schema)}, public`, 1);
+      await api.execute(s.sessionId, searchPathSql(this.schema), 1);
     } catch (err) {
       toast(`Could not set the schema: ${errMsg(err)}`, "error");
     }
@@ -1201,7 +1156,7 @@ export class ConsolePane implements TabPane {
   /** Asks before UPDATE / DELETE without WHERE, DROP and TRUNCATE (Settings › Data › Confirm risky statements). */
   private async confirmRisky(stmts: string[]): Promise<boolean> {
     if (this.isLineBased || !getSettings().data.confirmRisky) return true;
-    const risky = stmts.map((s) => ({ s, why: riskOf(s) })).filter((x) => x.why !== null);
+    const risky = stmts.map((s) => ({ s, why: riskOf(s, this.driver) })).filter((x) => x.why !== null);
     if (risky.length === 0) return true;
     const first = risky[0];
     const one = first.s.trim().replace(/\s+/g, " ");
@@ -1360,7 +1315,7 @@ export class ConsolePane implements TabPane {
    */
   private async reconnectForRetry(sql: string, err: unknown): Promise<boolean> {
     if (!isDesktop() || !getSettings().data.autoReconnect || this.isLineBased || !this.autoCommit) return false;
-    if (!isConnectionLost(rawMsg(err)) || !isReadOnlyStatement(sql)) return false;
+    if (!isConnectionLost(rawMsg(err)) || !isReadOnlyStatement(sql, this.driver)) return false;
     this.setRunning(true, "Connection lost · reconnecting…");
     try {
       const r = await api.reconnectConnection(this.connId);
@@ -1682,9 +1637,9 @@ export class ConsolePane implements TabPane {
     grid.setOptions({});
     const def = this.session?.defaultSchema ?? e?.session?.defaultSchema ?? null;
     const schemas = this.schemas();
-    const det = detectEditContext(res.statement || "", res.columns, schemas, def, e?.config.readOnly === true);
+    const det = detectEditContext(res.statement || "", res.columns, schemas, def, e?.config.readOnly === true, this.driver);
     // Prefer the statement we sent when the backend echoes nothing useful.
-    const det2 = det.ctx || !e ? det : detectEditContext(this.lastSql(grid), res.columns, schemas, def, e.config.readOnly === true);
+    const det2 = det.ctx || !e ? det : detectEditContext(this.lastSql(grid), res.columns, schemas, def, e.config.readOnly === true, this.driver);
     grid.setResult(res, det2.ctx, det2.reason, maxRows);
     grid.setExportInfo(this.driver, this.exportTable(res.statement || this.lastSql(grid)));
     grid.setMeta(`${res.elapsedMs.toLocaleString()} ms${this.serverLabel() ? " · " + this.serverLabel() : ""}`);
@@ -2298,6 +2253,11 @@ export class ConsolePane implements TabPane {
       return;
     }
     const sql = buildFilteredSql(p, where, order);
+    const bad = filterProblem(sql, this.driver);
+    if (bad) {
+      toast(bad, "error");
+      return;
+    }
     this.setRunning(true, "Filtering…");
     this.bar.setBusy(true);
     try {

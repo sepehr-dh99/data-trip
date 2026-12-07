@@ -233,24 +233,14 @@ impl Store {
             .max_connections(2)
             .connect_with(opts)
             .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS history (\
-                id INTEGER PRIMARY KEY AUTOINCREMENT, \
-                connection_id TEXT NOT NULL, \
-                \"sql\" TEXT NOT NULL, \
-                executed_at TEXT NOT NULL, \
-                elapsed_ms INTEGER NOT NULL, \
-                \"rows\" INTEGER NULL, \
-                ok INTEGER NOT NULL, \
-                error TEXT NULL)",
-        )
-        .execute(&pool)
-        .await?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_history_conn ON history (connection_id, id)")
+        sqlx::query(crate::store_sql::CREATE_HISTORY)
+            .execute(&pool)
+            .await?;
+        sqlx::query(crate::store_sql::CREATE_CONNECTION_INDEX)
             .execute(&pool)
             .await?;
         // Retention pruning deletes by age.
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_history_time ON history (executed_at)")
+        sqlx::query(crate::store_sql::CREATE_TIME_INDEX)
             .execute(&pool)
             .await?;
         Ok(Store {
@@ -574,26 +564,20 @@ impl Store {
         error: Option<&str>,
     ) -> AppResult<()> {
         let executed_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        sqlx::query(
-            "INSERT INTO history (connection_id, \"sql\", executed_at, elapsed_ms, \"rows\", ok, error) \
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(connection_id.to_string())
-        .bind(sql.to_string())
-        .bind(executed_at)
-        .bind(elapsed_ms)
-        .bind(rows)
-        .bind(if ok { 1_i64 } else { 0_i64 })
-        .bind(error.map(|s| s.to_string()))
-        .execute(&self.history)
-        .await?;
-        sqlx::query(
-            "DELETE FROM history WHERE id <= \
-             (SELECT id FROM history ORDER BY id DESC LIMIT 1 OFFSET ?)",
-        )
-        .bind(HISTORY_KEEP)
-        .execute(&self.history)
-        .await?;
+        sqlx::query(crate::store_sql::INSERT)
+            .bind(connection_id.to_string())
+            .bind(sql.to_string())
+            .bind(executed_at)
+            .bind(elapsed_ms)
+            .bind(rows)
+            .bind(if ok { 1_i64 } else { 0_i64 })
+            .bind(error.map(|s| s.to_string()))
+            .execute(&self.history)
+            .await?;
+        sqlx::query(crate::store_sql::TRIM)
+            .bind(HISTORY_KEEP)
+            .execute(&self.history)
+            .await?;
         Ok(())
     }
 
@@ -608,7 +592,7 @@ impl Store {
             Some(t) => t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             None => return Ok(0),
         };
-        let res = sqlx::query("DELETE FROM history WHERE executed_at < ?")
+        let res = sqlx::query(crate::store_sql::PRUNE_OLDER_THAN)
             .bind(cutoff)
             .execute(&self.history)
             .await?;
@@ -619,13 +603,13 @@ impl Store {
     pub async fn clear_history(&self, connection_id: Option<String>) -> AppResult<u64> {
         let res = match connection_id.filter(|c| !c.is_empty()) {
             Some(c) => {
-                sqlx::query("DELETE FROM history WHERE connection_id = ?")
+                sqlx::query(crate::store_sql::CLEAR_CONNECTION)
                     .bind(c)
                     .execute(&self.history)
                     .await?
             }
             None => {
-                sqlx::query("DELETE FROM history")
+                sqlx::query(crate::store_sql::CLEAR_ALL)
                     .execute(&self.history)
                     .await?
             }
@@ -637,13 +621,13 @@ impl Store {
     pub async fn count_history(&self, connection_id: Option<String>) -> AppResult<u64> {
         let row = match connection_id.filter(|c| !c.is_empty()) {
             Some(c) => {
-                sqlx::query("SELECT COUNT(*) AS n FROM history WHERE connection_id = ?")
+                sqlx::query(crate::store_sql::COUNT_CONNECTION)
                     .bind(c)
                     .fetch_one(&self.history)
                     .await?
             }
             None => {
-                sqlx::query("SELECT COUNT(*) AS n FROM history")
+                sqlx::query(crate::store_sql::COUNT_ALL)
                     .fetch_one(&self.history)
                     .await?
             }
@@ -658,37 +642,18 @@ impl Store {
         search: Option<String>,
         limit: u32,
     ) -> AppResult<Vec<HistoryEntry>> {
-        let mut sql = String::from(
-            "SELECT id, connection_id, \"sql\", executed_at, elapsed_ms, \"rows\", ok, error \
-             FROM history WHERE 1 = 1",
-        );
         let conn_filter = connection_id.filter(|c| !c.is_empty());
         let search_filter = search
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        if conn_filter.is_some() {
-            sql.push_str(" AND connection_id = ?");
-        }
-        if search_filter.is_some() {
-            sql.push_str(" AND \"sql\" LIKE ? ESCAPE '\\'");
-        }
-        sql.push_str(" ORDER BY id DESC LIMIT ?");
-
-        let limit: i64 = if limit == 0 {
-            200
-        } else {
-            i64::from(limit.min(5000))
-        };
+        let sql = crate::store_sql::list_sql(conn_filter.is_some(), search_filter.is_some());
+        let limit = crate::store_sql::list_limit(limit);
         let mut q = sqlx::query::<sqlx::Sqlite>(&sql);
         if let Some(c) = conn_filter {
             q = q.bind(c);
         }
         if let Some(s) = search_filter {
-            let escaped = s
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_");
-            q = q.bind(format!("%{}%", escaped));
+            q = q.bind(crate::store_sql::like_pattern(&s));
         }
         q = q.bind(limit);
         let rows = q.fetch_all(&self.history).await?;

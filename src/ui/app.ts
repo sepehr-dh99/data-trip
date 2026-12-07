@@ -28,7 +28,7 @@ import type { PaletteItem } from "./palette";
 import { pickCrossSources } from "./crossSource";
 import { FED_DRIVERS } from "./federation";
 import { closeMenu } from "./menu";
-import { qualifiedName } from "./sqlutil";
+import { openTableSql } from "./sqlTemplates";
 import { openVaultProfilesDialog } from "./vaultDialog";
 import { openSshProfilesDialog } from "./sshDialog";
 import { Navigator } from "./navigator";
@@ -1393,14 +1393,13 @@ export class App {
             if (++n > 5000) break;
             const id = e.config.id;
             const consoleDb = db === e.defaultDb ? null : db;
-            const q = qualifiedName(e.config.driver, s.name, tb.name);
             const path = [db, s.name].filter((x, i, a) => x && (i === 0 || x !== a[0])).join(".");
             out.push({
               group: "Tables",
               label: tb.name,
               icon: tb.kind === "view" ? "view" : tb.kind === "materialized" ? "matview" : "table",
               detail: `${path} · ${e.config.name}`,
-              run: () => void this.openConsole(id, { sql: `SELECT * FROM ${q} `, run: true, title: tb.name, table: tb.name, database: consoleDb, schema: s.name }),
+              run: () => void this.openConsole(id, { sql: openTableSql(e.config.driver, s.name, tb.name), run: true, title: tb.name, table: tb.name, database: consoleDb, schema: s.name }),
             });
           }
         }

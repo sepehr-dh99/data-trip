@@ -167,19 +167,37 @@ export function qname(d: Dialect, schema: string | null, name: string): string {
   return schema && d !== "sqlite" ? `${ident(d, schema)}.${ident(d, name)}` : schema && d === "sqlite" && schema !== "main" ? `${ident(d, schema)}.${ident(d, name)}` : ident(d, name);
 }
 
-/** A string literal. */
-export function lit(s: string): string {
-  return "'" + s.replace(/'/g, "''") + "'";
+/**
+ * A string literal for DDL text (comments). MySQL also doubles backslashes: in its default mode a backslash escapes
+ * the next character (`'C:\'` would not end), and with NO_BACKSLASH_ESCAPES `\\` is two characters — never a way
+ * out of the literal in either mode.
+ */
+export function lit(s: string, d: Dialect = "postgres"): string {
+  return "'" + (d === "mysql" ? s.replace(/\\/g, "\\\\") : s).replace(/'/g, "''") + "'";
 }
 
 function nlit(s: string): string {
   return "N'" + s.replace(/'/g, "''") + "'";
 }
 
-/** "a, b DESC, lower(c)" → quoted names where they are plain names. */
-export function colList(d: Dialect, cols: string): string {
+/** sp_rename's @objname: each part [bracketed] so names with dots or brackets name the right object. */
+function msObj(...parts: string[]): string {
+  return nlit(parts.map((p) => "[" + p.replace(/]/g, "]]") + "]").join("."));
+}
+
+/**
+ * "a, b DESC, lower(c)" → quoted names where they are plain names. `known`: the table's column names — an item that is
+ * exactly one of them (optionally + ASC / DESC) is quoted even when it has spaces / brackets / quotes (index columns
+ * loaded from the catalog are raw names); anything else is an expression kept as typed.
+ */
+export function colList(d: Dialect, cols: string, known: readonly string[] = []): string {
   return splitCols(cols)
-    .map((c) => (/^[^\s()"`[\]]+$/.test(c) ? ident(d, c) : c))
+    .map((c) => {
+      if (known.includes(c)) return ident(d, c);
+      const dir = /^(.*?)\s+(ASC|DESC)$/i.exec(c);
+      if (dir && known.includes(dir[1])) return `${ident(d, dir[1])} ${dir[2]}`;
+      return /^[^\s()"`[\]]+$/.test(c) ? ident(d, c) : c;
+    })
     .join(", ");
 }
 
@@ -259,25 +277,25 @@ function colDef(d: Dialect, c: DCol, withComment: boolean, inlinePk = false): st
   if (c.auto && d === "mysql") s += " AUTO_INCREMENT";
   const dv = dialectDefault(d, c.def);
   if (dv !== "") s += ` DEFAULT ${dv}`;
-  if (withComment && d === "mysql" && c.cmt.trim()) s += ` COMMENT ${lit(c.cmt.trim())}`;
+  if (withComment && d === "mysql" && c.cmt.trim()) s += ` COMMENT ${lit(c.cmt.trim(), d)}`;
   return s;
 }
 
-function fkDef(d: Dialect, f: DFk): string {
-  let s = `CONSTRAINT ${ident(d, f.name)} FOREIGN KEY (${colList(d, f.cols)}) REFERENCES ${refName(d, f.ref)} (${colList(d, f.refCols)})`;
+function fkDef(d: Dialect, f: DFk, known: readonly string[]): string {
+  let s = `CONSTRAINT ${ident(d, f.name)} FOREIGN KEY (${colList(d, f.cols, known)}) REFERENCES ${refName(d, f.ref)} (${colList(d, f.refCols)})`;
   const od = f.onDelete.trim().toUpperCase();
   if (od && od !== "NO ACTION") s += ` ON DELETE ${od}`;
   return s;
 }
 
-function msComment(schema: string, table: string, col: string | null, value: string, op: "add" | "update" | "drop"): string {
+function msComment(schema: string, table: string, col: string, value: string, op: "add" | "update" | "drop"): string {
   const proc = op === "add" ? "sp_addextendedproperty" : op === "update" ? "sp_updateextendedproperty" : "sp_dropextendedproperty";
   const val = op === "drop" ? "" : `, @value = ${nlit(value)}`;
-  return `EXEC ${proc} @name = N'MS_Description'${val}, @level0type = N'SCHEMA', @level0name = ${nlit(schema)}, @level1type = N'TABLE', @level1name = ${nlit(table)}${col !== null ? `, @level2type = N'COLUMN', @level2name = ${nlit(col)}` : ""};`;
+  return `EXEC ${proc} @name = N'MS_Description'${val}, @level0type = N'SCHEMA', @level0name = ${nlit(schema)}, @level1type = N'TABLE', @level1name = ${nlit(table)}, @level2type = N'COLUMN', @level2name = ${nlit(col)};`;
 }
 
-function createIndex(d: Dialect, table: string, x: DIdx): string {
-  return `CREATE ${x.uniq ? "UNIQUE " : ""}INDEX ${ident(d, x.name)} ON ${table} (${colList(d, x.cols)});`;
+function createIndex(d: Dialect, table: string, x: DIdx, known: readonly string[]): string {
+  return `CREATE ${x.uniq ? "UNIQUE " : ""}INDEX ${ident(d, x.name)} ON ${table} (${colList(d, x.cols, known)});`;
 }
 
 function dropIndex(d: Dialect, schema: string | null, table: string, name: string): string {
@@ -290,14 +308,15 @@ function dropIndex(d: Dialect, schema: string | null, table: string, name: strin
 function createSql(d: Dialect, s: DesignState): Stmt[] {
   const T = qname(d, s.schema, s.name);
   const live = s.cols.filter((c) => !c.deleted);
+  const names = live.map((c) => c.name);
   const pk = live.filter((c) => c.pk);
   const out: Stmt[] = [];
   const inlinePk = d === "sqlite" && pk.length === 1 && pk[0].auto === true && /^integer$/i.test(pk[0].type.trim());
   const body = live.map((c) => "    " + colDef(d, c, true, inlinePk && c === pk[0]));
   if (pk.length && !inlinePk) body.push(`    ${d === "mssql" ? `CONSTRAINT ${ident(d, "PK_" + s.name)} ` : ""}PRIMARY KEY (${pk.map((c) => ident(d, c.name)).join(", ")})`);
-  for (const f of s.fks.filter((f) => !f.deleted)) body.push("    " + fkDef(d, f));
+  for (const f of s.fks.filter((f) => !f.deleted)) body.push("    " + fkDef(d, f, names));
   out.push({ sql: `CREATE TABLE ${T} (\n${body.join(",\n")}\n);` });
-  for (const x of s.idx.filter((x) => !x.deleted && !x.prim)) out.push({ sql: createIndex(d, T, x) });
+  for (const x of s.idx.filter((x) => !x.deleted && !x.prim)) out.push({ sql: createIndex(d, T, x, names) });
   for (const c of live) {
     if (!c.cmt.trim()) continue;
     if (d === "postgres") out.push({ sql: `COMMENT ON COLUMN ${T}.${ident(d, c.name)} IS ${lit(c.cmt.trim())};` });
@@ -315,6 +334,8 @@ export function designSql(d: Dialect, cur: DesignState, orig: DesignOrig | null)
   const T = qname(d, schema, orig.name);
   const A = `ALTER TABLE ${T} `;
   const om = new Map(orig.cols.map((c) => [c.k, c]));
+  // column names an index / foreign key may list: the new ones (indexes are created after renames)
+  const names = [...cur.cols.map((c) => c.name), ...orig.cols.map((c) => c.name)];
   const msSchema = schema ?? "dbo";
   const dfName = (col: string): string => `DF_${cur.name}_${col}`;
   let rebuild = false;
@@ -381,7 +402,7 @@ export function designSql(d: Dialect, cur: DesignState, orig: DesignOrig | null)
       return;
     }
     if (ren) {
-      if (d === "mssql") out.push({ sql: `EXEC sp_rename ${nlit(`${msSchema}.${orig.name}.${o.name}`)}, ${nlit(c.name)}, N'COLUMN';` });
+      if (d === "mssql") out.push({ sql: `EXEC sp_rename ${msObj(msSchema, orig.name, o.name)}, ${nlit(c.name)}, N'COLUMN';` });
       else out.push({ sql: `${A}RENAME COLUMN ${ident(d, o.name)} TO ${ident(d, c.name)};` });
     }
     const n = ident(d, c.name);
@@ -453,17 +474,17 @@ export function designSql(d: Dialect, cur: DesignState, orig: DesignOrig | null)
     const o = orig.idx.find((y) => y.k === x.k);
     if (x.deleted || x.prim) continue;
     if (!o) {
-      out.push({ sql: createIndex(d, T, x) });
+      out.push({ sql: createIndex(d, T, x, names) });
       continue;
     }
     if (o.prim) continue;
     const changed = o.cols !== x.cols || o.uniq !== x.uniq;
-    if (changed) out.push({ sql: createIndex(d, T, x) });
+    if (changed) out.push({ sql: createIndex(d, T, x, names) });
     else if (o.name !== x.name) {
       if (d === "postgres") out.push({ sql: `ALTER INDEX ${qname(d, schema, o.name)} RENAME TO ${ident(d, x.name)};` });
       else if (d === "mysql") out.push({ sql: `${A}RENAME INDEX ${ident(d, o.name)} TO ${ident(d, x.name)};` });
-      else if (d === "mssql") out.push({ sql: `EXEC sp_rename ${nlit(`${msSchema}.${orig.name}.${o.name}`)}, ${nlit(x.name)}, N'INDEX';` });
-      else out.push({ sql: dropIndex(d, schema, T, o.name) }, { sql: createIndex(d, T, x) });
+      else if (d === "mssql") out.push({ sql: `EXEC sp_rename ${msObj(msSchema, orig.name, o.name)}, ${nlit(x.name)}, N'INDEX';` });
+      else out.push({ sql: dropIndex(d, schema, T, o.name) }, { sql: createIndex(d, T, x, names) });
     }
   }
 
@@ -471,12 +492,12 @@ export function designSql(d: Dialect, cur: DesignState, orig: DesignOrig | null)
   for (const f of cur.fks) {
     if (f.deleted || orig.fks.some((x) => x.k === f.k)) continue;
     if (d === "sqlite") rebuild = true;
-    else out.push({ sql: `${A}ADD ${fkDef(d, f)};` });
+    else out.push({ sql: `${A}ADD ${fkDef(d, f, names)};` });
   }
 
   // Table rename last (everything above uses the old name).
   if (cur.name !== orig.name && cur.name.trim()) {
-    if (d === "mssql") out.push({ sql: `EXEC sp_rename ${nlit(`${msSchema}.${orig.name}`)}, ${nlit(cur.name)};` });
+    if (d === "mssql") out.push({ sql: `EXEC sp_rename ${msObj(msSchema, orig.name)}, ${nlit(cur.name)};` });
     else if (d === "mysql") out.push({ sql: `RENAME TABLE ${T} TO ${qname(d, schema, cur.name)};` });
     else out.push({ sql: `${A}RENAME TO ${ident(d, cur.name)};` });
   }
@@ -494,13 +515,17 @@ function sqliteRebuild(cur: DesignState, orig: DesignOrig): Stmt[] {
   const name = cur.name.trim() || orig.name;
   const tmp = `${name}_new`;
   const om = new Map(orig.cols.map((c) => [c.k, c]));
-  const live = cur.cols.filter((c) => !c.deleted);
+  // A column of the table that the design doesn't list at all is kept as it was: only a column the user removed
+  // (deleted: true) is left out of the copy.
+  const listed = new Set(cur.cols.map((c) => c.k));
+  const live = [...cur.cols.filter((c) => !c.deleted), ...orig.cols.filter((c) => !listed.has(c.k))];
   const keep = live.filter((c) => om.has(c.k));
+  const names = live.map((c) => c.name);
   const pk = live.filter((c) => c.pk);
   const inlinePk = pk.length === 1 && orig.autoIncrement === true && /^integer$/i.test(pk[0].type.trim());
   const body = live.map((c) => "    " + colDef(d, c, false, inlinePk && c === pk[0]));
   if (pk.length && !inlinePk) body.push(`    PRIMARY KEY (${pk.map((c) => ident(d, c.name)).join(", ")})`);
-  for (const f of cur.fks.filter((f) => !f.deleted)) body.push("    " + fkDef(d, f));
+  for (const f of cur.fks.filter((f) => !f.deleted)) body.push("    " + fkDef(d, f, names));
   const out: Stmt[] = [
     { sql: "-- SQLite can't change a column's type, NOT NULL, default, key or order in place:\n-- DataTrip rebuilds the table (copy → drop → rename). Foreign key checks are paused meanwhile.", note: true },
     { sql: "PRAGMA foreign_keys = OFF;" },
@@ -511,9 +536,36 @@ function sqliteRebuild(cur: DesignState, orig: DesignOrig): Stmt[] {
     { sql: `DROP TABLE ${qname(d, orig.schema, orig.name)};` },
     { sql: `ALTER TABLE ${qname(d, cur.schema, tmp)} RENAME TO ${ident(d, name)};` },
   ];
-  for (const x of cur.idx.filter((x) => !x.deleted && !x.prim)) out.push({ sql: createIndex(d, qname(d, cur.schema, name), x) });
+  for (const x of cur.idx.filter((x) => !x.deleted && !x.prim)) out.push({ sql: createIndex(d, qname(d, cur.schema, name), x, names) });
   out.push({ sql: "PRAGMA foreign_keys = ON;" });
   return out;
+}
+
+const BEGIN: Record<Dialect, string> = { postgres: "BEGIN", mysql: "START TRANSACTION", sqlite: "BEGIN", mssql: "BEGIN TRANSACTION" };
+const COMMIT: Record<Dialect, string> = { postgres: "COMMIT", mysql: "COMMIT", sqlite: "COMMIT", mssql: "COMMIT TRANSACTION" };
+const ROLLBACK: Record<Dialect, string> = { postgres: "ROLLBACK", mysql: "ROLLBACK", sqlite: "ROLLBACK", mssql: "ROLLBACK TRANSACTION" };
+
+/** How Apply runs the design's statements on a fresh session. */
+export interface ApplyPlan {
+  /** Before the transaction (SQLite PRAGMA foreign_keys = OFF has no effect inside one). */
+  pre: string[];
+  /** Opens the transaction; null for MySQL (each DDL statement commits on its own). */
+  begin: string | null;
+  main: string[];
+  commit: string | null;
+  /** Sent when a statement fails inside the transaction. */
+  rollback: string | null;
+  /** After the commit (SQLite PRAGMA foreign_keys = ON). */
+  post: string[];
+}
+
+/** The order Apply runs the statements in: pre, BEGIN, main…, COMMIT (ROLLBACK on the first error), post. */
+export function applyPlan(d: Dialect, stmts: string[]): ApplyPlan {
+  const pre = stmts.filter((s) => d === "sqlite" && /^PRAGMA foreign_keys\s*=\s*OFF/i.test(s));
+  const post = stmts.filter((s) => d === "sqlite" && /^PRAGMA foreign_keys\s*=\s*ON/i.test(s));
+  const main = stmts.filter((s) => !pre.includes(s) && !post.includes(s));
+  const tx = transactionalDdl(d);
+  return { pre, begin: tx ? BEGIN[d] : null, main, commit: tx ? COMMIT[d] : null, rollback: tx ? ROLLBACK[d] : null, post };
 }
 
 /** Whether the dialect runs DDL inside a transaction (MySQL commits each DDL statement). */

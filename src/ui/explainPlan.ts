@@ -2,8 +2,13 @@
 // EXPLAIN ANALYZE text, SQLite EXPLAIN QUERY PLAN rows and SQL Server showplan XML into one tree. Pure (no DOM), node
 // tests: node scripts/test-ops.mjs.
 import type { Driver } from "../types";
+import { indexDdl, mssqlMissingIndexDdl } from "./explainSql";
+import type { PlanFormat } from "./explainSql";
 
-export type PlanFormat = "pg-json" | "mysql-json" | "mysql-tree" | "sqlite" | "mssql-xml";
+// The request helpers live in explainSql.ts (the SQL that runs); re-exported for existing callers.
+export { MSSQL_SHOWPLAN_MARKER, analyzeSupported, explainRequest, explainSteps, mysqlHasAnalyze } from "./explainSql";
+export type { ExplainRequest, ExplainSteps, PlanFormat } from "./explainSql";
+
 
 export interface PlanNode {
   /** Preorder index. */
@@ -63,60 +68,6 @@ export interface Plan {
   hint: PlanHint | null;
   /** The text shown by "Raw". */
   raw: string;
-}
-
-export interface ExplainRequest {
-  /** Statements run before / after the explain (SQL Server SHOWPLAN on / off). */
-  pre: string[];
-  sql: string;
-  post: string[];
-  format: PlanFormat;
-  /** ANALYZE actually applied (false where the dialect has none). */
-  analyze: boolean;
-}
-
-/** MySQL 8.0.18+ (not MariaDB) has EXPLAIN ANALYZE. */
-export function mysqlHasAnalyze(serverVersion: string): boolean {
-  if (/maria/i.test(serverVersion)) return false;
-  const m = /^(\d+)\.(\d+)\.(\d+)/.exec(serverVersion.trim());
-  if (!m) return false;
-  const v = [Number(m[1]), Number(m[2]), Number(m[3])];
-  return v[0] > 8 || (v[0] === 8 && (v[1] > 0 || v[2] >= 18));
-}
-
-/** Whether the dialect / server can run EXPLAIN ANALYZE (SQL Server: the actual plan via SET STATISTICS XML). */
-export function analyzeSupported(driver: Driver, serverVersion: string): boolean {
-  return driver === "postgres" || driver === "mssql" || (driver === "mysql" && mysqlHasAnalyze(serverVersion));
-}
-
-/**
- * Put in front of a SQL Server statement run under SET SHOWPLAN_XML / SET STATISTICS XML: the backend
- * (`db/mssql.rs`) then returns only the showplan result sets (one row each) instead of the statement's own results.
- */
-export const MSSQL_SHOWPLAN_MARKER = "/*datatrip:showplan*/";
-
-/** The explain statement(s) for `sql` (one statement, no trailing `;`). */
-export function explainRequest(driver: Driver, sql: string, opts: { analyze: boolean; buffers: boolean; serverVersion: string }): ExplainRequest | null {
-  const body = sql.trim().replace(/;\s*$/, "");
-  if (!body) return null;
-  if (driver === "postgres") {
-    const o = ["FORMAT JSON"];
-    if (opts.analyze) o.push("ANALYZE");
-    if (opts.analyze && opts.buffers) o.push("BUFFERS");
-    return { pre: [], sql: `EXPLAIN (${o.join(", ")}) ${body}`, post: [], format: "pg-json", analyze: opts.analyze };
-  }
-  if (driver === "mysql") {
-    if (opts.analyze && mysqlHasAnalyze(opts.serverVersion)) return { pre: [], sql: `EXPLAIN ANALYZE ${body}`, post: [], format: "mysql-tree", analyze: true };
-    return { pre: [], sql: `EXPLAIN FORMAT=JSON ${body}`, post: [], format: "mysql-json", analyze: false };
-  }
-  if (driver === "sqlite") return { pre: [], sql: `EXPLAIN QUERY PLAN ${body}`, post: [], format: "sqlite", analyze: false };
-  if (driver === "mssql") {
-    // ANALYZE: the statement runs with STATISTICS XML (actual rows / time per operator); else the estimated plan
-    const sql = `${MSSQL_SHOWPLAN_MARKER} ${body}`;
-    if (opts.analyze) return { pre: ["SET STATISTICS XML ON"], sql, post: ["SET STATISTICS XML OFF"], format: "mssql-xml", analyze: true };
-    return { pre: ["SET SHOWPLAN_XML ON"], sql, post: ["SET SHOWPLAN_XML OFF"], format: "mssql-xml", analyze: false };
-  }
-  return null;
 }
 
 // ---------------------------------------------------------------- shared
@@ -543,7 +494,7 @@ function attrs(tag: string): Record<string, string> {
   return out;
 }
 
-const unbracket = (s: string | undefined): string | null => (s ? s.replace(/^\[|\]$/g, "") : null);
+const unbracket = (s: string | undefined): string | null => (s ? (/^\[[\s\S]*\]$/.test(s) ? s.slice(1, -1).replace(/\]\]/g, "]") : s) : null);
 
 interface MssqlRuntime {
   threads: number;
@@ -726,9 +677,7 @@ export function parseMssqlXml(xml: string, sql = "", analyze = false): Plan {
   const plan = finish("mssql-xml", actual, roots, xml, actual ? planningMs : null, actual ? executionMs : null, sql, "mssql");
   if (missing.length && missing[0].cols.length) {
     const mi = missing[0];
-    const tbl = (mi.schema ? `[${mi.schema}].` : "") + `[${mi.table}]`;
-    const name = `IX_${mi.table}_${mi.cols.join("_")}`.replace(/[^\w]/g, "_").slice(0, 120);
-    const ddl = `CREATE INDEX [${name}] ON ${tbl} (${mi.cols.map((c) => `[${c}]`).join(", ")})${mi.include.length ? ` INCLUDE (${mi.include.map((c) => `[${c}]`).join(", ")})` : ""};`;
+    const ddl = mssqlMissingIndexDdl(mi.schema, mi.table, mi.cols, mi.include);
     plan.hint = { text: `SQL Server suggests a missing index on ${mi.table} (${mi.cols.join(", ")}).`, createIndex: ddl };
   }
   return plan;
@@ -771,13 +720,6 @@ function whereColumnFor(sql: string, relation: string): string | null {
 
 const big = (n: number): string => (n >= 1_000_000 ? (n / 1_000_000).toFixed(1).replace(/\.0$/, "") + "M" : n >= 10_000 ? Math.round(n / 1000) + "k" : String(Math.round(n)));
 
-function quoteFor(driver: Driver, name: string): string {
-  if (/^[a-z_][a-z0-9_]*$/.test(name)) return name;
-  if (driver === "mysql") return "`" + name.replace(/`/g, "``") + "`";
-  if (driver === "mssql") return "[" + name.replace(/]/g, "]]") + "]";
-  return '"' + name.replace(/"/g, '""') + '"';
-}
-
 /** The hint line for obvious cases: a full scan that dominates the plan and filters on a column → suggest an index. */
 export function planHint(plan: Plan, sql: string, driver: Driver): PlanHint | null {
   const cands = plan.nodes
@@ -794,9 +736,7 @@ export function planHint(plan: Plan, sql: string, driver: Driver): PlanHint | nu
   const col = (n.filter ? filterColumn(n.filter) : null) ?? whereColumnFor(sql, n.relation as string);
   if (!col) return null;
   const rel = n.relation as string;
-  const table = n.schema && driver !== "sqlite" ? `${quoteFor(driver, n.schema)}.${quoteFor(driver, rel)}` : quoteFor(driver, rel);
-  const idxName = `idx_${rel}_${col}`.replace(/[^\w]/g, "_").slice(0, 60);
-  const ddl = `CREATE INDEX ${quoteFor(driver, idxName)} ON ${table} (${quoteFor(driver, col)});`;
+  const ddl = indexDdl(driver, n.schema, rel, col);
   const what = plan.format === "pg-json" ? "Seq Scan" : "Full scan";
   let text: string;
   if (n.removed !== null && n.actRows !== null && n.removed > 0) {

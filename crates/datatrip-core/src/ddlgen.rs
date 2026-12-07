@@ -867,212 +867,116 @@ pub fn finish_statement(s: &str) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// `COMMENT ON FUNCTION | PROCEDURE name(args) IS '…';` after a PostgreSQL routine.
+pub fn pg_routine_comment(word: &str, qname: &str, args: &str, comment: &str) -> String {
+    format!(
+        "\nCOMMENT ON {} {}({}) IS {};\n",
+        word,
+        qname,
+        args,
+        sql_string(comment)
+    )
+}
 
-    const ALL: DdlOpts = DdlOpts {
-        indexes: true,
-        comments: true,
-        qualified: true,
-    };
+/// A foreign table's DDL: the table DDL as `CREATE FOREIGN TABLE`, without server and options.
+pub fn pg_foreign_table(table_ddl: &str) -> String {
+    format!(
+        "-- Foreign table: the server and options are not shown\n{}",
+        table_ddl.replacen("CREATE TABLE", "CREATE FOREIGN TABLE", 1)
+    )
+}
 
-    #[test]
-    fn idents() {
-        assert_eq!(pg_ident("orders"), "orders");
-        assert_eq!(pg_ident("Orders"), "\"Orders\"");
-        assert_eq!(pg_ident("user"), "\"user\"");
-        assert_eq!(pg_ident("a\"b"), "\"a\"\"b\"");
-        assert_eq!(ms_ident("a]b"), "[a]]b]");
-        assert_eq!(sql_string("it's"), "'it''s'");
-    }
+/// A MySQL routine body has its own semicolons: shown with a DELIMITER, as a client would run it.
+pub fn mysql_routine_ddl(body: &str) -> String {
+    format!("DELIMITER ;;\n{}\n;;\nDELIMITER ;\n", body.trim_end())
+}
 
-    #[test]
-    fn pg_table() {
-        let cols = vec![
-            PgColumn {
-                name: "id".into(),
-                type_name: "bigint".into(),
-                not_null: true,
-                identity: Some('a'),
-                ..Default::default()
-            },
-            PgColumn {
-                name: "status".into(),
-                type_name: "text".into(),
-                not_null: true,
-                default: Some("'pending'::text".into()),
-                comment: Some("It's the state".into()),
-                ..Default::default()
-            },
-            PgColumn {
-                name: "paid_at".into(),
-                type_name: "timestamp with time zone".into(),
-                ..Default::default()
-            },
-        ];
-        let cons = vec![PgConstraint {
-            name: "orders_pkey".into(),
-            def: "PRIMARY KEY (id)".into(),
-        }];
-        let idx = vec![
-            "CREATE INDEX orders_status_idx ON public.orders USING btree (status)".to_string(),
-        ];
-        let t = PgTable {
-            schema: "public",
-            name: "orders",
-            unlogged: false,
-            partition_by: None,
-            columns: &cols,
-            constraints: &cons,
-            indexes: &idx,
-            comment: Some("One row per checkout".into()),
-        };
-        let s = pg_table_ddl(&t, ALL);
-        assert!(
-            s.starts_with("CREATE TABLE public.orders (\n    id      bigint"),
-            "{}",
-            s
-        );
-        assert!(s.contains("GENERATED ALWAYS AS IDENTITY,\n"));
-        assert!(s.contains("NOT NULL DEFAULT 'pending'::text,\n"));
-        assert!(s.contains("    CONSTRAINT orders_pkey PRIMARY KEY (id)\n);\n"));
-        assert!(s.contains("CREATE INDEX orders_status_idx ON public.orders USING btree (status);"));
-        assert!(s.contains("COMMENT ON COLUMN public.orders.status IS 'It''s the state';"));
-        let s2 = pg_table_ddl(
-            &t,
-            DdlOpts {
-                indexes: false,
-                comments: false,
-                qualified: false,
-            },
-        );
-        assert!(s2.starts_with("CREATE TABLE orders ("));
-        assert!(!s2.contains("INDEX") && !s2.contains("COMMENT"));
-        assert_eq!(
-            pg_unqualify_index(
-                "CREATE UNIQUE INDEX x ON public.orders USING btree (a)",
-                "public"
-            ),
-            "CREATE UNIQUE INDEX x ON orders USING btree (a)"
-        );
-        assert_eq!(
-            pg_unqualify_routine(
-                "CREATE OR REPLACE FUNCTION public.f(a integer)\n RETURNS int",
-                "public"
-            ),
-            "CREATE OR REPLACE FUNCTION f(a integer)\n RETURNS int"
-        );
-    }
-
-    #[test]
-    fn pg_view_and_sequence() {
-        let v = pg_view_ddl("public", "v", false, " SELECT 1;", Some("x"), ALL);
-        assert_eq!(
-            v,
-            "CREATE OR REPLACE VIEW public.v AS\nSELECT 1;\n\nCOMMENT ON VIEW public.v IS 'x';\n"
-        );
-        let s = PgSequence {
-            type_name: "bigint".into(),
-            start: "1".into(),
-            increment: "1".into(),
-            min: "1".into(),
-            max: "9223372036854775807".into(),
-            cache: "1".into(),
-            cycle: false,
-            owned_by: Some("public.orders.id".into()),
-        };
-        let d = pg_sequence_ddl("public", "orders_id_seq", &s, None, ALL);
-        assert!(d.starts_with("CREATE SEQUENCE public.orders_id_seq\n    START WITH 1"));
-        assert!(d.contains("OWNED BY public.orders.id;"));
-    }
-
-    #[test]
-    fn ms_table() {
-        assert_eq!(ms_type("nvarchar", 510, 0, 0), "nvarchar(255)");
-        assert_eq!(ms_type("varbinary", -1, 0, 0), "varbinary(max)");
-        assert_eq!(ms_type("decimal", 9, 12, 2), "decimal(12,2)");
-        assert_eq!(ms_type("datetime2", 8, 27, 7), "datetime2");
-        assert_eq!(ms_type("int", 4, 10, 0), "int");
-        let cols = vec![
-            MsColumn {
-                name: "id".into(),
-                type_text: "bigint".into(),
-                identity: Some(("1".into(), "1".into())),
-                ..Default::default()
-            },
-            MsColumn {
-                name: "name".into(),
-                type_text: "nvarchar(255)".into(),
-                nullable: true,
-                default_name: Some("DF_t_name".into()),
-                default_def: Some("(N'x')".into()),
-                comment: Some("Name".into()),
-                ..Default::default()
-            },
-        ];
-        let keys = vec![MsKey {
-            name: "PK_t".into(),
-            kind: "PK".into(),
-            type_desc: "CLUSTERED".into(),
-            cols: vec![("id".into(), false)],
-        }];
-        let fks = vec![MsFk {
-            name: "FK_t_o".into(),
-            cols: vec!["id".into()],
-            ref_schema: "dbo".into(),
-            ref_table: "o".into(),
-            ref_cols: vec!["id".into()],
-            on_delete: "CASCADE".into(),
-            on_update: "NO_ACTION".into(),
-        }];
-        let idx = vec![MsIndex {
-            name: "IX_t_name".into(),
-            unique: false,
-            type_desc: "NONCLUSTERED".into(),
-            keys: vec![("name".into(), true)],
-            included: vec!["id".into()],
-            filter: Some("([name] IS NOT NULL)".into()),
-        }];
-        let checks = vec![("CK_t".to_string(), "([id]>(0))".to_string())];
-        let t = MsTable {
-            schema: "dbo",
-            name: "t",
-            columns: &cols,
-            keys: &keys,
-            fks: &fks,
-            checks: &checks,
-            indexes: &idx,
-            comment: None,
-        };
-        let s = ms_table_ddl(&t, ALL);
-        assert!(
-            s.contains("    [id]   bigint IDENTITY(1,1) NOT NULL,\n"),
-            "{}",
-            s
-        );
-        assert!(s.contains("[name] nvarchar(255) NULL CONSTRAINT [DF_t_name] DEFAULT (N'x'),"));
-        assert!(s.contains("CONSTRAINT [PK_t] PRIMARY KEY CLUSTERED ([id] ASC),"));
-        assert!(s.contains("REFERENCES [dbo].[o] ([id]) ON DELETE CASCADE,"));
-        assert!(s.contains("CONSTRAINT [CK_t] CHECK ([id]>(0))\n);"));
-        assert!(s.contains("CREATE NONCLUSTERED INDEX [IX_t_name] ON [dbo].[t] ([name] DESC) INCLUDE ([id]) WHERE ([name] IS NOT NULL);"));
-        assert!(s.contains("N'COLUMN', N'name';"));
-    }
-
-    #[test]
-    fn mysql_post() {
-        let s = "CREATE TABLE `t` (\n  `id` int NOT NULL COMMENT 'the ''id''',\n  `a` varchar(3) DEFAULT ' COMMENT ''x''',\n  PRIMARY KEY (`id`),\n  UNIQUE KEY `u` (`a`),\n  KEY `k` (`a`)\n) ENGINE=InnoDB COMMENT='tbl'";
-        let c = strip_mysql_comments(s);
-        assert!(c.contains("`id` int NOT NULL,"));
-        assert!(c.contains("DEFAULT ' COMMENT ''x''',"));
-        assert!(c.ends_with(") ENGINE=InnoDB"));
-        let i = strip_mysql_indexes(s);
-        assert!(i.contains("UNIQUE KEY `u` (`a`)\n) ENGINE"), "{}", i);
-        assert!(!i.contains("KEY `k`"));
-        assert_eq!(
-            mysql_qualify("CREATE TABLE `t` (", "TABLE", "t", "shop"),
-            "CREATE TABLE `shop`.`t` ("
-        );
-        assert_eq!(finish_statement("SELECT 1\n\n"), "SELECT 1;\n");
+/// One column of a MySQL index from information_schema.STATISTICS: a column (with its prefix length) or
+/// an expression (MySQL 8.0.13+).
+pub fn mysql_index_column(
+    column: Option<&str>,
+    sub_part: Option<&str>,
+    expression: Option<&str>,
+) -> String {
+    match (column, expression) {
+        (Some(c), _) => match sub_part {
+            Some(n) if !n.is_empty() => format!("`{}`({})", c.replace('`', "``"), n),
+            _ => format!("`{}`", c.replace('`', "``")),
+        },
+        (None, Some(e)) => format!("({})", e),
+        (None, None) => "?".into(),
     }
 }
+
+/// CREATE INDEX (or ALTER TABLE … ADD PRIMARY KEY) of a MySQL index; `non_unique` and `index_type` as
+/// information_schema.STATISTICS reports them.
+pub fn mysql_index_ddl(
+    table_q: &str,
+    name: &str,
+    non_unique: &str,
+    index_type: &str,
+    cols: &[String],
+) -> String {
+    if name == "PRIMARY" {
+        return format!(
+            "ALTER TABLE {} ADD PRIMARY KEY ({});\n",
+            table_q,
+            cols.join(", ")
+        );
+    }
+    let itype = index_type.to_uppercase();
+    let prefix = if non_unique == "0" {
+        "UNIQUE "
+    } else if itype == "FULLTEXT" {
+        "FULLTEXT "
+    } else if itype == "SPATIAL" {
+        "SPATIAL "
+    } else {
+        ""
+    };
+    format!(
+        "CREATE {}INDEX `{}` ON {} ({});\n",
+        prefix,
+        name.replace('`', "``"),
+        table_q,
+        cols.join(", ")
+    )
+}
+
+/// `ALTER TABLE … ADD CONSTRAINT … PRIMARY KEY | UNIQUE …` for the index behind a SQL Server key.
+pub fn ms_key_constraint_ddl(table_q: &str, ix: &MsIndex, primary: bool) -> String {
+    let cols: Vec<String> = ix
+        .keys
+        .iter()
+        .map(|(c, desc)| format!("{} {}", ms_ident(c), if *desc { "DESC" } else { "ASC" }))
+        .collect();
+    format!(
+        "ALTER TABLE {} ADD CONSTRAINT {} {} {} ({});\n",
+        table_q,
+        ms_ident(&ix.name),
+        if primary { "PRIMARY KEY" } else { "UNIQUE" },
+        ix.type_desc,
+        cols.join(", ")
+    )
+}
+
+/// The MS_Description of a SQL Server view / procedure / function, after its definition.
+/// `object_type`: sys.objects type ("V", "P", else a function).
+pub fn ms_object_comment(object_type: &str, comment: &str, schema: &str, name: &str) -> String {
+    let kind = match object_type {
+        "V" => "VIEW",
+        "P" => "PROCEDURE",
+        _ => "FUNCTION",
+    };
+    format!(
+        "GO\nEXEC sp_addextendedproperty N'MS_Description', {}, N'SCHEMA', {}, N'{}', {};\n",
+        ms_string(comment),
+        ms_string(schema),
+        kind,
+        ms_string(name)
+    )
+}
+
+#[cfg(test)]
+#[path = "ddlgen_tests.rs"]
+mod tests;

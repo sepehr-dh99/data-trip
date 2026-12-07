@@ -3,7 +3,7 @@
 // ⌘/Ctrl+↵ opens a new console there.
 import { api } from "../api";
 
-import type { RedisKey, RoutineNode, SchemaNode, TableNode } from "../types";
+import type { RedisKey, SchemaNode, TableNode } from "../types";
 import type { ConsolePane } from "./console";
 import type { TabPane } from "./tabs";
 import { dbLabel, redisDbMeta, redisSession, searchKeys, ttlShort, typeInfo } from "./redis";
@@ -18,7 +18,8 @@ import { DRIVER_ABBR, dataBadge, hasIcon, svgMarkup } from "./icons";
 import { topItems } from "./layout";
 import type { ConnEntry } from "./state";
 import { store } from "./state";
-import { connColor, qualifiedName } from "./sqlutil";
+import { connColor } from "./sqlutil";
+import { openTableSql, routineFallback, routineSkeleton, sequenceSql } from "./sqlTemplates";
 import { toast } from "./toast";
 
 const IS_MAC = /Mac/.test(navigator.userAgent);
@@ -65,20 +66,6 @@ const KAFKA_GOTO: [string, string] = ["Go to topic or consumer group", "Search t
 const dbNav = (name: string): string => `db ${name}`;
 
 const OBJ_ICON: Record<ObjKind, string> = { table: "table", view: "view", materialized: "matview", function: "func", procedure: "proc", sequence: "seq" };
-
-function routineSkeleton(driver: string, schema: string, r: RoutineNode): string {
-  const q = qualifiedName(driver as "postgres", schema, r.name);
-  const args = r.arguments ? `/* ${r.arguments} */` : "";
-  if (driver === "mssql") return r.kind === "procedure" ? `EXEC ${q} ${args}` : `SELECT ${q}(${args})`;
-  return r.kind === "procedure" ? `CALL ${q}(${args});` : `SELECT ${q}(${args});`;
-}
-
-function sequenceSql(driver: string, schema: string, name: string): string {
-  const q = qualifiedName(driver as "postgres", schema, name);
-  if (driver === "postgres") return `SELECT nextval('${q.replace(/'/g, "''")}');`;
-  if (driver === "mssql") return `SELECT NEXT VALUE FOR ${q};`;
-  return `SELECT * FROM ${q};`;
-}
 
 export class Navigator {
   readonly el: HTMLElement;
@@ -706,7 +693,7 @@ export class Navigator {
     const consoleDb = pane ? pane.database : null;
     const cp = pane && pane.kind === "console" ? (pane as ConsolePane) : null;
     if (kind === "table" || kind === "view" || kind === "materialized") {
-      const sql = `SELECT * FROM ${qualifiedName(driver, s.name, name)} `;
+      const sql = openTableSql(driver, s.name, name);
       if (newConsole || !cp) this.host.openConsole(id, { sql, run: true, title: name, table: name, database: consoleDb, schema: s.name });
       else {
         // Keep the user's work: add the query as a new statement instead of replacing the text.
@@ -720,7 +707,7 @@ export class Navigator {
     if (kind === "sequence") sql = sequenceSql(driver, s.name, name);
     else {
       const r = s.routines.find((x) => x.name === name && x.kind === kind);
-      sql = r ? routineSkeleton(driver, s.name, r) : `${kind === "procedure" ? "CALL" : "SELECT"} ${qualifiedName(driver, s.name, name)}()`;
+      sql = r ? routineSkeleton(driver, s.name, r) : routineFallback(driver, s.name, name, kind);
     }
     if (newConsole || !cp) this.host.openConsole(id, { sql, title: name, database: consoleDb, schema: s.name });
     else cp.insertStatement(sql);

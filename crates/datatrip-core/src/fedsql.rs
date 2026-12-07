@@ -191,24 +191,7 @@ fn name_of(t: &Tok) -> Option<Name> {
     }
 }
 
-/// Quotes an arbitrary string as an identifier of the dialect.
-pub fn quote_raw(d: Dialect, s: &str) -> String {
-    match d {
-        Dialect::Mysql => format!("`{}`", s.replace('`', "``")),
-        Dialect::Mssql => format!("[{}]", s.replace(']', "]]")),
-        Dialect::Postgres | Dialect::Sqlite => format!("\"{}\"", s.replace('"', "\"\"")),
-    }
-}
-
-/// Quotes a name for a source, keeping its meaning: PostgreSQL folds unquoted names to lower
-/// case; in the other dialects quoting does not change case sensitivity.
-pub fn quote_name(d: Dialect, n: &Name) -> String {
-    if !n.quoted && d == Dialect::Postgres {
-        quote_raw(d, &n.text.to_lowercase())
-    } else {
-        quote_raw(d, &n.text)
-    }
-}
+pub use crate::fed_sql::{quote_name, quote_raw};
 
 /// Words that are never column names when they appear bare.
 const KEYWORDS: &[&str] = &[
@@ -1079,27 +1062,9 @@ pub fn plan(sql: &str, sources: &[SourceDef], classify: &Classify<'_>) -> Result
     let mut planned: Vec<PlannedTable> = Vec::new();
     for (ti, d) in tables.iter().enumerate() {
         let dialect = sources[d.source].dialect;
-        let select_list = if projection_ok && !ambiguous[ti] && !star[ti] && !cols[ti].is_empty() {
-            cols[ti]
-                .iter()
-                .map(|c| quote_name(dialect, c))
-                .collect::<Vec<_>>()
-                .join(", ")
-        } else {
-            "*".to_string()
-        };
-        let mut from = String::new();
-        if let Some(s) = &d.schema {
-            from.push_str(&quote_name(dialect, s));
-            from.push('.');
-        }
-        from.push_str(&quote_name(dialect, &d.table));
-        let mut pull = format!("SELECT {} FROM {}", select_list, from);
-        if !filters[ti].is_empty() {
-            let w: Vec<String> = filters[ti].iter().map(|f| format!("({})", f)).collect();
-            pull.push_str(" WHERE ");
-            pull.push_str(&w.join(" AND "));
-        }
+        let columns = (projection_ok && !ambiguous[ti] && !star[ti]).then_some(cols[ti].as_slice());
+        let pull =
+            crate::fed_sql::pull_sql(dialect, columns, d.schema.as_ref(), &d.table, &filters[ti]);
         planned.push(PlannedTable {
             source: d.source,
             alias: d.alias.clone(),
@@ -1474,6 +1439,34 @@ mod tests {
             table(&p, "my.orders").pull_sql,
             "SELECT `uid` FROM `orders`"
         );
+    }
+
+    #[test]
+    fn pushdown_refuses_everything_that_is_not_a_plain_comparison() {
+        let p = plan(
+            "SELECT u.id FROM pg.users u WHERE u.a - 1 = 0 AND u.b = -2 AND u.c + 1 = 2 \
+             AND u.d = pg.users.e AND u.f.g = 1 AND u.h = 'x\\y' AND u.k <> 3 AND u.m = $1 \
+             AND u.n >= 4",
+            &srcs(),
+        )
+        .expect("plan");
+        let pull = &table(&p, "pg.users").pull_sql;
+        assert!(
+            // `- 1` before a number reads as a (harmless) arithmetic / negative literal.
+            pull.ends_with(
+                "WHERE (\"a\" - 1 = 0) AND (\"b\" = -2) AND (\"k\" <> 3) AND (\"n\" >= 4)"
+            ),
+            "{}",
+            pull
+        );
+        // Conjuncts over two aliases or none at all stay in memory.
+        let p = plan(
+            "SELECT u.id FROM pg.users u JOIN my.orders o ON o.uid = u.id WHERE u.id = o.uid AND 1 = 1",
+            &srcs(),
+        )
+        .expect("plan");
+        assert!(!table(&p, "pg.users").pull_sql.contains("WHERE"));
+        assert!(!table(&p, "my.orders").pull_sql.contains("WHERE"));
     }
 
     #[test]

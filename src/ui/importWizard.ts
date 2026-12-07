@@ -16,6 +16,7 @@ import { humanSize } from "./format";
 import { isProdConnection } from "./ai";
 import type { Dialect } from "./designerSql";
 import { TYPE_LISTS, columnNameFor, createTableForImport, qname, typeForKind } from "./designerSql";
+import { importPlanSql } from "./sqlTemplates";
 import type { DbTarget } from "./dataTools";
 import { consoleDb, dataHost, findTable } from "./dataTools";
 
@@ -600,26 +601,8 @@ class ImportWizard {
   }
 
   private planSql(req: ImportRequest): string {
-    const d = this.d;
-    const T = qname(d, req.target.schema, req.target.table);
-    const cols = req.mapping.map((m) => qname(d, null, m.column)).join(", ");
     const rows = this.preview ? (this.preview.totalRows ?? this.preview.estimatedRows) : 0;
-    const batches = Math.max(1, Math.ceil(rows / Math.max(1, this.batch)));
-    const ph = d === "postgres" ? "$1, $2, …" : d === "mssql" ? "@P1, @P2, …" : "?, ?, …";
-    const lines: string[] = [];
-    for (const c of req.target.createSql) lines.push(c);
-    if (req.options.truncate) lines.push(d === "sqlite" ? `DELETE FROM ${T};` : `TRUNCATE TABLE ${T};`);
-    const keys = req.keyColumns.map((k) => qname(d, null, k)).join(", ");
-    const head = req.options.onConflict === "skip" && d === "mysql" ? "INSERT IGNORE INTO" : d === "mssql" && req.options.onConflict === "update" ? "MERGE INTO" : "INSERT INTO";
-    let s = `${head} ${T} (${cols})\nVALUES (${ph}), …   -- ~${fmtN(rows)} rows in ${fmtN(batches)} batch${batches === 1 ? "" : "es"}`;
-    if (req.options.onConflict === "skip") s += d === "postgres" || d === "sqlite" ? `\nON CONFLICT DO NOTHING` : d === "mssql" ? `\n-- rows whose key (${keys}) exists are skipped (WHERE NOT EXISTS)` : "";
-    if (req.options.onConflict === "update") s += d === "postgres" || d === "sqlite" ? `\nON CONFLICT (${keys}) DO UPDATE SET …` : d === "mysql" ? "\nON DUPLICATE KEY UPDATE …" : `\n-- MERGE … ON (${keys}) WHEN MATCHED THEN UPDATE … WHEN NOT MATCHED THEN INSERT …`;
-    lines.push(s + ";");
-    if (req.options.transaction === "single") {
-      lines.unshift("BEGIN;");
-      lines.push("COMMIT;   -- or ROLLBACK if any row fails");
-    }
-    return lines.join("\n");
+    return importPlanSql(this.d, req, rows, this.batch);
   }
 
   private renderOptions(): void {

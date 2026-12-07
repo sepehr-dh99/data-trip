@@ -148,7 +148,8 @@ test("SQL UPDATE: SET the selected non-key columns WHERE key = the row's key", (
   // the key is taken from the row even when the key column is not selected
   assert.equal(X.extract("update", sel([0], [3])), "UPDATE public.orders SET total = 184.50 WHERE id = 1040;");
   assert.equal(X.extract("update", COL), "-- Select at least one column besides the key (id) to build UPDATE statements.");
-  // composite key with a NULL part
+  // composite key with a NULL part: `b IS NULL` could match several rows (SQLite allows NULL in a primary key), so
+  // the row is left out (docs/sql-safety-ts.md)
   const input = {
     columns: [{ name: "v", typeName: "text", source: "v" }],
     rows: [["x"]],
@@ -156,7 +157,7 @@ test("SQL UPDATE: SET the selected non-key columns WHERE key = the row's key", (
     table: "db.t",
     key: { columns: [{ name: "a", typeName: "int", source: "a" }, { name: "b", typeName: "text", source: "b" }], rows: [[1, null]] },
   };
-  assert.equal(X.extract("update", input), "UPDATE db.t SET v = 'x' WHERE a = 1 AND b IS NULL;");
+  assert.equal(X.extract("update", input), "-- Row 1 left out: no value for its key (a, b).");
 });
 
 test("SQL UPDATE without a key: unavailable with a reason", () => {

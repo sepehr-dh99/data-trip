@@ -1,8 +1,8 @@
 //! SQLite driver (sqlx). Values are typed, so cells are decoded by their runtime storage class.
 
 use super::{
-    first_keyword, float_value, hex_value, int_value, is_query_like, CatRow, CatalogExtras,
-    Connected, DbConn, RowSink, StreamEnd, TextRows,
+    catalog, first_keyword, float_value, hex_value, int_value, is_query_like, CatRow,
+    CatalogExtras, Connected, DbConn, RowSink, StreamEnd, TextRows,
 };
 use crate::error::{AppError, AppResult};
 use crate::model::{ColumnMeta, ConnectionConfig, DatabaseNode, SchemaNode};
@@ -52,12 +52,8 @@ pub fn set_process_memory_limit(bytes: u64) {
 pub async fn snapshot(source: &std::path::Path, destination: &str) -> AppResult<()> {
     let options = SqliteConnectOptions::new().filename(source).read_only(true);
     let mut connection = SqliteConnection::connect_with(&options).await?;
-    run_simple(
-        &mut connection,
-        "PRAGMA trusted_schema = OFF; PRAGMA temp_store = MEMORY;",
-    )
-    .await?;
-    sqlx::query("VACUUM INTO ?")
+    run_simple(&mut connection, catalog::SQLITE_HARDEN).await?;
+    sqlx::query(catalog::SQLITE_VACUUM_INTO)
         .bind(destination)
         .execute(&mut connection)
         .await?;
@@ -97,9 +93,9 @@ fn connect_file(
             isolate(&mut conn, cfg.read_only, max_bytes).await?;
         }
         if cfg.read_only && !hosted {
-            run_simple(&mut conn, "PRAGMA query_only = ON").await?;
+            run_simple(&mut conn, catalog::SQLITE_QUERY_ONLY).await?;
         }
-        let server_version = scalar(&mut conn, "select sqlite_version()")
+        let server_version = scalar(&mut conn, catalog::SQLITE_VERSION)
             .await?
             .unwrap_or_default();
         Ok(Connected {
@@ -134,24 +130,16 @@ pub async fn isolate(
     max_bytes: u64,
 ) -> AppResult<()> {
     use libsqlite3_sys::*;
+    run_simple(conn, catalog::SQLITE_HARDEN).await?;
+    let main_page = page_size(conn, catalog::SQLITE_PAGE_SIZE).await?;
+    let temp_page = page_size(conn, catalog::SQLITE_TEMP_PAGE_SIZE).await?;
     run_simple(
         conn,
-        "PRAGMA trusted_schema = OFF; PRAGMA temp_store = MEMORY;",
-    )
-    .await?;
-    let main_page = page_size(conn, "PRAGMA page_size").await?;
-    let temp_page = page_size(conn, "PRAGMA temp.page_size").await?;
-    run_simple(
-        conn,
-        &format!(
-            "PRAGMA max_page_count = {}; PRAGMA temp.max_page_count = {}",
-            (max_bytes / main_page).max(1),
-            (HOSTED_TEMP_BYTES / temp_page).max(1)
-        ),
+        &catalog::sqlite_page_limits(max_bytes / main_page, HOSTED_TEMP_BYTES / temp_page),
     )
     .await?;
     if read_only {
-        run_simple(conn, "PRAGMA query_only = ON").await?;
+        run_simple(conn, catalog::SQLITE_QUERY_ONLY).await?;
     }
     let mut handle = conn.lock_handle().await?;
     let raw = handle.as_raw_handle().as_ptr();
@@ -347,41 +335,23 @@ unsafe extern "C" fn authorize(
     _database: *const std::ffi::c_char,
     _trigger: *const std::ffi::c_char,
 ) -> std::ffi::c_int {
+    use crate::sqlguard::{sqlite_authorize, SqliteAction};
     use libsqlite3_sys::*;
     // SQLite guarantees null or NUL-terminated strings for the callback lifetime.
     let arg = |ptr: *const std::ffi::c_char| {
         (!ptr.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(ptr).to_bytes() })
     };
-    let allowed = match action {
-        SQLITE_ATTACH | SQLITE_DETACH | SQLITE_CREATE_VTABLE | SQLITE_DROP_VTABLE => false,
-        SQLITE_FUNCTION => !arg(second).is_some_and(|func| {
-            func.eq_ignore_ascii_case(b"load_extension")
-                || func.eq_ignore_ascii_case(b"readfile")
-                || func.eq_ignore_ascii_case(b"writefile")
-        }),
-        SQLITE_PRAGMA => arg(first).is_some_and(|pragma| {
-            [
-                b"table_info".as_slice(),
-                b"table_xinfo",
-                b"index_list",
-                b"index_info",
-                b"index_xinfo",
-                b"foreign_key_list",
-                b"integrity_check",
-                b"quick_check",
-                b"foreign_key_check",
-                b"database_list",
-                b"schema_version",
-                b"table_list",
-            ]
-            .iter()
-            .any(|name| {
-                pragma.eq_ignore_ascii_case(name)
-                    && (!pragma.eq_ignore_ascii_case(b"schema_version") || second.is_null())
-            }) || (marker.is_null() && pragma.eq_ignore_ascii_case(b"foreign_keys"))
-        }),
-        _ => true,
+    let act = match action {
+        SQLITE_ATTACH => SqliteAction::Attach,
+        SQLITE_DETACH => SqliteAction::Detach,
+        SQLITE_CREATE_VTABLE => SqliteAction::CreateVtable,
+        SQLITE_DROP_VTABLE => SqliteAction::DropVtable,
+        SQLITE_FUNCTION => SqliteAction::Function,
+        SQLITE_PRAGMA => SqliteAction::Pragma,
+        _ => SqliteAction::Other,
     };
+    // `marker` is non-null for read-only connections (see `isolate`).
+    let allowed = sqlite_authorize(act, arg(first), arg(second), !marker.is_null());
     if allowed {
         SQLITE_OK
     } else {
@@ -552,15 +522,7 @@ pub fn stream<'a>(
         }
 
         // sqlite3_changes() is stale after a SELECT, so only trust it for DML.
-        let rows_affected = if sent_cols {
-            None
-        } else if matches!(kw.as_str(), "INSERT" | "UPDATE" | "DELETE" | "REPLACE") {
-            Some(affected)
-        } else if is_query_like(&kw) {
-            None
-        } else {
-            Some(0)
-        };
+        let rows_affected = super::sqlgen::sqlite_rows_affected(&kw, sent_cols, affected);
         Ok(StreamEnd {
             rows_affected,
             stopped_early: stopped,
@@ -602,10 +564,7 @@ pub fn introspect<'a>(
 ) -> futures::future::BoxFuture<'a, AppResult<Vec<SchemaNode>>> {
     Box::pin(async move {
         // One query: every table/view joined with its PRAGMA table_info rows.
-        let sql = "SELECT m.name, m.type, p.name, p.type, p.\"notnull\", p.dflt_value, p.pk \
-                   FROM sqlite_master m, pragma_table_info(m.name) p \
-                   WHERE m.type IN ('table', 'view') AND m.name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
-                   ORDER BY m.name, p.cid";
+        let sql = catalog::SQLITE_COLUMNS;
         let mut sink = TextRows::new();
         stream(conn, sql, &mut sink).await?;
 
@@ -645,15 +604,8 @@ pub fn introspect<'a>(
             .map(|(t, _, c)| vec![Some("main".to_string()), Some(t), Some(c)])
             .collect();
 
-        let idx_sql = "SELECT m.name, il.name, CAST(il.\"unique\" AS TEXT), \
-                              CASE WHEN il.origin = 'pk' THEN '1' ELSE '0' END, ii.name \
-                       FROM sqlite_master m, pragma_index_list(m.name) il, pragma_index_info(il.name) ii \
-                       WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
-                       ORDER BY m.name, il.name, ii.seqno";
-        let fk_sql = "SELECT m.name, fk.id, fk.\"from\", fk.\"table\", fk.\"to\" \
-                      FROM sqlite_master m, pragma_foreign_key_list(m.name) fk \
-                      WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
-                      ORDER BY m.name, fk.id, fk.seq";
+        let idx_sql = catalog::SQLITE_INDEXES;
+        let fk_sql = catalog::SQLITE_FOREIGN_KEYS;
         // Reshape into the shared row formats.
         let mut indexes: Vec<CatRow> = Vec::new();
         let mut idx = TextRows::new();
@@ -716,7 +668,7 @@ pub fn list_databases<'a>(
         }];
         // Attached databases (best effort); "main" and "temp" are skipped.
         let mut sink = TextRows::new();
-        if stream(conn, "PRAGMA database_list", &mut sink)
+        if stream(conn, catalog::SQLITE_DATABASE_LIST, &mut sink)
             .await
             .is_ok()
         {

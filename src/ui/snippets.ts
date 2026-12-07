@@ -112,8 +112,7 @@ export function abbrBefore(lineText: string, col: number): { word: string; from:
   // inside a string literal or after a line comment on this line
   const head = before.slice(0, from);
   if ((head.match(/'/g) ?? []).length % 2 === 1 || head.includes("--")) return null;
-  // `x.sel` is a qualified name, not an abbreviation
-  if (head.endsWith(".")) return null;
+  // (`x.sel` is a qualified name, not an abbreviation: the pattern needs a space / ( / , / ; before the word)
   return { word: m[1], from };
 }
 

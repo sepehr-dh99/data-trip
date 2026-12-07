@@ -175,74 +175,16 @@ fn has_no_transactions(d: Driver) -> bool {
     matches!(d, Driver::Redis | Driver::Kafka)
 }
 
-fn hosted_read_only_statement(sql: &str) -> bool {
-    use crate::fedsql::{tokenize, Kind};
-    let tokens = tokenize(sql);
-    if tokens.iter().any(|t| {
-        t.kind == Kind::Comment
-            && (t.text.starts_with("/*!") || t.text.to_ascii_lowercase().starts_with("/*m!"))
-    }) {
-        return false;
+/// Dialect of the read-only statement guard (`sqlguard`).
+fn guard_dialect(d: Driver) -> Option<crate::sqlguard::GuardDialect> {
+    use crate::sqlguard::GuardDialect;
+    match d {
+        Driver::Postgres => Some(GuardDialect::Postgres),
+        Driver::Mysql => Some(GuardDialect::Mysql),
+        Driver::Mssql => Some(GuardDialect::Mssql),
+        Driver::Sqlite => Some(GuardDialect::Sqlite),
+        Driver::Redis | Driver::Kafka => None,
     }
-    let mut meaningful: Vec<_> = tokens
-        .iter()
-        .filter(|t| !matches!(t.kind, Kind::Ws | Kind::Comment))
-        .collect();
-    if meaningful.last().is_some_and(|t| t.text == ";") {
-        meaningful.pop();
-    }
-    let mut words = meaningful
-        .iter()
-        .filter(|t| t.kind == Kind::Ident)
-        .map(|t| t.text.to_ascii_uppercase());
-    let Some(first) = words.next() else {
-        return false;
-    };
-    if !meaningful
-        .first()
-        .is_some_and(|first| first.kind == Kind::Ident)
-        || meaningful.iter().any(|t| t.text == ";")
-    {
-        return false;
-    }
-    let allowed = match first.as_str() {
-        "SELECT" | "WITH" | "SHOW" | "EXPLAIN" | "DESCRIBE" | "DESC" => true,
-        "BEGIN" | "START" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" => true,
-        "SET" => matches!(
-            words.next().as_deref(),
-            Some("SEARCH_PATH" | "SHOWPLAN_XML" | "STATISTICS")
-        ),
-        _ => false,
-    };
-    allowed
-        && !words.any(|word| {
-            matches!(
-                word.as_str(),
-                "INSERT"
-                    | "UPDATE"
-                    | "DELETE"
-                    | "MERGE"
-                    | "INTO"
-                    | "REPLACE"
-                    | "CREATE"
-                    | "ALTER"
-                    | "DROP"
-                    | "TRUNCATE"
-                    | "EXEC"
-                    | "EXECUTE"
-                    | "CALL"
-                    | "COPY"
-                    | "GRANT"
-                    | "REVOKE"
-                    | "WRITE"
-                    | "SET"
-                    | "SET_CONFIG"
-                    | "NEXTVAL"
-                    | "SETVAL"
-                    | "PG_CANCEL_BACKEND"
-                    | "PG_TERMINATE_BACKEND"
-            )
-        })
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -406,13 +348,16 @@ impl Session {
         job: Job,
     ) -> futures::future::BoxFuture<'a, AppResult<JobOut>> {
         Box::pin(async move {
-            if self.creds.is_hosted()
-                && self.config.read_only
-                && matches!(
-                    self.config.driver,
-                    Driver::Postgres | Driver::Mysql | Driver::Mssql
+            // Read-only sessions: hosted PostgreSQL / MySQL (on top of the server's read-only session) and
+            // every SQL Server session (which has no read-only setting) only run statements that read.
+            let guard = guard_dialect(self.config.driver).filter(|d| {
+                crate::sqlguard::statement_guard_applies(
+                    self.creds.is_hosted(),
+                    self.config.read_only,
+                    *d,
                 )
-            {
+            });
+            if let Some(dialect) = guard {
                 let sql = match &job {
                     Job::Execute { sql, .. }
                     | Job::Export { sql, .. }
@@ -420,7 +365,7 @@ impl Session {
                     | Job::Simple(sql) => Some(sql.as_str()),
                     _ => None,
                 };
-                if sql.is_some_and(|sql| !hosted_read_only_statement(sql)) {
+                if sql.is_some_and(|sql| !crate::sqlguard::read_only_statement(dialect, sql)) {
                     return Err(AppError::new(
                         "This connection is read-only; this statement is not allowed",
                     ));

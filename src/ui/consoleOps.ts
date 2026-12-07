@@ -185,8 +185,8 @@ export interface ExplainRun {
 }
 
 /**
- * Runs the explain of one statement on the console's session. ANALYZE of a write asks first and runs inside BEGIN …
- * ROLLBACK (SAVEPOINT … ROLLBACK TO in a manual transaction). null = cancelled by the user.
+ * Runs the explain of one statement on the console's session. Every ANALYZE runs inside BEGIN … ROLLBACK (SAVEPOINT …
+ * ROLLBACK TO in a manual transaction; explainSteps); ANALYZE of a write asks first. null = cancelled by the user.
  */
 export async function runExplain(
   sid: string,
@@ -196,12 +196,10 @@ export async function runExplain(
 ): Promise<ExplainRun | null> {
   const c = classifyStatement(sql, driver);
   // Loaded on first use: the plan parsers aren't needed until someone explains a statement.
-  const { explainRequest, parsePlan } = await import("./explainPlan");
-  const req = explainRequest(driver, sql, o);
-  if (!req) throw new Error("Nothing to explain");
-  if (c.ddl) throw new Error(`EXPLAIN can't show a plan for ${c.kind} statements`);
-  const wrapTx = req.analyze && c.write;
-  if (wrapTx && !o.askedWrite) {
+  const { explainSteps, parsePlan } = await import("./explainPlan");
+  const steps = explainSteps(driver, sql, c, o);
+  const req = steps.req;
+  if (steps.ask && !o.askedWrite) {
     const ok = await confirmDialog(
       `Explain ANALYZE this ${c.kind}?`,
       `ANALYZE runs the statement to measure it${driver === "mssql" ? " (SET STATISTICS XML)" : ""}. DataTrip runs it inside ${o.manualTx ? "a savepoint" : driver === "mssql" ? "BEGIN TRANSACTION" : "BEGIN"} … ROLLBACK, so its changes are undone — but triggers still fire, ${driver === "mssql" ? "identity values advance" : "sequences advance"} and locks are taken while it runs.`,
@@ -210,12 +208,8 @@ export async function runExplain(
     );
     if (!ok) return null;
   }
-  // SQL Server (v0.17 actual plan): BEGIN TRANSACTION … ROLLBACK TRANSACTION, savepoints via SAVE TRANSACTION
-  const ms = driver === "mssql";
-  const begin = o.manualTx ? (ms ? "SAVE TRANSACTION dt_explain" : "SAVEPOINT dt_explain") : driver === "mysql" ? "START TRANSACTION" : ms ? "BEGIN TRANSACTION" : "BEGIN";
-  const end = o.manualTx ? (ms ? "ROLLBACK TRANSACTION dt_explain" : "ROLLBACK TO SAVEPOINT dt_explain") : ms ? "ROLLBACK TRANSACTION" : "ROLLBACK";
   let res: QueryResult;
-  if (wrapTx) await api.execute(sid, begin, 1, false);
+  if (steps.begin) await api.execute(sid, steps.begin, 1, false);
   try {
     for (const p of req.pre) await api.execute(sid, p, 1, false);
     try {
@@ -224,12 +218,16 @@ export async function runExplain(
       for (const p of req.post) await api.execute(sid, p, 1, false).catch(() => undefined);
     }
   } finally {
-    if (wrapTx) {
-      await api.execute(sid, end, 1, false).catch(() => undefined);
-      if (o.manualTx && !ms) await api.execute(sid, "RELEASE SAVEPOINT dt_explain", 1, false).catch(() => undefined);
+    // The rollback must not fail silently: the statement's changes would stay in the open transaction.
+    for (const [i, e] of steps.end.entries()) {
+      try {
+        await api.execute(sid, e, 1, false);
+      } catch (err) {
+        if (i === 0) throw new Error(`Could not roll back the explained statement (${err instanceof Error ? err.message : String(err)}). Roll back the session's transaction before going on.`);
+      }
     }
   }
   const rows = req.format === "mysql-tree" ? res.rows.map((r) => [r[0]]) : res.rows;
   const plan = parsePlan(req.format, rows as unknown[][], req.analyze, sql);
-  return { plan, write: wrapTx, kind: c.kind || "SELECT" };
+  return { plan, write: steps.ask, kind: c.kind || "SELECT" };
 }

@@ -9,6 +9,7 @@ import { showMenu } from "./menu";
 import type { ConnEntry } from "./state";
 import { store } from "./state";
 import { qualifiedName } from "./sqlutil";
+import { openTableSql } from "./sqlTemplates";
 import { toast } from "./toast";
 import { humanSize } from "./format";
 import type { Density } from "./prefs";
@@ -710,7 +711,7 @@ export class Explorer {
     const consoleDb = db === e.defaultDb ? null : db;
     const openData = (): void => {
       pushRecent(id, { db, schema: s.name, name: t.name, kind: t.kind });
-      this.host.openConsole(id, { sql: `SELECT * FROM ${q} `, run: true, title: t.name, table: t.name, database: consoleDb, schema: s.name });
+      this.host.openConsole(id, { sql: openTableSql(e.config.driver, s.name, t.name), run: true, title: t.name, table: t.name, database: consoleDb, schema: s.name });
     };
     const colsKey = `${key}:cols`;
     const fkLabel = (fk: ForeignKeyNode): string => `→ ${fk.refSchema && fk.refSchema !== s.name ? fk.refSchema + "." : ""}${fk.refTable}(${fk.refColumns.join(", ")})`;

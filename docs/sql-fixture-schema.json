@@ -1,0 +1,733 @@
+{
+ "version": 1,
+ "description": "DataTrip's standard SQL fixture schema. The Rust harness (crates/datatrip-core/tests/common/mod.rs) creates these tables and rows in a fresh schema / database per test case; TS-generated fixtures (target/sql-fixtures/*.jsonl, fixture \"standard\") run against it. See docs/sql-safety.md.",
+ "dialects": [
+  "postgres",
+  "mysql",
+  "mariadb",
+  "mssql",
+  "sqlite"
+ ],
+ "kinds": {
+  "int": "whole number (JSON number)",
+  "decimal": "exact decimal (JSON string, written as a numeric literal)",
+  "float": "double precision (JSON number)",
+  "bool": "boolean (TRUE/FALSE on PostgreSQL, 1/0 elsewhere)",
+  "text": "string literal",
+  "date": "string 'YYYY-MM-DD'",
+  "timestamp": "string 'YYYY-MM-DD HH:MM:SS' (no time zone)",
+  "time": "string 'HH:MM:SS'",
+  "binary": "hex string without 0x (bytea / varbinary / BLOB)",
+  "json": "JSON text as a string",
+  "uuid": "string"
+ },
+ "tables": [
+  {
+   "name": "users",
+   "primaryKey": [
+    "id"
+   ],
+   "columns": [
+    {
+     "name": "id",
+     "kind": "int",
+     "nullable": false,
+     "types": {
+      "postgres": "integer",
+      "mysql": "int",
+      "mariadb": "int",
+      "mssql": "int",
+      "sqlite": "INTEGER"
+     }
+    },
+    {
+     "name": "name",
+     "kind": "text",
+     "nullable": false,
+     "types": {
+      "postgres": "varchar(100)",
+      "mysql": "varchar(100)",
+      "mariadb": "varchar(100)",
+      "mssql": "nvarchar(100)",
+      "sqlite": "VARCHAR(100)"
+     }
+    },
+    {
+     "name": "email",
+     "kind": "text",
+     "nullable": true,
+     "types": {
+      "postgres": "varchar(200)",
+      "mysql": "varchar(200)",
+      "mariadb": "varchar(200)",
+      "mssql": "nvarchar(200)",
+      "sqlite": "VARCHAR(200)"
+     }
+    },
+    {
+     "name": "age",
+     "kind": "int",
+     "nullable": true,
+     "types": {
+      "postgres": "integer",
+      "mysql": "int",
+      "mariadb": "int",
+      "mssql": "int",
+      "sqlite": "INTEGER"
+     }
+    },
+    {
+     "name": "active",
+     "kind": "bool",
+     "nullable": false,
+     "types": {
+      "postgres": "boolean",
+      "mysql": "boolean",
+      "mariadb": "boolean",
+      "mssql": "bit",
+      "sqlite": "BOOLEAN"
+     }
+    },
+    {
+     "name": "balance",
+     "kind": "decimal",
+     "nullable": true,
+     "types": {
+      "postgres": "decimal(12,2)",
+      "mysql": "decimal(12,2)",
+      "mariadb": "decimal(12,2)",
+      "mssql": "decimal(12,2)",
+      "sqlite": "NUMERIC(12,2)"
+     }
+    },
+    {
+     "name": "created_at",
+     "kind": "timestamp",
+     "nullable": true,
+     "types": {
+      "postgres": "timestamp",
+      "mysql": "datetime",
+      "mariadb": "datetime",
+      "mssql": "datetime2(0)",
+      "sqlite": "TIMESTAMP"
+     }
+    },
+    {
+     "name": "notes",
+     "kind": "text",
+     "nullable": true,
+     "types": {
+      "postgres": "text",
+      "mysql": "text",
+      "mariadb": "text",
+      "mssql": "nvarchar(max)",
+      "sqlite": "TEXT"
+     }
+    }
+   ],
+   "rows": [
+    [
+     1,
+     "Ada Lovelace",
+     "ada@example.com",
+     36,
+     true,
+     "1234.50",
+     "2024-01-15 10:30:00",
+     "First programmer"
+    ],
+    [
+     2,
+     "O'Brien",
+     null,
+     null,
+     false,
+     "0.00",
+     null,
+     "It's \"quoted\"; DROP TABLE users; --"
+    ],
+    [
+     3,
+     "Zoë Ünicode 日本",
+     "zoe@example.com",
+     28,
+     true,
+     "-5.25",
+     "2024-02-29 23:59:59",
+     null
+    ],
+    [
+     4,
+     "back\\slash",
+     "bs@example.com",
+     41,
+     false,
+     null,
+     "2023-12-31 00:00:00",
+     "line1\nline2"
+    ]
+   ]
+  },
+  {
+   "name": "order items",
+   "primaryKey": [
+    "order_id",
+    "line_no"
+   ],
+   "columns": [
+    {
+     "name": "order_id",
+     "kind": "int",
+     "nullable": false,
+     "types": {
+      "postgres": "integer",
+      "mysql": "int",
+      "mariadb": "int",
+      "mssql": "int",
+      "sqlite": "INTEGER"
+     }
+    },
+    {
+     "name": "line_no",
+     "kind": "int",
+     "nullable": false,
+     "types": {
+      "postgres": "integer",
+      "mysql": "int",
+      "mariadb": "int",
+      "mssql": "int",
+      "sqlite": "INTEGER"
+     }
+    },
+    {
+     "name": "product",
+     "kind": "text",
+     "nullable": false,
+     "types": {
+      "postgres": "varchar(50)",
+      "mysql": "varchar(50)",
+      "mariadb": "varchar(50)",
+      "mssql": "nvarchar(50)",
+      "sqlite": "VARCHAR(50)"
+     }
+    },
+    {
+     "name": "qty",
+     "kind": "int",
+     "nullable": false,
+     "types": {
+      "postgres": "integer",
+      "mysql": "int",
+      "mariadb": "int",
+      "mssql": "int",
+      "sqlite": "INTEGER"
+     }
+    },
+    {
+     "name": "price",
+     "kind": "decimal",
+     "nullable": false,
+     "types": {
+      "postgres": "decimal(10,2)",
+      "mysql": "decimal(10,2)",
+      "mariadb": "decimal(10,2)",
+      "mssql": "decimal(10,2)",
+      "sqlite": "NUMERIC(10,2)"
+     }
+    },
+    {
+     "name": "Note",
+     "kind": "text",
+     "nullable": true,
+     "types": {
+      "postgres": "varchar(100)",
+      "mysql": "varchar(100)",
+      "mariadb": "varchar(100)",
+      "mssql": "nvarchar(100)",
+      "sqlite": "VARCHAR(100)"
+     }
+    }
+   ],
+   "rows": [
+    [
+     100,
+     1,
+     "Widget",
+     2,
+     "9.99",
+     null
+    ],
+    [
+     100,
+     2,
+     "Gadget",
+     1,
+     "19.95",
+     "gift"
+    ],
+    [
+     101,
+     1,
+     "Widget",
+     5,
+     "9.99",
+     "bulk"
+    ]
+   ]
+  },
+  {
+   "name": "select",
+   "primaryKey": [
+    "id"
+   ],
+   "columns": [
+    {
+     "name": "id",
+     "kind": "int",
+     "nullable": false,
+     "types": {
+      "postgres": "integer",
+      "mysql": "int",
+      "mariadb": "int",
+      "mssql": "int",
+      "sqlite": "INTEGER"
+     }
+    },
+    {
+     "name": "from",
+     "kind": "text",
+     "nullable": true,
+     "types": {
+      "postgres": "varchar(20)",
+      "mysql": "varchar(20)",
+      "mariadb": "varchar(20)",
+      "mssql": "nvarchar(20)",
+      "sqlite": "VARCHAR(20)"
+     }
+    },
+    {
+     "name": "group",
+     "kind": "int",
+     "nullable": true,
+     "types": {
+      "postgres": "integer",
+      "mysql": "int",
+      "mariadb": "int",
+      "mssql": "int",
+      "sqlite": "INTEGER"
+     }
+    }
+   ],
+   "rows": [
+    [
+     1,
+     "a",
+     10
+    ],
+    [
+     2,
+     "b",
+     20
+    ]
+   ]
+  },
+  {
+   "name": "MixedCase",
+   "primaryKey": [
+    "ID"
+   ],
+   "columns": [
+    {
+     "name": "ID",
+     "kind": "int",
+     "nullable": false,
+     "types": {
+      "postgres": "integer",
+      "mysql": "int",
+      "mariadb": "int",
+      "mssql": "int",
+      "sqlite": "INTEGER"
+     }
+    },
+    {
+     "name": "MixedCol",
+     "kind": "text",
+     "nullable": true,
+     "types": {
+      "postgres": "varchar(30)",
+      "mysql": "varchar(30)",
+      "mariadb": "varchar(30)",
+      "mssql": "nvarchar(30)",
+      "sqlite": "VARCHAR(30)"
+     }
+    },
+    {
+     "name": "lower",
+     "kind": "text",
+     "nullable": true,
+     "types": {
+      "postgres": "varchar(30)",
+      "mysql": "varchar(30)",
+      "mariadb": "varchar(30)",
+      "mssql": "nvarchar(30)",
+      "sqlite": "VARCHAR(30)"
+     }
+    }
+   ],
+   "rows": [
+    [
+     1,
+     "Upper",
+     "lower"
+    ],
+    [
+     2,
+     "x",
+     "y"
+    ]
+   ]
+  },
+  {
+   "name": "no_key",
+   "primaryKey": [],
+   "columns": [
+    {
+     "name": "a",
+     "kind": "int",
+     "nullable": true,
+     "types": {
+      "postgres": "integer",
+      "mysql": "int",
+      "mariadb": "int",
+      "mssql": "int",
+      "sqlite": "INTEGER"
+     }
+    },
+    {
+     "name": "b",
+     "kind": "text",
+     "nullable": true,
+     "types": {
+      "postgres": "varchar(20)",
+      "mysql": "varchar(20)",
+      "mariadb": "varchar(20)",
+      "mssql": "nvarchar(20)",
+      "sqlite": "VARCHAR(20)"
+     }
+    }
+   ],
+   "rows": [
+    [
+     1,
+     "dup"
+    ],
+    [
+     1,
+     "dup"
+    ],
+    [
+     2,
+     "single"
+    ],
+    [
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "name": "quo\"te'tbl",
+   "primaryKey": [
+    "id"
+   ],
+   "columns": [
+    {
+     "name": "id",
+     "kind": "int",
+     "nullable": false,
+     "types": {
+      "postgres": "integer",
+      "mysql": "int",
+      "mariadb": "int",
+      "mssql": "int",
+      "sqlite": "INTEGER"
+     }
+    },
+    {
+     "name": "va\"l'ue",
+     "kind": "text",
+     "nullable": true,
+     "types": {
+      "postgres": "varchar(40)",
+      "mysql": "varchar(40)",
+      "mariadb": "varchar(40)",
+      "mssql": "nvarchar(40)",
+      "sqlite": "VARCHAR(40)"
+     }
+    }
+   ],
+   "rows": [
+    [
+     1,
+     "x"
+    ],
+    [
+     2,
+     "it's"
+    ]
+   ]
+  },
+  {
+   "name": "ünïcödé_表",
+   "primaryKey": [
+    "id"
+   ],
+   "columns": [
+    {
+     "name": "id",
+     "kind": "int",
+     "nullable": false,
+     "types": {
+      "postgres": "integer",
+      "mysql": "int",
+      "mariadb": "int",
+      "mssql": "int",
+      "sqlite": "INTEGER"
+     }
+    },
+    {
+     "name": "名前",
+     "kind": "text",
+     "nullable": true,
+     "types": {
+      "postgres": "varchar(50)",
+      "mysql": "varchar(50)",
+      "mariadb": "varchar(50)",
+      "mssql": "nvarchar(50)",
+      "sqlite": "VARCHAR(50)"
+     }
+    }
+   ],
+   "rows": [
+    [
+     1,
+     "テスト"
+    ],
+    [
+     2,
+     "ü"
+    ]
+   ]
+  },
+  {
+   "name": "types",
+   "primaryKey": [
+    "id"
+   ],
+   "columns": [
+    {
+     "name": "id",
+     "kind": "int",
+     "nullable": false,
+     "types": {
+      "postgres": "integer",
+      "mysql": "int",
+      "mariadb": "int",
+      "mssql": "int",
+      "sqlite": "INTEGER"
+     }
+    },
+    {
+     "name": "i_big",
+     "kind": "int",
+     "nullable": true,
+     "types": {
+      "postgres": "bigint",
+      "mysql": "bigint",
+      "mariadb": "bigint",
+      "mssql": "bigint",
+      "sqlite": "BIGINT"
+     }
+    },
+    {
+     "name": "i_small",
+     "kind": "int",
+     "nullable": true,
+     "types": {
+      "postgres": "smallint",
+      "mysql": "smallint",
+      "mariadb": "smallint",
+      "mssql": "smallint",
+      "sqlite": "SMALLINT"
+     }
+    },
+    {
+     "name": "d_dec",
+     "kind": "decimal",
+     "nullable": true,
+     "types": {
+      "postgres": "decimal(18,4)",
+      "mysql": "decimal(18,4)",
+      "mariadb": "decimal(18,4)",
+      "mssql": "decimal(18,4)",
+      "sqlite": "NUMERIC(18,4)"
+     }
+    },
+    {
+     "name": "f_dbl",
+     "kind": "float",
+     "nullable": true,
+     "types": {
+      "postgres": "double precision",
+      "mysql": "double",
+      "mariadb": "double",
+      "mssql": "float",
+      "sqlite": "REAL"
+     }
+    },
+    {
+     "name": "b_bool",
+     "kind": "bool",
+     "nullable": true,
+     "types": {
+      "postgres": "boolean",
+      "mysql": "boolean",
+      "mariadb": "boolean",
+      "mssql": "bit",
+      "sqlite": "BOOLEAN"
+     }
+    },
+    {
+     "name": "t_date",
+     "kind": "date",
+     "nullable": true,
+     "types": {
+      "postgres": "date",
+      "mysql": "date",
+      "mariadb": "date",
+      "mssql": "date",
+      "sqlite": "DATE"
+     }
+    },
+    {
+     "name": "t_ts",
+     "kind": "timestamp",
+     "nullable": true,
+     "types": {
+      "postgres": "timestamp",
+      "mysql": "datetime",
+      "mariadb": "datetime",
+      "mssql": "datetime2(0)",
+      "sqlite": "TIMESTAMP"
+     }
+    },
+    {
+     "name": "t_time",
+     "kind": "time",
+     "nullable": true,
+     "types": {
+      "postgres": "time",
+      "mysql": "time",
+      "mariadb": "time",
+      "mssql": "time(0)",
+      "sqlite": "TIME"
+     }
+    },
+    {
+     "name": "s_text",
+     "kind": "text",
+     "nullable": true,
+     "types": {
+      "postgres": "text",
+      "mysql": "text",
+      "mariadb": "text",
+      "mssql": "nvarchar(max)",
+      "sqlite": "TEXT"
+     }
+    },
+    {
+     "name": "s_char",
+     "kind": "text",
+     "nullable": true,
+     "types": {
+      "postgres": "char(5)",
+      "mysql": "char(5)",
+      "mariadb": "char(5)",
+      "mssql": "nchar(5)",
+      "sqlite": "CHAR(5)"
+     }
+    },
+    {
+     "name": "bin",
+     "kind": "binary",
+     "nullable": true,
+     "types": {
+      "postgres": "bytea",
+      "mysql": "varbinary(16)",
+      "mariadb": "varbinary(16)",
+      "mssql": "varbinary(16)",
+      "sqlite": "BLOB"
+     }
+    },
+    {
+     "name": "js",
+     "kind": "json",
+     "nullable": true,
+     "types": {
+      "postgres": "jsonb",
+      "mysql": "json",
+      "mariadb": "json",
+      "mssql": "nvarchar(max)",
+      "sqlite": "TEXT"
+     }
+    },
+    {
+     "name": "uid",
+     "kind": "uuid",
+     "nullable": true,
+     "types": {
+      "postgres": "uuid",
+      "mysql": "char(36)",
+      "mariadb": "char(36)",
+      "mssql": "uniqueidentifier",
+      "sqlite": "TEXT"
+     }
+    }
+   ],
+   "rows": [
+    [
+     1,
+     9007199254740993,
+     -32768,
+     "123456.7890",
+     1.5,
+     true,
+     "2024-02-29",
+     "2024-02-29 12:34:56",
+     "23:59:59",
+     "text with 'quotes' and \\ backslash",
+     "abcde",
+     "0102ff",
+     "{\"a\": 1}",
+     "550e8400-e29b-41d4-a716-446655440000"
+    ],
+    [
+     2,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null
+    ]
+   ]
+  }
+ ]
+}

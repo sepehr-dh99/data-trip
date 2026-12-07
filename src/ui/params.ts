@@ -62,21 +62,44 @@ function headOf(sql: string): string {
 /**
  * Replaces comments and the insides of string literals / quoted identifiers / dollar-quoted bodies with spaces
  * (same length, newlines kept), per dialect. Quote characters themselves are kept.
+ *
+ * Dialect rules that decide what the server executes (a masked region is never searched for keywords or parameters,
+ * so a region the server runs must never be masked): PostgreSQL and SQL Server nest block comments; the bodies of
+ * MySQL / MariaDB executable comments (opened by `/*!` or `/*M!`, optionally with a version number) are code; MySQL
+ * only treats `--` as a comment when a space / control character (or the end) follows it.
  */
 export function maskCode(sql: string, driver: Driver): string {
   const out = sql.split("");
   const n = sql.length;
   const pg = driver === "postgres";
   const my = driver === "mysql";
+  const nests = pg || driver === "mssql";
   const brackets = driver === "mssql" || driver === "sqlite";
   const blank = (a: number, b: number): void => {
     for (let k = a; k < b && k < n; k++) if (out[k] !== "\n") out[k] = " ";
   };
+  // MySQL: inside an executable comment (`/*!50001 … */`): its closing `*/` is blanked, its body is code
+  let execComment = false;
   let i = 0;
   while (i < n) {
     const c = sql[i];
     const nx = sql[i + 1] ?? "";
-    if (c === "-" && nx === "-") {
+    if (execComment && c === "*" && nx === "/") {
+      blank(i, i + 2);
+      execComment = false;
+      i += 2;
+      continue;
+    }
+    if (my && c === "/" && nx === "*") {
+      const m = /^\/\*[Mm]?!\d*/.exec(sql.slice(i, i + 12));
+      if (m && !execComment) {
+        blank(i, i + m[0].length);
+        execComment = true;
+        i += m[0].length;
+        continue;
+      }
+    }
+    if (c === "-" && nx === "-" && (!my || i + 2 >= n || /[\s\x00-\x1f]/.test(sql[i + 2]))) {
       let e = sql.indexOf("\n", i);
       if (e < 0) e = n;
       blank(i, e);
@@ -94,7 +117,7 @@ export function maskCode(sql: string, driver: Driver): string {
       let depth = 1;
       let k = i + 2;
       while (k < n && depth > 0) {
-        if (pg && sql[k] === "/" && sql[k + 1] === "*") {
+        if (nests && sql[k] === "/" && sql[k + 1] === "*") {
           depth++;
           k += 2;
         } else if (sql[k] === "*" && sql[k + 1] === "/") {
@@ -138,7 +161,8 @@ export function maskCode(sql: string, driver: Driver): string {
           continue;
         }
         if (sql[k] === close) {
-          if (close !== "]" && sql[k + 1] === close) {
+          // a doubled closing quote is an escaped one (SQL Server `]]` too; SQLite's [names] have no escape)
+          if (sql[k + 1] === close && (close !== "]" || driver === "mssql")) {
             k += 2;
             continue;
           }
@@ -464,13 +488,13 @@ export function mapBack(edits: Substitution["edits"], pos: number): number {
 
 function cpIndex(s: string, cp: number): number {
   let i = 0;
-  for (let n = 0; n < cp && i < s.length; n++) i += (s.codePointAt(i) ?? 0) > 0xffff ? 2 : 1;
+  for (let n = 0; n < cp && i < s.length; n++) i += (s.codePointAt(i) as number) > 0xffff ? 2 : 1;
   return i;
 }
 
 function cpCount(s: string): number {
   let n = 0;
-  for (let i = 0; i < s.length; i += (s.codePointAt(i) ?? 0) > 0xffff ? 2 : 1) n++;
+  for (let i = 0; i < s.length; i += (s.codePointAt(i) as number) > 0xffff ? 2 : 1) n++;
   return n;
 }
 

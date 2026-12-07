@@ -28,6 +28,13 @@ function sqlValue(v: Cell, driver: Driver): string {
   if (typeof v === "boolean") return driver === "mssql" ? (v ? "1" : "0") : v ? "TRUE" : "FALSE";
   if (typeof v === "number") return String(v);
   if (typeof v === "object") v = JSON.stringify(v);
+  // MySQL: a backslash escapes the next character in its default mode (`'C:\'` would not end the literal); doubled,
+  // it is safe in both modes (NO_BACKSLASH_ESCAPES then keeps two backslashes). Must match crates/datatrip-core
+  // export.rs sql_value.
+  if (driver === "mysql") v = v.replace(/\\/g, "\\\\");
+  // SQL Server: a plain '…' literal is varchar in the database's code page, so non-ASCII text would come back as
+  // `?` on re-import; N'…' keeps it. Only for non-ASCII text, like export.rs sql_string (byte-identical output).
+  if (driver === "mssql" && /[^\x00-\x7f]/.test(v)) return "N'" + v.replace(/'/g, "''") + "'";
   return "'" + v.replace(/'/g, "''") + "'";
 }
 

@@ -1,0 +1,19 @@
+{
+  "description": "Rust files that build SQL text or decide which SQL runs, gated at 100% line coverage by .github/workflows/sql-safety.yml (scripts/check-rust-sql-coverage.mjs). See docs/sql-safety.md.",
+  "crates": {
+    "crates/datatrip-core": [
+      "src/sqlguard.rs",
+      "src/script_split.rs",
+      "src/db/sqlgen.rs",
+      "src/db/catalog.rs",
+      "src/ddl_sql.rs",
+      "src/ddlgen.rs",
+      "src/export_sql.rs",
+      "src/fed_sql.rs",
+      "src/store_sql.rs"
+    ],
+    "crates/datatrip-import-format": [
+      "src/sql.rs"
+    ]
+  }
+}

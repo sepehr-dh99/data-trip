@@ -3,20 +3,28 @@
 
 use crate::error::{AppError, AppResult};
 use crate::model::{
-    ColumnMeta, ColumnNode, ConnectionConfig, DatabaseNode, Driver, EditKind, ForeignKeyNode,
-    IndexNode, ObjectGroup, ObjectItem, QueryResult, RoutineKind, RoutineNode, RowEdit, SchemaNode,
-    TableKind, TableNode,
+    ColumnMeta, ColumnNode, ConnectionConfig, DatabaseNode, Driver, ForeignKeyNode, IndexNode,
+    ObjectGroup, ObjectItem, QueryResult, RoutineKind, RoutineNode, RowEdit, SchemaNode, TableKind,
+    TableNode,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+pub mod catalog;
 pub mod kafka;
 pub mod mssql;
 pub mod mysql;
 pub mod postgres;
 pub mod redis;
+pub mod sqlgen;
 pub mod sqlite;
+
+pub use sqlgen::{
+    begin_sql, build_edit, commit_sql, first_keyword, is_query_like, qualified_name, quote_ident,
+    rollback_sql, tx_control, value_to_text, TxControl,
+};
+use sqlgen::{is_int_name, release_sql, rollback_to_sql, savepoint_sql};
 
 // ---------------------------------------------------------------------------
 // Streaming interface
@@ -500,8 +508,24 @@ impl DbConn {
         })
     }
 
+    /// One parameterized grid-edit statement; rows affected by that statement itself (SQL Server:
+    /// without the rows its triggers changed).
+    fn exec_edit_one<'a>(
+        &'a mut self,
+        sql: &'a str,
+        params: &'a [Value],
+    ) -> futures::future::BoxFuture<'a, AppResult<u64>> {
+        Box::pin(async move {
+            match self {
+                DbConn::Mssql(c) => mssql::exec_params_last(c, sql, params).await,
+                other => other.exec_edit(sql, params).await,
+            }
+        })
+    }
+
     /// Applies all edits atomically. `in_manual_tx`: a user transaction is already open, so a
-    /// savepoint is used instead of BEGIN/COMMIT.
+    /// savepoint is used instead of BEGIN/COMMIT. Every UPDATE / DELETE must affect exactly one row
+    /// (`sqlgen::edit_count_error`); otherwise everything is rolled back and nothing is saved.
     pub fn apply_edits<'a>(
         &'a mut self,
         edits: &'a [RowEdit],
@@ -522,9 +546,15 @@ impl DbConn {
                 self.run_simple(begin_sql(d)).await?;
             }
             let mut total: u64 = 0;
-            for (sql, params) in &built {
-                match self.exec_edit(sql, params).await {
-                    Ok(n) => total += n,
+            for ((sql, params), e) in built.iter().zip(edits) {
+                match self.exec_edit_one(sql, params).await {
+                    Ok(n) => {
+                        if let Some(err) = sqlgen::edit_count_error(e, n) {
+                            self.rollback_edits(in_manual_tx).await;
+                            return Err(err);
+                        }
+                        total += n;
+                    }
                     Err(e) => {
                         self.rollback_edits(in_manual_tx).await;
                         return Err(e);
@@ -554,236 +584,6 @@ impl DbConn {
                 let _ = self.run_simple(rollback_sql(d)).await;
             }
         })
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Transaction statements
-// ---------------------------------------------------------------------------
-
-pub fn begin_sql(d: Driver) -> &'static str {
-    match d {
-        Driver::Postgres => "BEGIN",
-        Driver::Mysql => "START TRANSACTION",
-        Driver::Sqlite => "BEGIN",
-        Driver::Mssql => "BEGIN TRANSACTION",
-        Driver::Redis | Driver::Kafka => "",
-    }
-}
-
-pub fn commit_sql(d: Driver) -> &'static str {
-    match d {
-        Driver::Mssql => "COMMIT TRANSACTION",
-        _ => "COMMIT",
-    }
-}
-
-pub fn rollback_sql(d: Driver) -> &'static str {
-    match d {
-        Driver::Mssql => "ROLLBACK TRANSACTION",
-        _ => "ROLLBACK",
-    }
-}
-
-fn savepoint_sql(d: Driver) -> &'static str {
-    match d {
-        Driver::Mssql => "SAVE TRANSACTION dt_edits",
-        _ => "SAVEPOINT dt_edits",
-    }
-}
-
-fn release_sql(d: Driver) -> Option<&'static str> {
-    match d {
-        Driver::Mssql => None,
-        _ => Some("RELEASE SAVEPOINT dt_edits"),
-    }
-}
-
-fn rollback_to_sql(d: Driver) -> &'static str {
-    match d {
-        Driver::Mssql => "ROLLBACK TRANSACTION dt_edits",
-        _ => "ROLLBACK TO SAVEPOINT dt_edits",
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Identifier quoting
-// ---------------------------------------------------------------------------
-
-pub fn quote_ident(d: Driver, name: &str) -> String {
-    match d {
-        Driver::Mysql => format!("`{}`", name.replace('`', "``")),
-        Driver::Mssql => format!("[{}]", name.replace(']', "]]")),
-        Driver::Postgres | Driver::Sqlite | Driver::Redis | Driver::Kafka => {
-            format!("\"{}\"", name.replace('"', "\"\""))
-        }
-    }
-}
-
-pub fn qualified_name(d: Driver, schema: Option<&str>, table: &str) -> String {
-    match schema {
-        Some(s) if !s.trim().is_empty() => {
-            format!("{}.{}", quote_ident(d, s), quote_ident(d, table))
-        }
-        _ => quote_ident(d, table),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Edit SQL building
-// ---------------------------------------------------------------------------
-
-struct ParamBuilder {
-    driver: Driver,
-    vals: Vec<Value>,
-}
-
-impl ParamBuilder {
-    /// Registers a value and returns its placeholder text.
-    fn push(&mut self, v: &Value, col_type: Option<&str>) -> AppResult<String> {
-        let v = match self.driver {
-            Driver::Postgres => v.clone(),
-            _ => coerce_int_param(v, col_type),
-        };
-        self.vals.push(v);
-        let n = self.vals.len();
-        Ok(match self.driver {
-            Driver::Postgres => match col_type {
-                Some(t) if !t.trim().is_empty() => {
-                    if t.contains(';') || t.contains("--") || t.contains("/*") {
-                        return Err(AppError::new(format!("Invalid column type: {}", t)));
-                    }
-                    format!("CAST(${} AS {})", n, t.trim())
-                }
-                _ => format!("${}", n),
-            },
-            Driver::Mysql | Driver::Sqlite | Driver::Redis | Driver::Kafka => "?".to_string(),
-            Driver::Mssql => format!("@P{}", n),
-        })
-    }
-}
-
-/// Integer columns may arrive as exact strings (see `int_value`). Bind them as integers:
-/// MySQL compares a string with an integer column as DOUBLE, which can match the wrong rows.
-fn coerce_int_param(v: &Value, col_type: Option<&str>) -> Value {
-    let s = match v {
-        Value::String(s) => s,
-        _ => return v.clone(),
-    };
-    let upper = col_type.unwrap_or("").trim().to_uppercase();
-    let base: String = upper
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric())
-        .collect();
-    if !is_int_name(&base) {
-        return v.clone();
-    }
-    let t = s.trim();
-    if let Ok(i) = t.parse::<i64>() {
-        return Value::from(i);
-    }
-    if let Ok(u) = t.parse::<u64>() {
-        return Value::from(u);
-    }
-    v.clone()
-}
-
-/// Builds one parameterized statement for a row edit.
-pub fn build_edit(d: Driver, e: &RowEdit) -> AppResult<(String, Vec<Value>)> {
-    let table = qualified_name(d, e.schema.as_deref(), &e.table);
-    let mut pb = ParamBuilder {
-        driver: d,
-        vals: Vec::new(),
-    };
-    let ty = |col: &str| -> Option<String> { e.column_types.get(col).cloned() };
-
-    match e.kind {
-        EditKind::Insert => {
-            if e.changes.is_empty() {
-                let sql = match d {
-                    Driver::Mysql => format!("INSERT INTO {} () VALUES ()", table),
-                    _ => format!("INSERT INTO {} DEFAULT VALUES", table),
-                };
-                return Ok((sql, pb.vals));
-            }
-            let mut cols: Vec<String> = Vec::new();
-            let mut vals: Vec<String> = Vec::new();
-            for (c, v) in &e.changes {
-                cols.push(quote_ident(d, c));
-                if v.is_null() {
-                    vals.push("NULL".to_string());
-                } else {
-                    vals.push(pb.push(v, ty(c).as_deref())?);
-                }
-            }
-            let sql = format!(
-                "INSERT INTO {} ({}) VALUES ({})",
-                table,
-                cols.join(", "),
-                vals.join(", ")
-            );
-            Ok((sql, pb.vals))
-        }
-        EditKind::Update => {
-            if e.key.is_empty() {
-                return Err(AppError::new(
-                    "Cannot update a row without a key (table has no primary key?)",
-                ));
-            }
-            if e.changes.is_empty() {
-                return Err(AppError::new("Update has no changes"));
-            }
-            let mut sets: Vec<String> = Vec::new();
-            for (c, v) in &e.changes {
-                if v.is_null() {
-                    sets.push(format!("{} = NULL", quote_ident(d, c)));
-                } else {
-                    let p = pb.push(v, ty(c).as_deref())?;
-                    sets.push(format!("{} = {}", quote_ident(d, c), p));
-                }
-            }
-            let wh = build_where(d, e, &mut pb)?;
-            let sql = format!("UPDATE {} SET {} WHERE {}", table, sets.join(", "), wh);
-            Ok((sql, pb.vals))
-        }
-        EditKind::Delete => {
-            if e.key.is_empty() {
-                return Err(AppError::new(
-                    "Cannot delete a row without a key (table has no primary key?)",
-                ));
-            }
-            let wh = build_where(d, e, &mut pb)?;
-            let sql = format!("DELETE FROM {} WHERE {}", table, wh);
-            Ok((sql, pb.vals))
-        }
-    }
-}
-
-fn build_where(d: Driver, e: &RowEdit, pb: &mut ParamBuilder) -> AppResult<String> {
-    let mut parts: Vec<String> = Vec::new();
-    for (c, v) in &e.key {
-        if v.is_null() {
-            parts.push(format!("{} IS NULL", quote_ident(d, c)));
-        } else {
-            let ty = e.column_types.get(c).cloned();
-            let p = pb.push(v, ty.as_deref())?;
-            parts.push(format!("{} = {}", quote_ident(d, c), p));
-        }
-    }
-    Ok(parts.join(" AND "))
-}
-
-/// Text form of a JSON value for binding as a Postgres text parameter.
-pub fn value_to_text(v: &Value) -> Option<String> {
-    match v {
-        Value::Null => None,
-        Value::String(s) => Some(s.clone()),
-        Value::Bool(b) => Some(if *b {
-            "true".to_string()
-        } else {
-            "false".to_string()
-        }),
-        other => Some(other.to_string()),
     }
 }
 
@@ -819,26 +619,6 @@ pub fn float_value(f: f64) -> Value {
         Some(n) => Value::Number(n),
         None => Value::String(f.to_string()),
     }
-}
-
-fn is_int_name(base: &str) -> bool {
-    matches!(
-        base,
-        "TINYINT"
-            | "SMALLINT"
-            | "MEDIUMINT"
-            | "INT"
-            | "INTEGER"
-            | "BIGINT"
-            | "INT2"
-            | "INT4"
-            | "INT8"
-            | "SMALLSERIAL"
-            | "SERIAL"
-            | "BIGSERIAL"
-            | "OID"
-            | "YEAR"
-    )
 }
 
 fn is_float_name(base: &str) -> bool {
@@ -885,123 +665,6 @@ pub fn text_to_value(driver: Driver, type_name: &str, text: Option<String>) -> V
         }
     }
     Value::String(s)
-}
-
-// ---------------------------------------------------------------------------
-// SQL text helpers
-// ---------------------------------------------------------------------------
-
-/// Index of the first char after leading whitespace, parentheses, semicolons and comments.
-fn skip_leading(b: &[char]) -> usize {
-    let len = b.len();
-    let mut i = 0usize;
-    loop {
-        while i < len && (b[i].is_whitespace() || b[i] == '(' || b[i] == ';') {
-            i += 1;
-        }
-        if i + 1 < len && b[i] == '-' && b[i + 1] == '-' {
-            while i < len && b[i] != '\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if i + 1 < len && b[i] == '/' && b[i + 1] == '*' {
-            i += 2;
-            while i + 1 < len && !(b[i] == '*' && b[i + 1] == '/') {
-                i += 1;
-            }
-            i += 2;
-            continue;
-        }
-        break;
-    }
-    i.min(len)
-}
-
-/// First keyword of a statement (upper-case), skipping whitespace, parentheses and comments.
-pub fn first_keyword(sql: &str) -> String {
-    let b: Vec<char> = sql.chars().take(2000).collect();
-    let len = b.len();
-    let mut i = skip_leading(&b);
-    let mut kw = String::new();
-    while i < len && b[i].is_alphabetic() {
-        kw.extend(b[i].to_uppercase());
-        i += 1;
-    }
-    kw
-}
-
-/// First `n` whitespace-separated words of a statement (upper-case), after leading comments.
-fn leading_words(sql: &str, n: usize) -> Vec<String> {
-    let b: Vec<char> = sql.chars().take(2000).collect();
-    let i = skip_leading(&b);
-    let rest: String = b[i..].iter().collect();
-    rest.split(|c: char| c.is_whitespace() || c == ';')
-        .filter(|w| !w.is_empty())
-        .take(n)
-        .map(|w| w.to_uppercase())
-        .collect()
-}
-
-/// Effect of a user-typed statement on the session's transaction state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TxControl {
-    /// BEGIN / START TRANSACTION: a transaction is now open.
-    Begin,
-    /// COMMIT / ROLLBACK / END: the transaction is over.
-    End,
-    /// MySQL DDL: implicitly commits, so the transaction is over.
-    ImplicitCommit,
-}
-
-pub fn tx_control(d: Driver, sql: &str) -> Option<TxControl> {
-    let w = leading_words(sql, 4);
-    let w0 = w.first().map(String::as_str).unwrap_or("");
-    let w1 = w.get(1).map(String::as_str).unwrap_or("");
-    let savepoint = w.iter().skip(1).any(|x| x == "TO");
-    match w0 {
-        "BEGIN" => match d {
-            // T-SQL BEGIN alone opens a block (BEGIN ... END / BEGIN TRY), not a transaction.
-            Driver::Mssql => {
-                matches!(w1, "TRAN" | "TRANSACTION" | "DISTRIBUTED").then_some(TxControl::Begin)
-            }
-            _ => Some(TxControl::Begin),
-        },
-        "START" if w1 == "TRANSACTION" => Some(TxControl::Begin),
-        "COMMIT" => Some(TxControl::End),
-        "END" if matches!(d, Driver::Postgres | Driver::Sqlite) => Some(TxControl::End),
-        "ABORT" if d == Driver::Postgres => Some(TxControl::End),
-        "ROLLBACK" if !savepoint => {
-            // T-SQL: ROLLBACK TRAN <name> rolls back to a savepoint only.
-            if d == Driver::Mssql && matches!(w1, "TRAN" | "TRANSACTION") && w.len() > 2 {
-                None
-            } else {
-                Some(TxControl::End)
-            }
-        }
-        "CREATE" | "ALTER" | "DROP" | "RENAME" | "TRUNCATE"
-            if d == Driver::Mysql && w1 != "TEMPORARY" =>
-        {
-            Some(TxControl::ImplicitCommit)
-        }
-        _ => None,
-    }
-}
-
-/// Statements that normally produce a result set.
-pub fn is_query_like(kw: &str) -> bool {
-    matches!(
-        kw,
-        "SELECT"
-            | "WITH"
-            | "SHOW"
-            | "VALUES"
-            | "TABLE"
-            | "EXPLAIN"
-            | "DESCRIBE"
-            | "DESC"
-            | "PRAGMA"
-    )
 }
 
 // ---------------------------------------------------------------------------

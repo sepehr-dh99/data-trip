@@ -2,6 +2,9 @@
 // scripts/test-grid-editor.mjs). One ▶ per statement, on the line of its first token that is not a comment — a
 // comment typed after a `;` or above a statement no longer pulls the next statement's ▶ onto that line — and never
 // two on one line (statements sharing a line share the ▶).
+// v0.22: in SQL consoles statements may also be separated by blank lines (sqlsplit.ts `blankLines`): such a statement
+// gets its ▶ the same way (its first non-comment line), its reach ends at its text (no terminator), and a caret on the
+// blank lines between two statements belongs to neither (no highlight; run at cursor takes the one before, as after a `;`).
 
 export interface RawRunStmt {
   text: string;

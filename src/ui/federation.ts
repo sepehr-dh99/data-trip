@@ -244,7 +244,7 @@ export function resolveSource(part: { text: string; quoted: boolean }, ctx: Rout
   const pick = (hits: CatalogSource[], via: "name" | "slug"): Resolved => {
     const ids = [...new Set(hits.map((h) => h.connId))];
     if (ids.length === 1) return { kind: "source", connId: ids[0], via };
-    const names = ids.map((id) => hits.find((h) => h.connId === id)?.name ?? id);
+    const names = ids.map((id) => (hits.find((h) => h.connId === id) as CatalogSource).name);
     return {
       kind: "ambiguous",
       message: `'${part.text}' matches more than one data source (${names.join(", ")}). Quote the exact name, e.g. "${names[0]}".database.table, or rename one of them.`,

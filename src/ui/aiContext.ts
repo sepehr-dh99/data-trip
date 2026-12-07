@@ -200,15 +200,11 @@ export function buildSchemaContext(inp: ContextInput): SchemaContext {
 
 // ---------------------------------------------------------------- sample rows
 
-export const SAMPLE_ROWS = 20;
+// The sample query itself is in sqlTemplates.ts (the SQL that runs); re-exported here.
+export { SAMPLE_ROWS, sampleSql } from "./sqlTemplates";
+import { SAMPLE_ROWS } from "./sqlTemplates";
 /** Sample rows are fetched for at most this many of the picked tables. */
 export const SAMPLE_TABLES = 3;
-
-/** `SELECT * … LIMIT 20` (SQL Server: TOP 20) for one table, identifiers quoted. */
-export function sampleSql(driver: Driver, schema: string, table: string): string {
-  const q = (driver === "postgres" || driver === "mssql" ? quoteIdent(driver, schema) + "." : "") + quoteIdent(driver, table);
-  return driver === "mssql" ? `SELECT TOP ${SAMPLE_ROWS} * FROM ${q}` : `SELECT * FROM ${q} LIMIT ${SAMPLE_ROWS}`;
-}
 
 function cellText(v: Cell): string {
   if (v === null) return "NULL";

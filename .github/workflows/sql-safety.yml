@@ -1,0 +1,129 @@
+name: sql-safety
+
+# Unit + real-database integration tests of every SQL statement the Rust side generates or decides to run,
+# the TypeScript-generated SQL fixtures executed against the same servers, and the 100% line-coverage gate
+# of the SQL modules (scripts/rust-sql-coverage.json). See docs/sql-safety.md.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sql-safety-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sql-safety:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: datatrip
+          POSTGRES_DB: datatrip
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 55432:5432
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 3s --health-retries 20
+      postgres13:
+        image: postgres:13
+        env:
+          POSTGRES_USER: datatrip
+          POSTGRES_DB: datatrip
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 55433:5432
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 3s --health-retries 20
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+        ports:
+          - 53306:3306
+        options: --health-cmd "mysqladmin ping -h 127.0.0.1 --silent" --health-interval 5s --health-timeout 5s --health-retries 30
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_ALLOW_EMPTY_ROOT_PASSWORD: "1"
+        ports:
+          - 53307:3306
+        options: --health-cmd "healthcheck.sh --connect --innodb_initialized" --health-interval 5s --health-timeout 5s --health-retries 30
+      mssql:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_PID: Developer
+          MSSQL_SA_PASSWORD: DataTripTest2024x
+        ports:
+          - 51433:1433
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P DataTripTest2024x -Q 'SELECT 1' -b -o /dev/null"
+          --health-interval 10s --health-timeout 10s --health-retries 30 --health-start-period 20s
+    env:
+      CARGO_TERM_COLOR: always
+      DATATRIP_TEST_PG_URL: "postgres://datatrip@127.0.0.1:55432/datatrip postgres://datatrip@127.0.0.1:55433/datatrip"
+      DATATRIP_TEST_MYSQL_URL: "mysql://root@127.0.0.1:53306/mysql"
+      DATATRIP_TEST_MARIADB_URL: "mysql://root@127.0.0.1:53307/mysql"
+      DATATRIP_TEST_MSSQL_URL: "mssql://sa:DataTripTest2024x@127.0.0.1:51433/master"
+      DATATRIP_SQL_FIXTURES: ${{ github.workspace }}/target/sql-fixtures
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          # The fixture emitter imports TypeScript sources directly (type stripping: Node >= 22.18).
+          node-version: "22.18"
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates/datatrip-core -> target
+            crates/datatrip-import-format -> target
+
+      - uses: taiki-e/install-action@v2.90.16
+        with:
+          tool: cargo-llvm-cov@0.9.4
+
+      # crates/*/Cargo.lock is not committed, so `--locked` cannot apply to the shared crates. As in
+      # web.yml, their lockfiles are seeded from the committed src-web lock (the versions the web server ships).
+      - name: Seed lockfiles
+        run: |
+          cp src-web/Cargo.lock crates/datatrip-core/Cargo.lock
+          cp src-web/Cargo.lock crates/datatrip-import-format/Cargo.lock
+
+      - name: Emit TypeScript SQL fixtures
+        run: |
+          npm ci
+          if [ -f scripts/emit-sql-fixtures.mjs ]; then
+            node scripts/emit-sql-fixtures.mjs
+          else
+            echo "::warning::scripts/emit-sql-fixtures.mjs is missing; the TS fixture executor has nothing to run"
+          fi
+
+      - name: Import format SQL (unit tests, coverage)
+        run: |
+          cargo llvm-cov --no-report --manifest-path crates/datatrip-import-format/Cargo.toml
+          cargo llvm-cov report --manifest-path crates/datatrip-import-format/Cargo.toml --json --summary-only --output-path "$RUNNER_TEMP/cov-import-format.json"
+          cargo llvm-cov report --manifest-path crates/datatrip-import-format/Cargo.toml --show-missing-lines
+
+      - name: Core SQL (unit + real-database integration tests, coverage)
+        run: |
+          cargo llvm-cov --no-report --manifest-path crates/datatrip-core/Cargo.toml -- --nocapture
+          cargo llvm-cov report --manifest-path crates/datatrip-core/Cargo.toml --json --summary-only --output-path "$RUNNER_TEMP/cov-core.json"
+          cargo llvm-cov report --manifest-path crates/datatrip-core/Cargo.toml --show-missing-lines
+
+      - name: 100% line coverage of the SQL modules
+        run: |
+          node scripts/check-rust-sql-coverage.mjs \
+            "crates/datatrip-core=$RUNNER_TEMP/cov-core.json" \
+            "crates/datatrip-import-format=$RUNNER_TEMP/cov-import-format.json"

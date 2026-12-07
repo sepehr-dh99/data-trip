@@ -1,0 +1,30 @@
+{
+  "modules": [
+    "src/ui/prodSafety.ts",
+    "src/ui/params.ts",
+    "src/ui/runSafety.ts",
+    "src/ui/explainSql.ts",
+    "src/ui/sqlutil.ts",
+    "src/ui/designerSql.ts",
+    "src/ui/extractors.ts",
+    "src/ui/exportFormat.ts",
+    "src/ui/sessionsData.ts",
+    "src/ui/snippets.ts",
+    "src/ui/sqlTemplates.ts",
+    "src/ui/federation.ts",
+    "src/sqlsplit.ts",
+    "src/ui/runGutter.ts"
+  ],
+  "tests": [
+    "scripts/test-sql-safety.mjs",
+    "scripts/test-sql-builders.mjs",
+    "scripts/test-ops.mjs",
+    "scripts/test-extractors.mjs",
+    "scripts/test-data-tools.mjs",
+    "scripts/test-federation.mjs",
+    "scripts/test-grid-editor.mjs",
+    "scripts/test-inline-results.mjs",
+    "scripts/test-ai-context.mjs",
+    "scripts/test-sqlsplit.mjs"
+  ]
+}

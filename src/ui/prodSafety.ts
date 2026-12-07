@@ -55,7 +55,43 @@ export interface StatementClass {
 }
 
 const READ_HEADS = new Set(["select", "with", "show", "explain", "describe", "desc", "values", "table", "pragma", "use", "set", "begin", "start", "commit", "rollback", "end", "savepoint", "release", "abort", "declare", "print", "fetch", "close", "listen", "notify", "unlisten", "discard", "reset", "deallocate"]);
-const DDL = new Set(["create", "alter", "drop", "truncate", "rename", "grant", "revoke", "comment"]);
+const DDL = new Set(["create", "alter", "drop", "truncate", "rename", "grant", "revoke", "deny", "comment"]);
+/** Heads that only read rows (SELECT-like) — their text is searched for side-effect calls and SQL Server batches. */
+const QUERY_HEADS = new Set(["select", "with", "values", "table"]);
+/** Heads whose text never runs another statement (SHOW CREATE TABLE … names words like CREATE). */
+const SHOW_HEADS = new Set(["show", "explain", "describe", "desc"]);
+
+/**
+ * Words that start a statement which changes data, schema or server state. Found in the code of a transaction-control /
+ * session statement (`BEGIN … UPDATE …` blocks, `DECLARE @x …; DELETE …` batches) or anywhere in a SQL Server batch,
+ * they make the statement a write. Function forms (`REPLACE(`, `INSERT(`, `TRUNCATE(`, `UPDATE(`), `MERGE JOIN` /
+ * `MERGE UNION` hints and `FOR UPDATE` locks are not statements and are skipped.
+ */
+const WRITE_WORD =
+  /\b(insert|update|delete|merge|replace|upsert|drop|truncate|create|alter|grant|revoke|deny|call|exec|execute|copy|load|lock|rename|handler|import|vacuum|reindex|cluster|refresh|comment|analyze|analyse|optimize|repair|flush|purge|kill|shutdown|install|uninstall|bulk|dbcc|backup|restore|reconfigure|checkpoint|do)\b/gi;
+
+function writeWord(masked: string): string | null {
+  WRITE_WORD.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = WRITE_WORD.exec(masked))) {
+    const w = m[1].toLowerCase();
+    const after = masked.slice(m.index + m[0].length, m.index + m[0].length + 40);
+    const before = masked.slice(Math.max(0, m.index - 30), m.index);
+    if (/^\s*\(/.test(after) && (w === "replace" || w === "insert" || w === "truncate" || w === "update")) continue;
+    if (w === "merge" && /^\s+(?:join|union)\b/i.test(after)) continue;
+    if (w === "update" && /\bfor\s+(?:no\s+key\s+)?$/i.test(before)) continue;
+    return w.toUpperCase();
+  }
+  return null;
+}
+
+/**
+ * Built-in functions that change data or server state when a SELECT calls them (sequences, killing sessions, large
+ * objects, replication slots, statistics resets, dblink / query_to_xml running a statement given as text, SQL Server
+ * NEXT VALUE FOR). User-defined functions can do anything: they can't be told from the SQL text.
+ */
+const SIDE_EFFECT_CALL =
+  /\b(setval|nextval|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|pg_promote|pg_switch_wal|pg_create_restore_point|pg_drop_replication_slot|pg_create_physical_replication_slot|pg_create_logical_replication_slot|pg_replication_origin_\w+|pg_stat_reset\w*|lo_unlink|lo_import|lo_export|lo_create|lo_put|lo_truncate|lo_from_bytea|dblink|dblink_exec|pg_file_write|pg_file_unlink|pg_file_rename|pg_logical_emit_message|pg_import_system_collations|query_to_xml|query_to_xml_and_xmlschema)\s*\(|\bnext\s+value\s+for\b/i;
 
 /** Index of the first top-level occurrence (paren depth 0) of `re` (anchored keyword test) in masked text, or -1. */
 function topLevel(masked: string, re: RegExp, from = 0): number {
@@ -77,7 +113,7 @@ const NAME = String.raw`(?:"[^"]*"|\x60[^\x60]*\x60|\[[^\]]*\]|[A-Za-z_][\w$#@]*
 /** The (original) text of a name matched in the masked string at `at` with length `len`. */
 function nameAt(sql: string, masked: string, re: RegExp, from: number): string | null {
   const m = re.exec(masked.slice(from));
-  if (!m || m[1] === undefined) return null;
+  if (!m) return null;
   const at = from + m.index + m[0].lastIndexOf(m[1]);
   return sql.slice(at, at + m[1].length).replace(/\s*\.\s*/g, ".");
 }
@@ -91,11 +127,40 @@ function whereOf(sql: string, masked: string, from: number): string | null {
   return text.length > 160 ? text.slice(0, 160) + "…" : text;
 }
 
-/** What a statement does, for the production confirmation (statement kind, target table, WHERE, risks). */
+/** `;`-separated pieces of masked text ([from, to) with code). Every `;` splits: a piece is never too large. */
+function pieces(masked: string): [number, number][] {
+  const out: [number, number][] = [];
+  let start = 0;
+  for (let i = 0; i <= masked.length; i++) {
+    if (i < masked.length && masked[i] !== ";") continue;
+    if (masked.slice(start, i).trim()) out.push([start, i]);
+    start = i + 1;
+  }
+  return out;
+}
+
+/**
+ * What a statement does, for the production confirmation (statement kind, target table, WHERE, risks), the paging
+ * wrapper, explain and the reconnect retry. Conservative: anything that is not known to only read is a write. Text
+ * holding several statements (a selection the splitter did not cut, a SQL Server batch) is a write when any of them
+ * is; the first write's class is returned.
+ */
 export function classifyStatement(sql: string, driver: Driver): StatementClass {
+  const all = classifyAll(sql, driver);
+  return all.find((c) => c.write) ?? all[0];
+}
+
+/** The class of every statement in the text (`;`-separated; at least one entry). */
+export function classifyAll(sql: string, driver: Driver): StatementClass[] {
   const masked = maskCode(sql, driver);
+  const parts = pieces(masked);
+  if (parts.length <= 1) return [classifyOne(sql, masked, driver)];
+  return parts.map(([a, b]) => classifyOne(sql.slice(a, b), masked.slice(a, b), driver));
+}
+
+function classifyOne(sql: string, masked: string, driver: Driver): StatementClass {
   const out: StatementClass = { kind: "", write: false, ddl: false, destructive: false, table: null, where: null, noWhere: false };
-  const lead = /^[\s(]*/.exec(masked)?.[0].length ?? 0;
+  const lead = masked.length - masked.replace(/^[\s(]+/, "").length;
   const head = /^([A-Za-z]+)/.exec(masked.slice(lead))?.[1]?.toLowerCase() ?? "";
   let at = lead;
   let kw = head;
@@ -104,36 +169,58 @@ export function classifyStatement(sql: string, driver: Driver): StatementClass {
     const k = topLevel(masked, /^(?:insert|update|delete|merge|select)\b/i, lead + 4);
     if (k >= 0) {
       at = k;
-      kw = /^([A-Za-z]+)/.exec(masked.slice(k))?.[1]?.toLowerCase() ?? "select";
+      kw = (/^[A-Za-z]+/.exec(masked.slice(k)) as RegExpExecArray)[0].toLowerCase();
     } else kw = "select";
     // data-modifying CTEs (WITH x AS (DELETE …) SELECT …)
-    if (kw === "select" && /\b(?:insert|update|delete)\b/i.test(masked)) {
+    if (kw === "select" && /\b(?:insert|update|delete|merge)\b/i.test(masked)) {
       out.kind = "WITH (writes)";
       out.write = true;
       return out;
     }
   }
   out.kind = kw.toUpperCase();
-  if (kw === "select" || kw === "values" || kw === "table") {
+  if (QUERY_HEADS.has(kw)) {
     // SELECT … INTO creates a table (SQL Server / PostgreSQL); MySQL INTO OUTFILE / @var writes nothing to tables
     const into = topLevel(masked, /^into\b/i, at);
     if (into >= 0 && !/^into\s+(?:outfile|dumpfile|@)/i.test(masked.slice(into, into + 20))) {
       out.kind = "SELECT INTO";
       out.write = true;
       out.table = nameAt(sql, masked, new RegExp(String.raw`^into\s+(?:temp(?:orary)?\s+|unlogged\s+)?(?:table\s+)?(${NAME})`, "i"), into);
+      return out;
     }
+    const call = SIDE_EFFECT_CALL.exec(masked);
+    if (call) return { ...out, kind: `${out.kind} ${call[1] ? call[1].toLowerCase() + "()" : "NEXT VALUE FOR"}`, write: true };
+    // SQL Server runs a batch of statements without separators (`SELECT 1 DELETE FROM t`)
+    const w = driver === "mssql" ? writeWord(masked) : null;
+    if (w) return { ...out, kind: `${out.kind} … ${w}`, write: true };
     return out;
   }
-  if (kw === "explain") {
-    // EXPLAIN ANALYZE <write> executes it
-    if (/^explain\s*(?:\([^)]*\banalyze\b[^)]*\)|\s+analyze\b)/i.test(masked.slice(at))) {
-      const inner = classifyStatement(sql.slice(at).replace(/^\s*explain\s*(?:\([^)]*\)|\s+analyze(?:\s+verbose)?)\s*/i, ""), driver);
+  if (SHOW_HEADS.has(kw)) {
+    // EXPLAIN ANALYZE <write> executes it (PostgreSQL, MySQL; MySQL DESCRIBE / DESC are EXPLAIN)
+    const ex = /^(?:explain|describe|desc)\s*(?:\(([^)]*)\)|\s+(analy[sz]e)\b)/i.exec(masked.slice(at));
+    if (ex && (ex[2] !== undefined || /\banaly[sz]e\b/i.test(ex[1]))) {
+      const inner = classifyStatement(sql.slice(at + ex[0].length).replace(/^\s*verbose\b/i, ""), driver);
       if (inner.write) return { ...inner, kind: "EXPLAIN ANALYZE " + inner.kind };
     }
     return out;
   }
-  if (READ_HEADS.has(kw) || kw === "") return out;
+  if (READ_HEADS.has(kw)) {
+    const rest = masked.slice(at + kw.length);
+    let why: string | null = writeWord(rest);
+    if (kw === "set" && /^\s+(?:global|persist|persist_only|password|default\s+role|@@(?:global|persist))\b/i.test(rest)) why = "GLOBAL";
+    if (kw === "start" && !/^\s+transaction\b/i.test(rest)) why = /^\s+(\w+)/.exec(rest)?.[1]?.toUpperCase() ?? "START";
+    if (kw === "reset" && /^\s+(?:master|slave|replica|binary|persist)\b/i.test(rest)) why = "SERVER";
+    if (kw === "pragma" && (/=/.test(rest) || /^\s+(?:\w+\s*\.\s*)?(?:wal_checkpoint|optimize|incremental_vacuum)\b/i.test(rest))) why = "SET";
+    if (!why) return out;
+    return { ...out, kind: kw === "pragma" || kw === "set" ? `${out.kind} ${why}` : `${out.kind} … ${why}`, write: true };
+  }
+  if (kw === "" && !/[A-Za-z]/.test(masked)) return out;
   out.write = true;
+  if (kw === "") {
+    // not a statement keyword (`{call p}`, a label…): name what it runs when a write word shows it
+    out.kind = writeWord(masked) ?? "";
+    return out;
+  }
   if (kw === "update") {
     out.table = nameAt(sql, masked, new RegExp(String.raw`^update\s+(?:only\s+|low_priority\s+|ignore\s+)*(${NAME})`, "i"), at);
     out.where = whereOf(sql, masked, at);
@@ -181,35 +268,65 @@ export function classifyStatement(sql: string, driver: Driver): StatementClass {
   return out;
 }
 
+/** Number of statements in the text (`;`-separated pieces with code; comments and strings don't count). */
+export function statementCount(sql: string, driver: Driver): number {
+  return pieces(maskCode(sql, driver)).length;
+}
+
 /** True for statements the production confirmation is about (INSERT, UPDATE, DELETE, MERGE, DDL…). */
 export function isWrite(sql: string, driver: Driver): boolean {
   return classifyStatement(sql, driver).write;
 }
 
-/** SQL that estimates how many rows a write touches (PG / MySQL only), or null when there is no cheap way. */
+/** Parts of a written name (`shop.public."my.orders"`, `` `db`.`t` ``, `[dbo].[t]`), quotes removed. */
+export function nameParts(q: string): string[] {
+  const parts: string[] = [];
+  let i = 0;
+  while (i < q.length) {
+    const ch = q[i];
+    const close = ch === '"' ? '"' : ch === "`" ? "`" : ch === "[" ? "]" : "";
+    let part = "";
+    if (close) {
+      let j = i + 1;
+      while (j < q.length && !(q[j] === close && q[j + 1] !== close)) {
+        part += q[j];
+        j += q[j] === close ? 2 : 1;
+      }
+      i = j + 1;
+    } else {
+      while (i < q.length && q[i] !== ".") part += q[i++];
+    }
+    parts.push(part);
+    if (q[i] === ".") i++;
+  }
+  return parts;
+}
+
+/**
+ * SQL that estimates how many rows a write touches (PG / MySQL only), or null when there is no cheap way. Only plain
+ * EXPLAIN (never ANALYZE: nothing runs) and catalog reads; null for text holding more than one statement, so an
+ * estimate can never run a second statement.
+ */
 export function estimateSql(c: StatementClass, sql: string, driver: Driver): { sql: string; format: "pg-json" | "mysql-rows" | "pg-reltuples" | "mysql-table-rows" } | null {
   const body = sql.trim().replace(/;\s*$/, "");
+  if (statementCount(body, driver) !== 1) return null;
   if (driver === "postgres") {
     if (c.kind === "UPDATE" || c.kind === "DELETE" || c.kind === "INSERT" || c.kind === "MERGE") return { sql: `EXPLAIN (FORMAT JSON) ${body}`, format: "pg-json" };
-    if (c.destructive && c.table && (c.kind === "TRUNCATE" || c.kind === "DROP TABLE")) {
-      return { sql: `SELECT c.reltuples::bigint AS n FROM pg_class c WHERE c.oid = to_regclass(${pgText(c.table)})`, format: "pg-reltuples" };
+    if (c.destructive && c.table && (c.kind.startsWith("TRUNCATE") || c.kind === "DROP TABLE")) {
+      return { sql: `SELECT c.reltuples::bigint AS n FROM pg_class c WHERE c.oid = to_regclass(${stringLiteral(c.table, driver)})`, format: "pg-reltuples" };
     }
     return null;
   }
   if (driver === "mysql") {
     if (c.kind === "UPDATE" || c.kind === "DELETE") return { sql: `EXPLAIN ${body}`, format: "mysql-rows" };
-    if (c.destructive && c.table && (c.kind === "TRUNCATE" || c.kind === "DROP TABLE")) {
-      const parts = c.table.split(".").map((p) => p.replace(/^`|`$/g, ""));
+    if (c.destructive && c.table && (c.kind.startsWith("TRUNCATE") || c.kind === "DROP TABLE")) {
+      const parts = nameParts(c.table);
       const t = parts[parts.length - 1];
-      const db = parts.length > 1 ? `'${parts[parts.length - 2].replace(/'/g, "''")}'` : "DATABASE()";
-      return { sql: `SELECT TABLE_ROWS AS n FROM information_schema.TABLES WHERE TABLE_SCHEMA = ${db} AND TABLE_NAME = '${t.replace(/'/g, "''")}'`, format: "mysql-table-rows" };
+      const db = parts.length > 1 ? stringLiteral(parts[parts.length - 2], driver) : "DATABASE()";
+      return { sql: `SELECT TABLE_ROWS AS n FROM information_schema.TABLES WHERE TABLE_SCHEMA = ${db} AND TABLE_NAME = ${stringLiteral(t, driver)}`, format: "mysql-table-rows" };
     }
   }
   return null;
-}
-
-function pgText(s: string): string {
-  return `'${s.replace(/'/g, "''")}'`;
 }
 
 /** Row estimate from an estimate query's first cell(s), or null. */
@@ -387,6 +504,29 @@ const REDIS_WRITES = new Set(
   ).split(" "),
 );
 const REDIS_WRITE_PREFIX = ["INCR", "DECR", "EXPIRE", "PEXPIRE", "RENAME", "HINCRBY", "LPUSH", "RPUSH", "ZREM", "ZPOP", "EVAL", "FCALL"];
+/** Writes the backend's list doesn't name (a superset here: asking once too often is fine, missing one is not). */
+const REDIS_MORE_WRITES = new Set(["XREADGROUP", "PUBLISH", "SPUBLISH", "SAVE", "BGSAVE", "BGREWRITEAOF", "RESTORE-ASKING", "FAILOVER"]);
+/** Subcommands that only read, per container command (anything else changes server state). */
+const REDIS_READ_SUBS: Record<string, string[]> = {
+  CLIENT: ["ID", "INFO", "LIST", "GETNAME", "GETREDIR", "TRACKINGINFO", "HELP", "SETNAME", "SETINFO", "REPLY", "CACHING", "TRACKING", "NO-TOUCH"],
+  CLUSTER: ["INFO", "NODES", "SLOTS", "SHARDS", "KEYSLOT", "COUNTKEYSINSLOT", "GETKEYSINSLOT", "MYID", "MYSHARDID", "LINKS", "REPLICAS", "SLAVES", "COUNT-FAILURE-REPORTS", "HELP"],
+  MODULE: ["LIST", "HELP"],
+  MEMORY: ["USAGE", "STATS", "DOCTOR", "MALLOC-STATS", "HELP"],
+  LATENCY: ["LATEST", "HISTORY", "GRAPH", "DOCTOR", "HISTOGRAM", "HELP"],
+  SLOWLOG: ["GET", "LEN", "HELP"],
+  OBJECT: ["ENCODING", "FREQ", "IDLETIME", "REFCOUNT", "HELP"],
+  XINFO: ["STREAM", "GROUPS", "CONSUMERS", "HELP"],
+  PUBSUB: ["CHANNELS", "NUMSUB", "NUMPAT", "SHARDCHANNELS", "SHARDNUMSUB", "HELP"],
+  COMMAND: ["COUNT", "DOCS", "GETKEYS", "GETKEYSANDFLAGS", "INFO", "LIST", "HELP"],
+};
+/** Read commands of modules (`JSON.GET`, `FT.SEARCH`, `TS.RANGE`…): every other dotted command is a write. */
+const MODULE_READS = new Set(
+  (
+    "GET MGET TYPE STRLEN ARRLEN ARRINDEX OBJLEN OBJKEYS RESP DEBUG SEARCH AGGREGATE EXPLAIN EXPLAINCLI PROFILE INFO " +
+    "_LIST TAGVALS SPELLCHECK DICTDUMP SUGGET SUGLEN SYNDUMP EXISTS MEXISTS RANGE REVRANGE MRANGE MREVRANGE QUERYINDEX " +
+    "CARD COUNT QUERY LIST SCANDUMP CURSOR"
+  ).split(" "),
+);
 /** Commands that wipe a whole database / the server (typed name like DROP / TRUNCATE). */
 const REDIS_DESTRUCTIVE = new Set(["FLUSHDB", "FLUSHALL", "SWAPDB", "SHUTDOWN"]);
 
@@ -401,11 +541,18 @@ export function classifyRedisCommand(line: string): CommandClass {
   const sub = (rest[0] ?? "").toUpperCase();
   const out: CommandClass = { kind: name, write: false, destructive: false, target: rest[0] ?? null, keys: 0 };
   if (!name) return out;
-  if (name === "CONFIG" || name === "ACL" || name === "SCRIPT" || name === "FUNCTION" || name === "XGROUP" || name === "CLIENT" || name === "CLUSTER") {
+  if (name === "CONFIG" || name === "ACL" || name === "SCRIPT" || name === "FUNCTION" || name === "XGROUP") {
     out.kind = sub ? `${name} ${sub}` : name;
     out.target = null;
   }
-  if (REDIS_WRITES.has(name)) out.write = true;
+  if (REDIS_READ_SUBS[name]) {
+    out.kind = sub ? `${name} ${sub}` : name;
+    out.target = null;
+    out.write = !!sub && !REDIS_READ_SUBS[name].includes(sub);
+  }
+  if (REDIS_WRITES.has(name) || REDIS_MORE_WRITES.has(name)) out.write = true;
+  else if (name.includes(".")) out.write = !MODULE_READS.has(name.slice(name.indexOf(".") + 1));
+  else if (name === "GEORADIUS" || name === "GEORADIUSBYMEMBER") out.write = rest.some((a) => /^STORE(?:DIST)?$/i.test(a));
   else if (name === "CONFIG") out.write = sub === "SET" || sub === "REWRITE" || sub === "RESETSTAT";
   else if (name === "ACL") out.write = !["WHOAMI", "LIST", "USERS", "CAT", "GETUSER", "LOG", "GENPASS", "DRYRUN", "HELP"].includes(sub);
   else if (name === "SORT") out.write = rest.some((a) => a.toUpperCase() === "STORE");
@@ -428,6 +575,8 @@ export function classifyKafkaCommand(line: string): CommandClass {
   const w0 = (args[0] ?? "").toLowerCase();
   const w1 = (args[1] ?? "").toLowerCase();
   const out: CommandClass = { kind: w0, write: false, destructive: false, target: null, keys: 0 };
+  // the console's read commands; anything else (a typo, a future command) is treated as a write
+  if (!["", "topics", "groups", "brokers", "describe", "consume", "help"].includes(w0)) out.write = true;
   if (w0 === "produce") {
     out.write = true;
     out.target = args[1] ?? null;

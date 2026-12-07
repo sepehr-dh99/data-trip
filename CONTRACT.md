@@ -1617,3 +1617,134 @@ The web build's initial JavaScript must stay under 400 kB gzip (checked in `scri
 
 ### v0.21.1 (release 0.6.1) — quit guard only for the main window
 The unsaved-files guard (`exit.rs`) asked the frontend whenever *any* window was about to close. When the Vault OIDC sign-in window closed (DataTrip closes it once the login finishes, or the user closes it to cancel), the frontend took that as "close DataTrip" and quit the app. Only the main window (`exit::MAIN_WINDOW`, label `main`) now goes through the question (`exit::guards_close_of`); other windows close normally.
+
+## v0.22 — blank lines separate statements
+
+Bug: two queries separated only by blank lines (the first without a `;`) got one ▶, and run at the cursor sent both
+as one statement. Frontend only (no commands, no server change); the Run SQL file splitter (`sqlfile.rs`) is
+unchanged. Pure logic with node tests (`node scripts/test-sqlsplit.mjs`): `src/sqlsplit.ts`; options in
+`src/ui/sqlutil.ts` (`splitOptionsFor`); `src/ui/runGutter.ts` unchanged apart from a note.
+
+- **Where**: `SplitOptions.blankLines` (default off) + `SplitOptions.dialect` (`postgres` | `mysql` | `sqlite` |
+  `mssql`; absent = generic, the most conservative). `splitOptionsFor` turns it on for the four SQL drivers, so it
+  applies wherever the console splits: run gutter ▶ (incremental `resplitStatements`), run at cursor / Format SQL /
+  insert position (`statementAt`), Run all and the statements of a selection, parameter highlighting, the paging
+  check (one SELECT). Redis / Kafka consoles keep one ▶ per command line. Callers without options (SQL file
+  statement counts, `console.ts` drag and drop) split on `;` only, as before.
+- **`;` is unchanged**: a `;` (outside strings, quoted names, comments, `$tag$` bodies, `[…]`) always ends a statement
+  exactly as before; blank lines only split *inside* what `;` leaves together.
+- **A blank-line split** happens at a run of whitespace containing ≥ 2 line breaks (at least one whitespace-only
+  line; comments around it are fine, blank lines inside a comment / string don't count) after the statement has
+  content, only when **all** of these hold:
+  1. top level: parenthesis depth 0, no open `BEGIN … END` block, no open `CASE … END`, no MySQL client `DELIMITER`
+     other than `;` active (strings, quoted names, comments, dollar bodies are skipped by the scanner anyway);
+  2. the statement so far is not one that runs on into a body: `CREATE` / `ALTER` of a TRIGGER, FUNCTION, PROCEDURE /
+     PROC, EVENT, RULE or PACKAGE (detected before the object kind is settled, e.g. after `OR REPLACE`, `DEFINER=…`);
+     statements starting IF, WHILE, ELSE, ELSEIF, ELSIF, LOOP, REPEAT (T-SQL / MySQL control flow), MERGE; `ALTER
+     DEFAULT PRIVILEGES`;
+  3. its head is complete: WITH has reached its main statement (SELECT / INSERT / UPDATE / DELETE / MERGE / VALUES /
+     TABLE at top level; a WITH right after `AS` / `FOR` — `CREATE … AS WITH`, `CURSOR FOR WITH` — starts a CTE list
+     again); INSERT / REPLACE has its body (VALUES / VALUE / SELECT / WITH (→ CTE rule) / TABLE / SET / EXEC /
+     EXECUTE, or `(SELECT …)`); UPDATE has reached SET; EXPLAIN has reached the explained statement (SELECT, WITH,
+     INSERT, UPDATE, DELETE, MERGE, VALUES, TABLE, EXECUTE, CREATE, DECLARE, REPLACE; then that statement's rules);
+     CREATE TABLE has its column list `(`, AS, LIKE or a query; CREATE VIEW has AS; DECLARE … CURSOR has FOR;
+  4. the statement does not end in a continuation: punctuation other than `)` `]` `}` `?` (comma, `(`, `.`, `=`, `<`,
+     `>`, `+`, `-`, `*` (not a wildcard: after `.` `,` `(` or a keyword — `RETURNING *`, `t.*`), `/`, `||`, `::`,
+     `:` …), or one of the words UNION INTERSECT EXCEPT MINUS ALL DISTINCT AS
+     AND OR NOT XOR ON USING JOIN INNER LEFT RIGHT FULL OUTER CROSS NATURAL LATERAL APPLY STRAIGHT_JOIN FROM WHERE SET
+     SELECT INTO VALUES VALUE BY THEN ELSE WHEN IN IS LIKE ILIKE BETWEEN RETURNING WITH RECURSIVE TABLE OVER PARTITION
+     WINDOW LIMIT OFFSET HAVING GROUP ORDER CASE FOR EACH OF AFTER BEFORE INSTEAD DO ANY SOME EXISTS ESCAPE SIMILAR
+     REGEXP RLIKE GLOB MATCH AT COLLATE INTERVAL TOP NULLS CHARACTER TO ADD MODIFY CHANGE RENAME CONSTRAINT REFERENCES
+     PRIMARY UNIQUE CREATE ALTER TRUNCATE GRANT REVOKE DENY INSERT REPLACE MERGE DELETE EXPLAIN COPY DECLARE CURSOR
+     CALL EXEC EXECUTE DESCRIBE SHOW USE LOCK COMMENT PRAGMA ATTACH DETACH REFRESH PREPARE DEALLOCATE RELEASE BULK IF
+     ELSIF ELSEIF WHILE RETURN RETURNS DIV MOD TEMP TEMPORARY MATERIALIZED VIEW FETCH FILTER WITHIN OUTPUT
+     DISTINCTROW; also `DUPLICATE KEY` / `NO KEY` (→ UPDATE), `END TRY` (→ BEGIN CATCH). Not: `DEFAULT VALUES`, and ON
+     after `=` or in a SET / PRAGMA statement (`SET NOCOUNT ON`). A word after `.` is a name, never a keyword;
+  5. not a SQL Server `GO` line: a statement whose last line is `GO` / `GO n` (alone at its line start) never splits
+     there — GO lines stay inside the statement text as before (the console doesn't split batches on GO);
+  6. the first token after the blank lines (comments skipped) starts a statement in the dialect:
+     - all: SELECT WITH INSERT UPDATE DELETE CREATE ALTER DROP VALUES BEGIN COMMIT ROLLBACK SAVEPOINT RELEASE EXPLAIN;
+     - PostgreSQL also MERGE TRUNCATE GRANT REVOKE COMMENT ANALYZE VACUUM SET SHOW START CALL EXECUTE PREPARE
+       DEALLOCATE DECLARE COPY LOCK REINDEX CLUSTER REFRESH LISTEN NOTIFY UNLISTEN RESET DISCARD CHECKPOINT DO;
+     - MySQL also REPLACE TRUNCATE GRANT REVOKE DESCRIBE ANALYZE OPTIMIZE SET SHOW USE START CALL EXECUTE PREPARE
+       DEALLOCATE DECLARE LOCK UNLOCK;
+     - SQLite also REPLACE ANALYZE VACUUM PRAGMA ATTACH DETACH REINDEX;
+     - SQL Server also MERGE TRUNCATE GRANT REVOKE DENY SET USE SAVE EXEC EXECUTE DECLARE PRINT RAISERROR THROW DBCC
+       WAITFOR IF WHILE;
+     - generic (no dialect) also TRUNCATE GRANT REVOKE SET.
+     With checks: WITH only as `WITH name AS` / `WITH name (` / `WITH RECURSIVE` (not WITH (NOLOCK), WITH TIME ZONE,
+     WITH CHECK OPTION, WITH ROLLUP, WITH ORDINALITY …); DROP only before an object kind (TABLE VIEW INDEX SEQUENCE
+     SCHEMA DATABASE FUNCTION PROCEDURE PROC TRIGGER TYPE USER ROLE DOMAIN EXTENSION MATERIALIZED SERVER EVENT LOGIN
+     COLLATION CONVERSION AGGREGATE OPERATOR POLICY PUBLICATION SUBSCRIPTION RULE STATISTICS TABLESPACE TEXT LANGUAGE
+     OWNED TEMPORARY SYNONYM ASSEMBLY CERTIFICATE CREDENTIAL ACCESS CAST TRANSFORM PACKAGE — so DROP COLUMN /
+     CONSTRAINT / DEFAULT continue an ALTER TABLE), ALTER the same plus SYSTEM, FOREIGN, LARGE, DEFAULT PRIVILEGES;
+     SET never after an UPDATE / INSERT / REPLACE / MERGE / ALTER / CREATE statement or one containing a top-level
+     UPDATE (ON CONFLICT DO UPDATE SET, FOR UPDATE …); REPLACE not before `(` (the function); START only before
+     TRANSACTION; SAVE only before TRAN / TRANSACTION; COMMENT only before ON; USE not before INDEX / KEY; LOCK not
+     before IN; DO only before a string / dollar body or LANGUAGE; ANALYZE not after VACUUM / FREEZE / VERBOSE; IF not
+     after an object kind / COLUMN / CONSTRAINT (`DROP TABLE ↵ IF EXISTS`); MySQL: SELECT / WITH / VALUES / TABLE /
+     REPLACE never split from a CREATE TABLE that has no query / LIKE yet (`CREATE TABLE t (…) SELECT …`). TABLE and
+     DESC are not statement starts (ORDER BY x ↵ DESC).
+- **Blocks**: BEGIN opens a block — PostgreSQL only `BEGIN ATOMIC`; MySQL only inside a routine / an open block /
+  after a `label:`; SQLite only in a trigger / open block; SQL Server and generic unless followed by TRANSACTION, TRAN,
+  WORK, DEFERRED, IMMEDIATE, EXCLUSIVE, ISOLATION, READ, DISTRIBUTED, DIALOG, CONVERSATION (or `;`). Open BEGIN blocks
+  carry past `;` (a procedure body with `;`s keeps its blank lines together until its END); CASE counts within its
+  statement. END closes the innermost CASE, else BEGIN; END CASE closes a CASE; END IF / LOOP / WHILE / REPEAT / FOR /
+  CONVERSATION close nothing counted. A MySQL `DELIMITER x` line (x ≠ `;`, at a line start) turns blank-line splitting
+  off until `DELIMITER ;` (the text is still split on `;` exactly as before).
+- **The split**: the first statement ends at its last token / trailing comment before the blank run (`terminated:
+  false`, `endWithTerminator = end`); the next starts at the first non-whitespace after it (a comment there is its
+  leading comment), its ▶ on its first non-comment line (`contentStart`, v0.20). Run at the cursor on the blank lines
+  between two statements: today's gap rule — the closest statement before the caret, else the one after (`statementAt`);
+  the gutter highlights no statement there (`activeRunStmt`).
+- **Incremental**: `Statement` gains `decidedBy` (the text before it decided the statement and its following boundary;
+  `endWithTerminator` for a `;`, past the next statement's first token(s) for blank lines, length + 1 for the last) and
+  `carry` (open BEGIN blocks × 2 + 1 for an active DELIMITER, after the `;`). `resplitStatements` keeps the statements
+  with `decidedBy ≤ change.fromA`, resumes at the boundary after them (after the `;` with its carry, or at the next
+  statement's start with neutral state) and stops at the first boundary after the change that was an old boundary with
+  the same state. Equal to a full split (randomized edit tests per dialect); a plain full split costs about the same
+  as before, with `blankLines` ≈ 1.3–1.5×.
+- **Known conservative cases** (no split; add a `;`): a SET after an UPDATE / INSERT / ALTER / CREATE statement; any
+  statement after a routine, IF / WHILE, MERGE or ALTER DEFAULT PRIVILEGES; after an unclosed BEGIN (generic, SQL
+  Server) or `(`. **Known splits that may surprise**: MySQL `ALTER TABLE t ↵ DROP INDEX i` (INDEX is an object kind;
+  both halves then fail); SQL Server batches that use variables across blank lines (`DECLARE @x …` ↵ `SELECT @x`) now
+  run as separate statements, as they already did with `;`.
+- **Dialect lexing** (all splits, `;` included; `splitOptionsFor` sets them): `SplitOptions.dashCommentSpace` — MySQL /
+  MariaDB `--` starts a comment only before whitespace, a control character or the end (`SELECT 5--1; DELETE FROM t`
+  is two statements; before, `--1; DELETE…` was taken for a comment and merged them); `SplitOptions.nestedComments`
+  (default true) — block comments nest in PostgreSQL and SQL Server, not in MySQL / SQLite (there the first `*/` ends
+  the comment); `SplitOptions.bracketEscapes` (default true) — `]]` inside `[…]` is an escaped `]` in SQL Server,
+  SQLite's `[names]` have no escape (`[a]]` ends at the first `]`). Tested against an independent reference lexer
+  (random texts, every dialect, with and without blank-line rules).
+
+## SQL safety — TypeScript (tests, coverage gate, real-DB fixtures)
+
+See [docs/sql-safety-ts.md](docs/sql-safety-ts.md). `npm run test:sql` runs the SQL tests with 100 % line and branch
+coverage required for the modules in `scripts/sql-coverage.json` (CI: `check` job) and writes
+`target/sql-fixtures/ts-*.jsonl` for the real-database harness. Pure modules split out for it (no behaviour change):
+`src/ui/runSafety.ts` (risky / read-only / typed-transaction decisions of the console), `src/ui/explainSql.ts` (EXPLAIN
+wrappers and the BEGIN … ROLLBACK every ANALYZE runs in), `src/ui/sqlTemplates.ts` (statements the UI writes or runs by
+itself), `designerSql.applyPlan` (Apply order). Every SQL-building or SQL-deciding module added later goes into
+`scripts/sql-coverage.json`.
+
+## SQL safety — Rust (tests, real-database harness, coverage gate)
+
+See [docs/sql-safety.md](docs/sql-safety.md). No command, argument or wire-type change. Behaviour changes:
+
+- **Grid edits** (`apply_edits`): every UPDATE / DELETE must affect exactly one row, otherwise all edits of the call
+  are rolled back (savepoint inside a manual transaction) and the error says how many rows matched; a NULL key
+  value is refused (`Cannot change a row whose key column <c> is NULL`); PostgreSQL column types are only used in
+  `CAST($n AS <type>)` when they are plain type names (`Invalid column type: …` otherwise). SQL Server counts
+  the statement's own rows (not its triggers').
+- **Read-only sessions**: the statement guard (hosted PostgreSQL / MySQL and now every SQL Server read-only
+  session, desktop included) is dialect-aware (`crates/datatrip-core/src/sqlguard.rs`): one statement, read-only
+  first word, no write / lock / side-effect word or quoted name anywhere, under every lexing mode of the server.
+  `SHOW …` (MySQL `SHOW CREATE …`) is accepted on hosted read-only MySQL; MySQL `'a\'b'` literals are refused
+  there (write `'a''b'`). Redis read-only refuses the same writes as the frontend's `classifyRedisCommand`.
+- **Export as SQL**: MySQL doubles backslashes in string literals; SQL Server writes non-ASCII strings as `N'…'`.
+- **Run SQL file splitter**: MySQL `--` is a comment only before whitespace; block comments nest only on
+  PostgreSQL / SQL Server; `]]` escapes `]` only on SQL Server (same rules as `src/sqlsplit.ts`).
+- **Import**: a PostgreSQL target type that isn't a plain type name binds without a cast.
+- CI: `.github/workflows/sql-safety.yml` (PostgreSQL 16 + 13, MySQL 8.4, MariaDB 11, SQL Server 2022, SQLite);
+  the gated modules are listed in `scripts/rust-sql-coverage.json`; the standard fixture is
+  `docs/sql-fixture-schema.json`.

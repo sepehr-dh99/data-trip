@@ -2,6 +2,8 @@
 import type { ColumnMeta, ConnectionConfig, Driver, SchemaNode, TableNode } from "../types";
 import { splitStatements } from "../sqlsplit";
 import type { SplitOptions } from "../sqlsplit";
+import { maskCode } from "./params";
+import { classifyStatement, statementCount } from "./prodSafety";
 
 export function quoteIdent(driver: Driver, name: string): string {
   switch (driver) {
@@ -143,14 +145,18 @@ export function detectEditContext(
   schemas: SchemaNode[],
   defaultSchema: string | null,
   readOnly: boolean,
+  driver: Driver | null = null,
 ): EditDetection {
   const none = (reason: string): EditDetection => ({ ctx: null, reason });
   if (readOnly) return none("Read-only connection");
   const sql = stripComments(statement).trim();
   const m = SIMPLE_SELECT.exec(sql);
   if (!m || REJECT.test(sql)) return none("Read-only result: editing needs a simple single-table SELECT");
-  const parts = m[2].split(/\s*\.\s*/).map(unquote);
-  const tname = parts[parts.length - 1];
+  const raw = m[2].split(/\s*\.\s*/);
+  const parts = raw.map(unquote);
+  // PostgreSQL folds an unquoted name to lower case: `FROM Orders` is the table orders, never "Orders" (edits must
+  // go to the table the SELECT read).
+  const tname = driver === "postgres" && !/^["`[]/.test(raw[raw.length - 1].trim()) ? parts[parts.length - 1].toLowerCase() : parts[parts.length - 1];
   const sname = parts.length >= 2 ? parts[parts.length - 2] : null;
   let found: { s: SchemaNode; t: TableNode } | null = null;
   const lower = (x: string): string => x.toLowerCase();
@@ -408,8 +414,8 @@ export function parseFilterable(statement: string, driver: Driver): ParsedSelect
   const prefix = statement.slice(0, real.s);
   const body = blankComments(statement.slice(real.s), first.filter((t) => t.s >= real.s)
     .map((t) => ({ ...t, s: t.s - real.s, e: t.e - real.s })));
-  const toks = lex(body, driver);
-  if (!toks) return null;
+  // the body lexed once already (comments only blanked): it lexes again
+  const toks = lex(body, driver) as Tok[];
   while (toks.length && toks[toks.length - 1].k === "op" && toks[toks.length - 1].text === ";") toks.pop();
   if (toks.some((t) => t.k === "op" && t.text === ";")) return null;
   if (toks.length < 4 || toks[0].k !== "word" || toks[0].text !== "select") return null;
@@ -465,7 +471,6 @@ export function parseFilterable(statement: string, driver: Driver): ParsedSelect
   // everything between the table reference and the first clause must be empty
   const firstClause = [whereAt, orderAt, tailAt].filter((x) => x >= 0).sort((a, b) => a - b)[0];
   if (firstClause === undefined ? i < toks.length : firstClause !== i) return null;
-  if (whereAt < 0 && orderAt < 0 && tailAt < 0 && i < toks.length) return null;
   const stop = (from0: number): number => {
     const nexts = [orderAt, tailAt].filter((x) => x > from0);
     return nexts.length ? Math.min(...nexts) : toks.length;
@@ -474,7 +479,6 @@ export function parseFilterable(statement: string, driver: Driver): ParsedSelect
   const where = whereAt >= 0 ? text(whereAt + 1, stop(whereAt)) : "";
   const order = orderAt >= 0 ? text(orderAt + 2, tailAt > orderAt ? tailAt : toks.length) : "";
   const tail = tailAt >= 0 ? text(tailAt, toks.length) : "";
-  if (orderAt >= 0 && whereAt >= 0 && orderAt < whereAt) return null;
   const table = parts[parts.length - 1];
   return {
     prefix,
@@ -492,6 +496,18 @@ export function buildFilteredSql(p: ParsedSelect, where: string, order: string):
   const w = where.trim().replace(/;+\s*$/, "").trim();
   const o = order.trim().replace(/;+\s*$/, "").trim();
   return p.prefix + [p.head, w ? "WHERE " + w : "", o ? "ORDER BY " + o : "", p.tail].filter(Boolean).join("\n");
+}
+
+/**
+ * Why a filtered statement (buildFilteredSql with the user's WHERE / ORDER BY text) must not run, or null. The filter
+ * bar runs it without the write confirmations, so the text may only filter: one statement (no `;` ending the SELECT
+ * to start another) that only reads (no side-effect calls, no SQL Server batch hidden in it).
+ */
+export function filterProblem(sql: string, driver: Driver): string | null {
+  if (statementCount(sql, driver) !== 1) return "A filter can't contain another statement — remove the ;";
+  const c = classifyStatement(sql, driver);
+  if (c.write) return `A filter can only read rows (this one runs ${c.kind})`;
+  return null;
 }
 
 export interface OrderItem {
@@ -532,7 +548,6 @@ export function parseOrderItems(order: string, driver: Driver): OrderItem[] {
       nulls = "NULLS " + w(end - 1).toUpperCase();
       end -= 2;
     }
-    if (end === 0) continue;
     const expr = order.slice(g[0].s, g[end - 1].e);
     // plain column: name(.name)* with nothing else
     let col: string | null = null;
@@ -627,77 +642,34 @@ export function filterCompletions(
 
 // ---------------------------------------------------------------- paging helpers (v0.10)
 
-/** Statement-splitter options for a driver's dialect. */
+/** Statement-splitter options for a driver's dialect (v0.22: the console's, so blank lines separate statements too). */
 export function splitOptionsFor(driver: Driver): SplitOptions {
   switch (driver) {
     case "postgres":
-      return { brackets: false, dollarQuotes: true };
+      return { brackets: false, dollarQuotes: true, blankLines: true, dialect: "postgres" };
     case "mysql":
-      return { brackets: false, dollarQuotes: false, backslashEscapes: true, hashComments: true };
+      return { brackets: false, dollarQuotes: false, backslashEscapes: true, hashComments: true, dashCommentSpace: true, nestedComments: false, blankLines: true, dialect: "mysql" };
+    case "sqlite":
+      return { brackets: true, bracketEscapes: false, dollarQuotes: false, nestedComments: false, blankLines: true, dialect: "sqlite" };
+    case "mssql":
+      return { brackets: true, dollarQuotes: false, blankLines: true, dialect: "mssql" };
     default:
       return { brackets: true, dollarQuotes: false };
   }
 }
 
-/** Replaces comments and the insides of string / quoted-identifier literals with spaces (same length). */
-function maskSql(sql: string, driver: Driver): string {
-  const out: string[] = [];
-  const n = sql.length;
-  const bs = driver === "mysql";
-  let i = 0;
-  const blank = (from: number, to: number): void => {
-    for (let k = from; k < to; k++) out.push(sql[k] === "\n" ? "\n" : " ");
-  };
-  while (i < n) {
-    const c = sql[i];
-    const d = sql[i + 1];
-    if (c === "-" && d === "-") {
-      let j = i;
-      while (j < n && sql[j] !== "\n") j++;
-      blank(i, j);
-      i = j;
-    } else if (c === "/" && d === "*") {
-      let j = sql.indexOf("*/", i + 2);
-      j = j < 0 ? n : j + 2;
-      blank(i, j);
-      i = j;
-    } else if (c === "'" || c === '"' || c === "`" || (c === "[" && (driver === "mssql" || driver === "sqlite"))) {
-      const close = c === "[" ? "]" : c;
-      let j = i + 1;
-      while (j < n) {
-        if (bs && c === "'" && sql[j] === "\\") {
-          j += 2;
-          continue;
-        }
-        if (sql[j] === close) {
-          if (sql[j + 1] === close && c !== "[") {
-            j += 2;
-            continue;
-          }
-          break;
-        }
-        j++;
-      }
-      j = Math.min(n, j + 1);
-      out.push(c);
-      blank(i + 1, Math.max(i + 1, j - 1));
-      if (j - 1 > i) out.push(sql[j - 1] === close ? close : " ");
-      i = j;
-    } else {
-      out.push(c);
-      i++;
-    }
-  }
-  return out.join("");
-}
-
-/** The statement's text when it is exactly one SELECT / WITH query, else null. */
+/**
+ * The statement's text when it is exactly one SELECT / WITH query that only reads, else null. The paging and count
+ * wrappers re-run the statement (every page, Count rows): anything the classifier calls a write (data-modifying
+ * CTEs, SELECT … INTO, side-effect calls such as nextval(), SQL Server batches) is never wrapped.
+ */
 function singleSelect(driver: Driver, sql: string): { text: string; masked: string } | null {
   if (driver === "redis" || driver === "kafka") return null;
   const stmts = splitStatements(sql, splitOptionsFor(driver));
   if (stmts.length !== 1) return null;
   const text = stmts[0].text;
-  const masked = maskSql(text, driver);
+  const masked = maskCode(text, driver);
+  if (masked.includes(";") || classifyStatement(text, driver).write) return null;
   const head = /^[\s(]*([A-Za-z]+)/.exec(masked);
   if (!head) return null;
   const kw = head[1].toLowerCase();
@@ -705,8 +677,6 @@ function singleSelect(driver: Driver, sql: string): { text: string; masked: stri
   // SELECT ... INTO creates a table; FOR UPDATE / SHARE cannot sit in a subquery.
   if (/\binto\b/i.test(masked) && kw === "select") return null;
   if (/\bfor\s+(update|share|no\s+key\s+update|key\s+share)\b/i.test(masked)) return null;
-  // data-modifying CTEs
-  if (kw === "with" && /\b(insert|update|delete|merge)\b/i.test(masked)) return null;
   // PG: EXPLAIN / VALUES are not SELECTs and were excluded above; MSSQL cannot nest WITH in a derived table.
   if (driver === "mssql" && kw === "with") return null;
   return { text, masked };
@@ -719,7 +689,7 @@ function hasTopLevelOrder(masked: string): boolean {
     const c = masked[i];
     if (c === "(") depth++;
     else if (c === ")") depth--;
-    else if (depth === 0 && (c === "o" || c === "O") && /^order\s+by\b/i.test(masked.slice(i, i + 24)) && !/\w/.test(masked[i - 1] ?? " ")) return true;
+    else if (depth === 0 && (c === "o" || c === "O") && /^order\s+by\b/i.test(masked.slice(i, i + 24)) && !/\w/.test(masked.charAt(i - 1))) return true;
   }
   return false;
 }

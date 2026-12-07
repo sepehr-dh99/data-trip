@@ -267,6 +267,14 @@ function lits(i: CopyInput): string[][] {
   return i.rows.map((r) => i.columns.map((c, k) => sqlLiteral(r[k], c.typeName, i.driver)));
 }
 
+/**
+ * True for a binary cell the backend cut at 4096 bytes (`0x…` + "…", CONTRACT.md "Values on the wire"): written back
+ * it would store the wrong bytes, so INSERT / UPDATE leave its row out.
+ */
+export function truncatedBinary(v: Cell, typeName: string): boolean {
+  return typeof v === "string" && isBinaryType(typeName) && /^0x[0-9a-fA-F]*…$/.test(v);
+}
+
 function insert(i: CopyInput): string {
   const table = i.table || TABLE_PLACEHOLDER;
   // A known table: computed columns (no table column behind them) cannot be inserted.
@@ -274,7 +282,11 @@ function insert(i: CopyInput): string {
   if (!cols.length) return `-- None of the selected columns is a column of ${table}.`;
   const names = cols.map((x) => colIdent(x.c, i.driver)).join(", ");
   return i.rows
-    .map((r) => `INSERT INTO ${table} (${names}) VALUES (${cols.map((x) => sqlLiteral(r[x.k], x.c.typeName, i.driver)).join(", ")});`)
+    .map((r, ri) => {
+      const cut = cols.find((x) => truncatedBinary(r[x.k], x.c.typeName));
+      if (cut) return `-- Row ${ri + 1} left out: ${cut.c.name} holds binary data shortened for display (over 4096 bytes).`;
+      return `INSERT INTO ${table} (${names}) VALUES (${cols.map((x) => sqlLiteral(r[x.k], x.c.typeName, i.driver)).join(", ")});`;
+    })
     .join("\n");
 }
 
@@ -300,10 +312,15 @@ function update(i: CopyInput): string {
   }
   const table = i.table || TABLE_PLACEHOLDER;
   const keyIdents = key.columns.map((c) => colIdent(c, i.driver));
+  const keyText = key.columns.map((c) => c.source ?? c.name).join(", ");
   return i.rows
     .map((r, ri) => {
       const kv = key.rows[ri] ?? [];
-      const kl = key.columns.map((c, k) => sqlLiteral(kv[k] ?? null, c.typeName, i.driver));
+      // Every key column needs a value: `key IS NULL` (a missing value or a NULL in a unique key) could match many rows.
+      if (key.columns.some((_, k) => kv[k] === null || kv[k] === undefined)) return `-- Row ${ri + 1} left out: no value for its key (${keyText}).`;
+      const cut = set.find((x) => truncatedBinary(r[x.k], x.c.typeName));
+      if (cut) return `-- Row ${ri + 1} left out: ${cut.c.name} holds binary data shortened for display (over 4096 bytes).`;
+      const kl = key.columns.map((c, k) => sqlLiteral(kv[k], c.typeName, i.driver));
       const assign = set.map((x) => `${colIdent(x.c, i.driver)} = ${sqlLiteral(r[x.k], x.c.typeName, i.driver)}`).join(", ");
       return `UPDATE ${table} SET ${assign} WHERE ${conjunction(keyIdents, kv, kl)};`;
     })
