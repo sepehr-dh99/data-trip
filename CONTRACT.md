@@ -1751,3 +1751,6 @@ See [docs/sql-safety.md](docs/sql-safety.md). No command, argument or wire-type 
 
 ### v0.23 — MySQL `_bin` collation text
 MySQL sets the BINARY flag on text columns with a `_bin` collation (e.g. `utf8mb4_bin`), and sqlx 0.8 reports them as VARBINARY / BLOB without exposing the character set, so their values were shown as `0x…` hex. Found by the real-database edit tests. `db/mysql.rs` `binary_as_text` now sends a BINARY/BLOB-typed value as text when its bytes are valid UTF-8 with no control characters other than tab / CR / LF; real binary data (and BIT / GEOMETRY) stays `0x…`. Grid edits are unaffected (they use the catalog type, and the same bytes are written back); the value viewer opens such text in Text / JSON mode (`valueFormat.defaultMode` only picks Hex for `0x…` values or non-text cells of binary columns).
+
+### v0.23 — SQL Server negative decimals
+tiberius' `Display` for `Numeric` prints a sign on both the integer and the fractional part (`-5.25` became `-5.-25`), so negative DECIMAL / NUMERIC values from SQL Server showed wrong in the grid and broke SQL export, Copy as and re-import. Found by the real-database export round-trip test. `db/mssql.rs` `numeric_text` now formats the unscaled value and scale itself.

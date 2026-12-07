@@ -123,7 +123,7 @@ fn cell_to_value(row: &tiberius::Row, idx: usize, data: &ColumnData<'static>) ->
             None => Value::Null,
         },
         ColumnData::Numeric(v) => match v {
-            Some(n) => Value::String(n.to_string()),
+            Some(n) => Value::String(numeric_text(n.value(), n.scale())),
             None => Value::Null,
         },
         // VERIFY: `XmlData` implements Display in tiberius 0.12.
@@ -158,6 +158,21 @@ fn cell_to_value(row: &tiberius::Row, idx: usize, data: &ColumnData<'static>) ->
         }
         _ => Value::String("<unsupported>".to_string()),
     }
+}
+
+/// A SQL Server DECIMAL / NUMERIC as text, from its unscaled value and scale. tiberius' own `Display` prints
+/// negative values with a sign on both parts (`-5.25` as `-5.-25`), which showed wrong in the grid and broke SQL
+/// export / Copy as of negative decimals (found by the real-database export round-trip test).
+pub(crate) fn numeric_text(value: i128, scale: u8) -> String {
+    let digits = value.unsigned_abs().to_string();
+    let sign = if value < 0 { "-" } else { "" };
+    let scale = scale as usize;
+    if scale == 0 {
+        return format!("{sign}{digits}");
+    }
+    let padded = format!("{:0>width$}", digits, width = scale + 1);
+    let (int_part, frac) = padded.split_at(padded.len() - scale);
+    format!("{sign}{int_part}.{frac}")
 }
 
 pub fn stream<'a>(
@@ -392,4 +407,30 @@ pub fn list_server_objects<'a>(
             })
         })])
     })
+}
+
+#[cfg(test)]
+mod numeric_tests {
+    use super::numeric_text;
+
+    #[test]
+    fn decimals_print_with_one_sign_and_leading_zeros() {
+        assert_eq!(numeric_text(-525, 2), "-5.25");
+        assert_eq!(numeric_text(123450, 2), "1234.50");
+        assert_eq!(numeric_text(0, 2), "0.00");
+        assert_eq!(numeric_text(-5, 2), "-0.05");
+        assert_eq!(numeric_text(5, 3), "0.005");
+        assert_eq!(numeric_text(-42, 0), "-42");
+        assert_eq!(numeric_text(7, 0), "7");
+        // 36 digits at scale 10: 26 before the point, 10 after.
+        let big = (i128::MAX / 1000).to_string();
+        assert_eq!(
+            numeric_text(i128::MAX / 1000, 10),
+            format!("{}.{}", &big[..26], &big[26..])
+        );
+        assert_eq!(
+            numeric_text(-99_999_999_999_999_999_999_999_999_999_999_999_999, 38),
+            "-0.99999999999999999999999999999999999999"
+        );
+    }
 }
