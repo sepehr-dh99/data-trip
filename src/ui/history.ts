@@ -2,8 +2,12 @@ import { api } from "../api";
 import type { HistoryEntry } from "../types";
 import { clear, debounce, errMsg, h, icon } from "./dom";
 import { getSettings } from "./settings";
-import { compareNote, compareRun, earlierRuns, fmtMs, isSlow, regressionText, runBars } from "./perfHistory";
 import type { Comparison } from "./perfHistory";
+
+// v0.24: slow marks / runs comparison (perfHistory.ts) load with the panel's first refresh — not in the initial bundle
+type PerfHistory = typeof import("./perfHistory");
+let perfHistory: PerfHistory | null = null;
+const loadPerfHistory = async (): Promise<PerfHistory> => (perfHistory ??= await import("./perfHistory"));
 import "../styles/perf.css";
 
 /** Window event fired after history entries were deleted elsewhere (Settings › Clear history): panels refresh. */
@@ -119,7 +123,10 @@ export class HistoryPanel {
     try {
       const q = this.search.value.trim();
       const conn = this.allScope ? null : this.connId;
-      const items = this.slowOnly ? await api.slowHistory(conn, q === "" ? null : q, getSettings().performance.slowMs, 200) : await api.listHistory(conn, q === "" ? null : q, 200);
+      const [items] = await Promise.all([
+        this.slowOnly ? api.slowHistory(conn, q === "" ? null : q, getSettings().performance.slowMs, 200) : api.listHistory(conn, q === "" ? null : q, 200),
+        loadPerfHistory(),
+      ]);
       if (my !== this.seq) return;
       this.items = items;
       this.render(items);
@@ -140,6 +147,7 @@ export class HistoryPanel {
 
   /** Runs of the fingerprints of slow entries (and the expanded one) — local history only, at most 12 lookups. */
   private async loadRuns(items: HistoryEntry[], my: number): Promise<void> {
+    const { isSlow } = await loadPerfHistory();
     const slowMs = getSettings().performance.slowMs;
     const want = new Map<string, HistoryEntry>();
     for (const e of items) {
@@ -158,12 +166,14 @@ export class HistoryPanel {
     if (changed && my === this.seq) this.render(this.items);
   }
 
-  private comparison(e: HistoryEntry): Comparison | null {
+  private comparison(ph: PerfHistory, e: HistoryEntry): Comparison | null {
+    const { compareRun, earlierRuns } = ph;
     const runs = e.fingerprint ? this.runs.get(e.fingerprint) : undefined;
     return runs ? compareRun(e.elapsedMs, earlierRuns(e, runs), getSettings().performance.regression) : null;
   }
 
-  private compareView(e: HistoryEntry): HTMLElement {
+  private compareView(ph: PerfHistory, e: HistoryEntry): HTMLElement {
+    const { compareNote, compareRun, earlierRuns, fmtMs, runBars } = ph;
     const st = getSettings().performance;
     const runs = e.fingerprint ? this.runs.get(e.fingerprint) : undefined;
     if (!runs) return h("div", { class: "hist-cmp" }, h("div", { class: "hist-cmp-note" }, e.fingerprint ? "Loading the runs of this query…" : "This entry was recorded before runs were compared."));
@@ -207,6 +217,9 @@ export class HistoryPanel {
 
   private render(items: HistoryEntry[]): void {
     clear(this.list);
+    // refresh() loads it before the first render
+    const ph = perfHistory as PerfHistory;
+    const { fmtMs, isSlow, regressionText } = ph;
     if (items.length === 0) {
       this.list.appendChild(h("div", { class: "empty-note" }, this.slowOnly ? `No runs above ${fmtMs(getSettings().performance.slowMs)}.` : "No queries yet. Run something and it will show up here."));
       return;
@@ -216,7 +229,7 @@ export class HistoryPanel {
     for (const it of items) {
       // v0.24: slow mark (Settings › Performance), regression against the median of earlier runs, runs comparison
       const slow = isSlow(it.elapsedMs, slowMs);
-      const reg = it.ok && slow ? regressionText(this.comparison(it) ?? { medianMs: null, factor: null, regression: false, baseline: 0 }) : null;
+      const reg = it.ok && slow ? regressionText(this.comparison(ph, it) ?? { medianMs: null, factor: null, regression: false, baseline: 0 }) : null;
       const open = this.openId === it.id;
       const cmpBtn = it.fingerprint
         ? h("button", { class: "hist-cmp-btn", type: "button", title: "Compare with earlier runs of this query", "aria-expanded": String(open), onclick: (ev: Event) => {
@@ -242,7 +255,7 @@ export class HistoryPanel {
         h("div", { class: "hist-sql" }, it.sql.trim()),
         reg ? h("div", { class: "hist-reg" }, `↑ ${reg}`) : null,
         it.ok ? null : h("div", { class: "hist-err" }, it.error ?? "Error"),
-        open ? this.compareView(it) : null,
+        open ? this.compareView(ph, it) : null,
       );
       // Only the first click of a double-click inserts; the double-click then runs.
       row.addEventListener("click", (e) => {

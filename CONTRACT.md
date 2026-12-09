@@ -1805,6 +1805,87 @@ TABLE_STATS_TTL_MS                                // 10 min
     path head, SQL Server default schema, MySQL database, SQLite `main`), else the only table of that name in any
     schema; undefined when unknown / ambiguous.
 
+### History runs (slow marks, regressions, My slow queries)
+
+| command | args | returns |
+|---|---|---|
+| history_runs | connectionId: string\|null, sql, limit | HistoryEntry[] |
+| slow_history | connectionId: string\|null, search: string\|null, minElapsedMs, limit | HistoryEntry[] |
+| session_backend | sessionId | number\|null |
+
+- `HistoryEntry.fingerprint: string|null` — normalized query (`crates/datatrip-core/src/query_fingerprint.rs`, pure,
+  coverage-gated): comments / whitespace dropped, literals and parameters → `?`, words lower-cased (quoted names kept),
+  `IN (…)` folded, alike `VALUES` tuples folded, DataTrip's paging wrapper removed. Stored with every new history row;
+  opening an older `history.db` adds the column (`ADD COLUMN`, rows kept) and back-fills it (`PRAGMA user_version` =
+  fingerprint version, so a later normalization change re-fingerprints). SQL in `store_sql.rs` (gated); real-file test
+  `tests/sql_history_fingerprint.rs`.
+- `history_runs`: entries with the fingerprint of `sql` (one connection, or all when null), newest first. `slow_history`:
+  entries with `elapsedMs >= minElapsedMs` (History › Slow only, My slow queries), newest first. Both read the local
+  history only — nothing is sent to a data source. Web: limits capped at 500, `sql` ≤ 256 KiB.
+- `session_backend`: the server id of a session's connection (PostgreSQL pid, MySQL connection id, SQL Server session
+  id) for "Still running"; sends nothing; null when unknown.
+
+### Settings and per data source flags
+
+- `settings.json` `performance` (`src/ui/perfSettings.ts`, pure, gated; Settings › Performance, `perfSettingsUi.ts`):
+  `{ warn: true, warnRows: 100000|1000000|10000000 = 1000000, checkSelect: true, stillAfter: 3|5|10|30 = 5,
+  showWait: true, notify: true, slowMs: 1000|2000|5000|10000 = 2000, regression: 2|3|5 = 3, prodStrict: true }`.
+  Unknown keys dropped, bad values → defaults. `prodStrict` on a production data source: warning threshold ÷ 10
+  (100k by default), Still running after at most 3 s.
+- `ConnectionConfig.performance: PerformanceOptions | null` (model.rs, beside `production`): `{ warn = true, wait = true,
+  insights = false }`. `insights` turns on when the Performance tab of the source is first opened (the config is saved
+  with it). SQLite: no live wait, no insights (warning only).
+
+### Pre-run guard (console Run)
+
+- Pure part `src/ui/perfGuard.ts` (gated); glue `perfConsole.ts`, loaded with the first run (dynamic import). Runs
+  after the parameters popover and before the production / risky confirmations; never in a manual or typed transaction,
+  never for Redis / Kafka, cross-source statements or production writes (those get the estimate in their single
+  confirmation instead: a "Reads ~83M rows · Seq Scan …" line from the same plain EXPLAIN).
+- Candidates: one SELECT (plain reads; only with `checkSelect`), UPDATE, DELETE. The tables after FROM / JOIN / UPDATE /
+  USING are looked up in the cached table statistics (`peekTableStats`, else `getTableStats` raced against 1 s): all
+  known and together under the threshold → the statement runs with **zero extra round-trips**. Otherwise one plain
+  EXPLAIN (never ANALYZE; SQL Server `SHOWPLAN_XML`, SQLite `EXPLAIN QUERY PLAN`) on the console's session with a 1.5 s
+  timeout; a timeout / error lets the run go ahead. The plan's scanned rows above the threshold → the warning chip under
+  the statement: "Scans ~83M rows · Seq Scan on payments …" with **Run anyway ↵**, **Explain** (plan view; nothing
+  runs), **Add LIMIT 500** (plain SELECT only; writes `LIMIT 500` / SQL Server `TOP (500)` into the editor and checks the
+  new plan again) and **✕ / Esc** (nothing runs; ⌥-click: never warn for this exact statement again this session).
+  The user's SQL is never changed without the Add LIMIT click; the guard never blocks without a visible choice.
+
+### While running / after
+
+- "Still running" (`stillRunning`) after `stillAfter` seconds: elapsed time, Explain plan (a second session — the
+  explorer's — never the running statement's: PostgreSQL plain EXPLAIN, MySQL `EXPLAIN FOR CONNECTION`, SQL Server the
+  running request's plan), Cancel; with `showWait` and the source's `wait` flag, every 2 s the live wait from the second
+  session (`liveWaitSql`: `pg_stat_activity` + `pg_blocking_pids`, PROCESSLIST + `sys.innodb_lock_waits`,
+  `sys.dm_exec_requests`) and, for a lock, the blocking session with "Open Sessions & locks".
+- Runs over 30 s that end in a tab that isn't shown (or while DataTrip is in the background) → toast / system
+  notification (`notify`).
+- After a run ≥ `slowMs`: a "slow" chip on its result tab (`slow · 3.4×` when it is a regression); History marks slow
+  entries, has **Slow only**, and expands an entry into its runs chart (median line, ≤ 12 newest runs), the note,
+  Explain, Open in console and All runs. Regression = this run ≥ `regression` × the median of **at least 3** earlier
+  successful runs of the same fingerprint (`perfHistory.ts`, pure, gated; failed runs are never a baseline).
+
+### Performance tab (insights)
+
+- `TabPane.kind = "performance"`, one per data source, `src/ui/perfPane.ts` loaded on first open (dynamic import), not
+  restored on launch. Opened from the explorer's data source menu › Performance insights, ⌘K "Performance insights of
+  <source>" / "My slow queries" (section `mine`), the app menu (and macOS native menu) Performance insights, and the
+  remappable keymap action `performance` (no default binding).
+- Its own read-only session; every statement is one read of statistics views / catalogs from `src/ui/perfSql.ts`
+  (pure, gated; every statement runs on PostgreSQL 13 / 16, MySQL 8.4, MariaDB 11 and SQL Server 2022 in
+  `ts-perf.jsonl`, both the Ready and Not set up paths through `when` probes). Sections: Top queries
+  (`pg_stat_statements` since reset; `events_statements_summary_by_digest` since start; Query Store last hour / 24 h /
+  7 days, else the plan cache; "Last hour" on PostgreSQL / MySQL = the difference of DataTrip's own readings, one every
+  5 minutes while the tab is open), Indexes (unused since reset / start, duplicate or prefix-covered; primary keys,
+  unique indexes and constraint indexes never listed), Tables & vacuum / Tables (dead rows, autovacuum, DATA_FREE,
+  SQL Server fragmentation on request), Transactions (open > 5 min, blocking, holds back vacuum), Cache & I/O, and My
+  slow queries (local history grouped by fingerprint: runs, median, worst, last, trend — works for every engine,
+  SQLite included).
+- States per section: Loading, Ready, Not set up (setup SQL with "Open setup SQL in console", Check again), No
+  permission (the GRANT to ask for, Copy GRANT), Error. Actions (Drop…, VACUUM…, OPTIMIZE…, REORGANIZE…, setup, Query
+  Store on) only open their SQL in a new console; running it there goes through the production confirmation.
+
 ## v0.24 — ERD schema diagram (board Z)
 
 A read-only diagram tab (`TabPane.kind = "diagram"`, `src/ui/erdPane.ts`, loaded on first use through

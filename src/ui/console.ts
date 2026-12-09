@@ -17,8 +17,7 @@ import type { HibConsole } from "./hibernate";
 import { store } from "./state";
 import { buildCompletionSchema, buildFilteredSql, connColor, countSql, detectEditContext, filterProblem, nextOrder, orderMarks, pagedSql, pagingFirstPageOnly, parseFilterable, qualifiedName, quoteIdent } from "./sqlutil";
 import { getSettings } from "./settings";
-import { notifyFinished, preRunGuard, prodReads, slowChip, stillRunning } from "./perfConsole";
-import type { GuardStatement } from "./perfConsole";
+import type { GuardStatement, StillContext } from "./perfConsole";
 import { classifyStatement as classifyForGuard, prodOptions as prodFlagsForGuard } from "./prodSafety";
 import { handleActionError } from "./recovery";
 import { FED_DRIVERS, aliasSlug, defaultSchemaOf, droppedTable, fedSourcesFor, findTableRefs, hasTableDrag, isAlias, refPart, resolveSource, routeStatement, sourceRef, tableDrag, tableRef, uniqueAlias } from "./federation";
@@ -54,6 +53,9 @@ import type { ResultsMode } from "./inlineResults";
 import { buildInlineBlock, setInlineRunning } from "./inlineView";
 import type { InlineBlockSpec } from "./inlineView";
 import type { Runnable } from "./editor";
+
+// v0.24: slow query detection loads with the first run (keeps the initial web bundle small)
+const perfConsole = () => import("./perfConsole");
 
 const DEFAULT_MAX_ROWS = 500;
 const MOD = /Mac/.test(navigator.userAgent) ? "⌘" : "Ctrl+";
@@ -1329,7 +1331,8 @@ export class ConsolePane implements TabPane {
       // v0.24: a long run that ended while its tab wasn't shown (or DataTrip was in the background)
       if (this.alive && (!this.shown || document.hidden)) {
         const last = this.items[this.items.length - 1];
-        notifyFinished(this.title, Date.now() - runStarted, this.status.rows, last?.err?.msg ?? null, () => this.host.focusConsole?.(this));
+        const [ms, rows, err] = [Date.now() - runStarted, this.status.rows, last?.err?.msg ?? null];
+        void perfConsole().then((m) => m.notifyFinished(this.title, ms, rows, err, () => this.host.focusConsole?.(this)));
       }
     }
     if (autoCount && this.alive) await this.countRows(autoCount);
@@ -1346,7 +1349,10 @@ export class ConsolePane implements TabPane {
       const prodWrite = !!p && c.write && (p.confirmWrites || (p.typeNameForDrop && c.destructive));
       return { sql, original: withParams[i] ? null : originals[i], skip: prodWrite || this.routeOf(sql).kind !== "native" };
     });
-    const out = await preRunGuard(
+    // the guard never blocks a run: if its chunk can't load (e.g. a stale web deploy), the statements run as before
+    const guard = await perfConsole().catch(() => null);
+    if (!guard) return stmts;
+    const out = await guard.preRunGuard(
       {
         connId: this.connId,
         driver: this.driver,
@@ -1384,7 +1390,9 @@ export class ConsolePane implements TabPane {
   /** "Still running" for one native statement; returns the function that ends it. */
   private watchRun(sql: string, sid: string): () => void {
     if (this.isLineBased) return () => undefined;
-    return stillRunning({
+    let stop: (() => void) | null = null;
+    let ended = false;
+    const ctx: StillContext = {
       connId: this.connId,
       driver: this.driver,
       database: this.effectiveDatabase,
@@ -1396,7 +1404,14 @@ export class ConsolePane implements TabPane {
       cancel: () => void this.cancel(),
       openSessions: (id) => this.host.openSessions?.(id),
       reveal: () => this.setPeek(true),
+    };
+    void perfConsole().then((m) => {
+      if (!ended) stop = m.stillRunning(ctx);
     });
+    return () => {
+      ended = true;
+      stop?.();
+    };
   }
 
   /** The slow / regression chip on the result tab of the statement that just ran (History has the run). */
@@ -1404,7 +1419,7 @@ export class ConsolePane implements TabPane {
     const it = this.items[this.items.length - 1];
     const ms = it?.last?.elapsedMs ?? it?.ok?.elapsedMs;
     if (!it || ms === undefined || this.isLineBased || ms < getSettings().performance.slowMs) return;
-    void slowChip(this.connId, sql, ms, this.host.showHistoryEntry ? (id) => this.host.showHistoryEntry?.(id) : null).then((chip) => {
+    void perfConsole().then((m) => m.slowChip(this.connId, sql, ms, this.host.showHistoryEntry ? (id) => this.host.showHistoryEntry?.(id) : null)).then((chip) => {
       if (chip && this.items.includes(it)) it.tab.appendChild(chip);
     });
   }
@@ -2223,7 +2238,7 @@ export class ConsolePane implements TabPane {
           return this.session.sessionId;
         },
         // v0.24: the scan estimate joins the production confirmation (one dialog, same plain EXPLAIN)
-        reads: (c, sql, explained) => prodReads(this.connId, this.driver, this.effectiveDatabase, this.statsSchema(), c, sql, explained),
+        reads: async (c, sql, explained) => (await perfConsole()).prodReads(this.connId, this.driver, this.effectiveDatabase, this.statsSchema(), c, sql, explained),
         explain: () => void this.explain(),
       },
       writes,

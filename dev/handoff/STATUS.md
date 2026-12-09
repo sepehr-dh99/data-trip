@@ -12,8 +12,8 @@ Nothing here has been compiled by CI yet.
 | Board | Feature | Generator | State |
 |---|---|---|---|
 | Z | ERD — schema diagram | erd.py | **Implemented** (wave 1, complete; report below) |
-| AC | Performance insights & slow query detection | perf.py (+ paykit.py) | **Partly implemented** (wave 1, stopped mid-way at the pure insights SQL module) |
-| AD | Kafka Schema Registry | schemareg.py | **Partly implemented** (wave 1, stopped mid-way at the message detail panel) |
+| AC | Performance insights & slow query detection | perf.py (+ paykit.py) | **Implemented** (wave 1, complete) |
+| AD | Kafka Schema Registry | schemareg.py | **Implemented** (wave 1, complete) |
 | AA | Schema compare | schemacompare.py | Not started (wave 2) — reuse ERD's `schema_relations` / relations.rs / erdModel.ts |
 | AB | Smarter SQL editor | smarteditor.py | Not started (wave 2) — uses AC's `table_stats` + src/ui/tableStats.ts |
 | AE | Saved queries & quick charts | savedcharts.py | Not started (wave 2) |

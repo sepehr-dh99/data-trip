@@ -537,8 +537,11 @@ function erd(d) {
 function perf(d) {
   const dd = drv(d);
   const t = "dt_ts_perf";
-  const base = [drop(d, t), `CREATE TABLE ${q(d, t)} (id INT NOT NULL PRIMARY KEY, a INT NULL, b INT NULL)${charset(d)}`];
-  for (let i = 1; i <= 5; i++) base.push(`INSERT INTO ${q(d, t)} (id, a, b) VALUES (${i}, ${i % 2}, ${i})`);
+  // `note` is in no index: the runner's `unchanged` snapshot (SELECT * of every table) must not be answerable from the
+  // (a, b) index alone. On SQL Server a covering index scan counts as a read in sys.dm_db_index_usage_stats, and that
+  // index then (rightly) stops being "unused" — the snapshot itself would make it used.
+  const base = [drop(d, t), `CREATE TABLE ${q(d, t)} (id INT NOT NULL PRIMARY KEY, a INT NULL, b INT NULL, note VARCHAR(20) NULL)${charset(d)}`];
+  for (let i = 1; i <= 5; i++) base.push(`INSERT INTO ${q(d, t)} (id, a, b, note) VALUES (${i}, ${i % 2}, ${i}, 'n${i}')`);
   // Add LIMIT n (pre-run guard): the limited statement runs and returns at most n rows
   const lim = PG_.addLimit(dd, `SELECT id FROM ${q(d, t)} ORDER BY id -- newest`, 2);
   emit("perf", { id: `perf/add-limit/${d}`, dialect: d, fixture: "none", setup: base, sql: [lim], expect: "ok", verify: [{ sql: lim, rows: [["1"], ["2"]] }], unchanged: "*" });
@@ -572,7 +575,11 @@ function perf(d) {
   }
   if (dd === "mssql") {
     emit("perf", { id: `perf/top-qs/${d}`, dialect: d, fixture: "none", setup: idx, sql: [PQ.mssqlTopQsSql(24), PQ.mssqlTopQsSql(168), PQ.mssqlQsPlanSql("1")], expect: "ok", unchanged: "*" });
-    emit("perf", { id: `perf/indexes/${d}`, dialect: d, fixture: "none", setup: idx, sql: [PQ.MSSQL_UNUSED_INDEXES], expect: "ok", verify: [{ sql: `SELECT x.idx FROM (${PQ.MSSQL_UNUSED_INDEXES}) x WHERE x.tbl = N'${t}' ORDER BY x.idx`, rows: [["dt_ts_perf_a"], ["dt_ts_perf_ab"]] }], unchanged: "*" });
+    const unused = `SELECT x.idx FROM (${PQ.MSSQL_UNUSED_INDEXES}) x WHERE x.tbl = N'${t}' ORDER BY x.idx`;
+    emit("perf", { id: `perf/indexes/${d}`, dialect: d, fixture: "none", setup: idx, sql: [PQ.MSSQL_UNUSED_INDEXES], expect: "ok", verify: [{ sql: unused, rows: [["dt_ts_perf_a"], ["dt_ts_perf_ab"]] }], unchanged: "*" });
+    // the other side: an index that served a read (a seek, counted at once in sys.dm_db_index_usage_stats) is not listed
+    const seek = `SELECT id FROM ${q(d, t)} WITH (INDEX(${q(d, "dt_ts_perf_a")})) WHERE a = 1`;
+    emit("perf", { id: `perf/indexes-used/${d}`, dialect: d, fixture: "none", setup: idx, sql: [seek, PQ.MSSQL_UNUSED_INDEXES], expect: "ok", verify: [{ sql: unused, rows: [["dt_ts_perf_ab"]] }], unchanged: "*" });
   }
   // console actions on hostile names (the user runs them; production confirmation applies there). PostgreSQL / MySQL
   // need a known schema: a fixed one (dropped first) holds the hostile table; SQL Server uses dbo of the namespace.

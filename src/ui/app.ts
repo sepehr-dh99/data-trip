@@ -1418,7 +1418,7 @@ export class App {
     act("explain", "Explain plan", "layers", k("explain"), "explain analyze query plan performance index slow", !c || c.isLineBased);
     act("toggleInlineResults", "Toggle results under statements", "table", k("toggleInlineResults"), "inline results under statements below each statement panel toggle", !c);
     act("sessions", curName ? `Sessions & locks of ${curName}` : "Sessions & locks", "server", "", "processlist activity blocking kill cancel running queries locks", !cur);
-    act("performance", curName ? `Performance insights of ${curName}` : "Performance insights…", "clock", "", "perf slow top queries pg_stat_statements performance_schema query store unused indexes vacuum cache", !cur);
+    act("performance", curName ? `Performance insights of ${curName}` : "Performance insights…", "clock", k("performance"), "perf slow top queries pg_stat_statements performance_schema query store unused indexes vacuum cache", !cur);
     act("schemaRegistry", "Kafka schema registry (subjects)…", "braces", "", "kafka avro protobuf json schema subjects registry confluent apicurio decode", !cur || store.conns.get(cur)?.config.driver !== "kafka");
     act("slowQueries", "My slow queries", "clock", "", "perf slow history regression median", !cur);
     act("snippets", "Snippets…", "sliders", "", "live templates abbreviation expand settings");
@@ -1661,6 +1661,11 @@ export class App {
         if (!c) return;
         e.preventDefault();
         c.toggleResultsMode();
+        return;
+      case "performance":
+        // v0.24: no default binding; a user binding opens the current data source's Performance tab
+        e.preventDefault();
+        this.runCommand("performance");
         return;
       case "runStatement":
       case "runAll":

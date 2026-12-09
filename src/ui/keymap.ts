@@ -36,7 +36,8 @@ export type ActionId =
   | "showDdl"
   | "showDiagram"
   | "copyWithHeaders"
-  | "toggleInlineResults";
+  | "toggleInlineResults"
+  | "performance";
 
 export interface ActionInfo {
   id: ActionId;
@@ -76,6 +77,7 @@ export const ACTIONS: ActionInfo[] = [
   { id: "showDiagram", name: "Show diagram" },
   { id: "copyWithHeaders", name: "Copy with column names", grid: true },
   { id: "toggleInlineResults", name: "Toggle results under statements" },
+  { id: "performance", name: "Performance insights" },
 ];
 
 type Table = Record<ActionId, string>;
@@ -112,6 +114,8 @@ const DATATRIP: Table = {
   copyWithHeaders: "Mod-Shift-C",
   // v0.21: no default binding (assign one in Settings › Keymap)
   toggleInlineResults: "",
+  // v0.24: Performance insights of the current data source; no default binding (board AC)
+  performance: "",
 };
 
 export const PRESETS: Record<KeymapPreset, Table> = {
