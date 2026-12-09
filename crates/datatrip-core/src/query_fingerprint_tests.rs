@@ -122,3 +122,19 @@ fn paging_wrapper() {
         "select * from (select ?"
     );
 }
+
+#[test]
+fn nested_parentheses_inside_folded_groups() {
+    same(
+        "SELECT * FROM (SELECT COUNT(a) FROM t WHERE b IN (1, 2)) AS _dt_page LIMIT 501 OFFSET 0",
+        "SELECT COUNT(a) FROM t WHERE b IN (3)",
+    );
+    same(
+        "INSERT INTO t VALUES (LOWER('a'), 1), (LOWER('b'), 2)",
+        "INSERT INTO t VALUES (LOWER('c'), 3)",
+    );
+    differ(
+        "INSERT INTO t VALUES (LOWER('a'), 1), (UPPER('b'), 2)",
+        "INSERT INTO t VALUES (LOWER('c'), 3)",
+    );
+}
