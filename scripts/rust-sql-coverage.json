@@ -10,7 +10,9 @@
       "src/ddlgen.rs",
       "src/export_sql.rs",
       "src/fed_sql.rs",
-      "src/store_sql.rs"
+      "src/store_sql.rs",
+      "src/table_stats_sql.rs",
+      "src/query_fingerprint.rs"
     ],
     "crates/datatrip-import-format": [
       "src/sql.rs"

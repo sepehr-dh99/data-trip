@@ -77,6 +77,7 @@ fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .text("importData", "Import data…")
         .text("newTable", "New table…")
         .text("showDdl", "Show DDL")
+        .text("showDiagram", "Show diagram")
         .separator()
         .text("importDataGrip", "Import from DataGrip…")
         .text("vaultProfiles", "Vault profiles…")
@@ -118,6 +119,8 @@ fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .separator()
         .text("reconnect", "Reconnect data source")
         .text("sessions", "Sessions & locks")
+        .text("performance", "Performance insights")
+        .text("schemaRegistry", "Kafka schema registry")
         .build()?;
     let window = SubmenuBuilder::new(app, "Window")
         .item(&PredefinedMenuItem::minimize(app, None)?)

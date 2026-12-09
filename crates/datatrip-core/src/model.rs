@@ -78,6 +78,25 @@ pub struct ConnectionConfig {
     /// v0.16: production data source (colored bar, write confirmation, AI blocking). UI-only; stored verbatim.
     #[serde(default)]
     pub production: Option<ProductionOptions>,
+    /// v0.24: performance warnings / live wait / insights of this data source (Settings › Performance). UI-only;
+    /// stored verbatim. None = defaults (warning and live wait on, insights off until the Performance tab opens).
+    #[serde(default)]
+    pub performance: Option<PerformanceOptions>,
+}
+
+/// v0.24: per data source performance flags (enforced by the frontend).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PerformanceOptions {
+    /// Pre-run warning before statements that scan many rows.
+    #[serde(default = "default_true")]
+    pub warn: bool,
+    /// "Still running": poll what a long run waits on.
+    #[serde(default = "default_true")]
+    pub wait: bool,
+    /// Insights were enabled (the Performance tab was opened).
+    #[serde(default)]
+    pub insights: bool,
 }
 
 /// v0.16: production safety options of a data source (enforced by the frontend).
@@ -502,6 +521,9 @@ pub struct HistoryEntry {
     pub rows: Option<i64>,
     pub ok: bool,
     pub error: Option<String>,
+    /// v0.24: normalized-query fingerprint (`query_fingerprint`); null for rows the migration couldn't fill.
+    #[serde(default)]
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -581,6 +603,35 @@ pub struct KafkaConfig {
     /// Show internal topics (__consumer_offsets, _schemas, …). Default false.
     #[serde(default)]
     pub show_internal: bool,
+    /// v0.24: schema registry used to decode / encode messages (None = not set up).
+    #[serde(default)]
+    pub schema_registry: Option<SchemaRegistryConfig>,
+}
+
+/// v0.24 (board AD): a Kafka data source's schema registry. Read-only: DataTrip never registers schemas, changes
+/// compatibility or deletes anything; Produce only encodes with an existing schema.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaRegistryConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// "confluent" (default) | "apicurio" (through its Confluent-compatible API, …/apis/ccompat/v7).
+    #[serde(default)]
+    pub api: Option<String>,
+    #[serde(default)]
+    pub url: String,
+    /// "none" (default) | "basic" | "bearer". The password / token is a stored secret (keychain user
+    /// "<connection id>:registry"; hosted: the encrypted workspace store), never in this config.
+    #[serde(default)]
+    pub auth: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    /// Basic auth with the Kafka SASL user and password instead of a registry user.
+    #[serde(default)]
+    pub same_as_sasl: bool,
+    /// Verify the registry's TLS certificate with the brokers' CA file (`caCertPath`).
+    #[serde(default)]
+    pub trust_broker_ca: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -673,6 +724,42 @@ pub struct KafkaMessage {
     pub value_size: i64,
     /// Value cut at 256 KiB.
     pub value_truncated: bool,
+    /// v0.24: the value decoded with its registry schema (only for registry-framed values when a registry is set
+    /// up). `value` keeps the raw text / hex form for the "Raw bytes" view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoded: Option<KafkaDecoded>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_decoded: Option<KafkaDecoded>,
+}
+
+/// v0.24: how a registry-framed key / value was decoded — `json` on success, `error` (kind) otherwise.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KafkaDecoded {
+    /// "confluent" (0x00 + 4-byte id) | "apicurio" (0x00 + 8-byte global id) | "header" (id in a record header).
+    pub wire: String,
+    pub schema_id: i64,
+    /// Bytes before the body: 5, 9 or 0.
+    pub prefix_len: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_header: Option<String>,
+    /// "avro" | "protobuf" | "json".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<i64>,
+    /// Protobuf: the message type the indexes named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json: Option<serde_json::Value>,
+    /// "unknownId" | "registryDown" | "auth" | "decode" | "schema".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -713,6 +800,10 @@ pub struct KafkaConsumeResult {
     pub reached_end: bool,
     /// Messages scanned (including those dropped by the key/value filters).
     pub scanned: u64,
+    /// v0.24: the schema registry could not be reached during this read (registry-framed messages whose schema
+    /// was not cached stay raw).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -727,6 +818,19 @@ pub struct KafkaProduceRequest {
     pub value: Option<String>,
     #[serde(default)]
     pub headers: Vec<KafkaHeader>,
+    /// v0.24: encode `value` (JSON) with this registry subject's schema into the Confluent wire format.
+    #[serde(default)]
+    pub value_schema: Option<KafkaProduceSchema>,
+}
+
+/// v0.24: the existing registry schema a Produce encodes with (nothing is registered).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KafkaProduceSchema {
+    pub subject: String,
+    /// None = the latest version.
+    #[serde(default)]
+    pub version: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -734,6 +838,9 @@ pub struct KafkaProduceRequest {
 pub struct KafkaProduceResult {
     pub partition: i32,
     pub offset: i64,
+    /// v0.24: schema id the value was encoded with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

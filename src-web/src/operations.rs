@@ -6,6 +6,7 @@ use datatrip_core::{
     ai::{self, AiRequest},
     commands as core,
     import::{self, ImportFormat, ImportRequest},
+    kafka_registry as registry,
     model::{
         AuthMethod, ConnectionConfig, Driver, ExplorerLayout, ExportFormat, ExportOptions,
         FedSource, KafkaConsumeRequest, KafkaProduceRequest, RedisMode, RowEdit, SshProfile,
@@ -126,6 +127,27 @@ fn audit_target(session: &BrowserSession, action: &str, config: &ConnectionConfi
             ),
             ("target", &target),
             ("via", via),
+        ],
+    );
+}
+
+/// v0.24: audit line for a schema-registry test: the registry host only, never credentials.
+fn audit_registry(session: &BrowserSession, config: &ConnectionConfig) {
+    let target = registry::settings(config)
+        .and_then(|r| url::Url::parse(r.url.trim()).ok())
+        .map(|u| {
+            format!(
+                "{}:{}",
+                u.host_str().unwrap_or_default(),
+                u.port_or_known_default().unwrap_or_default()
+            )
+        })
+        .unwrap_or_default();
+    crate::runtime::audit(
+        "registry-test",
+        &[
+            ("workspace", &session.workspace.id.to_string()),
+            ("target", &target),
         ],
     );
 }
@@ -490,11 +512,56 @@ operations! {
     kafka_delete_topic(_rt, s, session_id: String, topic: String) {
         run_on_session(&s, &session_id, core::kafka_delete_topic(&s.core, session_id.clone(), topic)).await
     }
+    kafka_registry_test(rt, s, config: ConnectionConfig, password: Option<String>, registry_secret: Option<String>) {
+        check_secret(password.as_deref())?;
+        check_secret(registry_secret.as_deref())?;
+        validated_config(&rt, &config)?;
+        files::database_files(&s.workspace.dir, &config)?;
+        audit_registry(&s, &config);
+        Ok::<_, WebError>(registry::kafka_registry_test(&s.core, config, password, registry_secret).await?)
+    }
+    kafka_registry_subjects(_rt, s, session_id: String) {
+        run_on_session(&s, &session_id, registry::kafka_registry_subjects(&s.core, session_id.clone())).await
+    }
+    kafka_registry_subject(_rt, s, session_id: String, subject: String) {
+        if subject.len() > 1024 { return Err(invalid_arguments()); }
+        run_on_session(&s, &session_id, registry::kafka_registry_subject(&s.core, session_id.clone(), subject)).await
+    }
+    kafka_registry_schema(_rt, s, session_id: String, subject: String, version: Option<i64>) {
+        if subject.len() > 1024 { return Err(invalid_arguments()); }
+        run_on_session(&s, &session_id, registry::kafka_registry_schema(&s.core, session_id.clone(), subject, version)).await
+    }
+    kafka_registry_check(_rt, s, session_id: String, subject: String, version: Option<i64>, value: Option<String>) {
+        if subject.len() > 1024 || value.as_ref().is_some_and(|v| v.len() > 1024 * 1024) { return Err(invalid_arguments()); }
+        run_on_session(&s, &session_id, registry::kafka_registry_check(&s.core, session_id.clone(), subject, version, value)).await
+    }
+    set_registry_secret(_rt, s, connection_id: String, secret: String) {
+        check_secret(Some(&secret))?;
+        let _mutation = s.workspace.mutating_connections.lock().await;
+        Ok::<_, WebError>(registry::set_registry_secret(&s.core, connection_id, secret).await?)
+    }
     get_ddl(_rt, s, session_id: String, request: datatrip_core::ddl::DdlRequest) {
         run_on_session(&s, &session_id, datatrip_core::ddl::get_ddl(&s.core, session_id.clone(), request)).await
     }
     table_extras(_rt, s, session_id: String, schema: Option<String>, table: String) {
         run_on_session(&s, &session_id, datatrip_core::ddl::table_extras(&s.core, session_id.clone(), schema, table)).await
+    }
+    table_stats(_rt, s, session_id: String, schema: Option<String>) {
+        run_on_session(&s, &session_id, datatrip_core::perf::table_stats(&s.core, session_id.clone(), schema)).await
+    }
+    history_runs(_rt, s, connection_id: Option<String>, sql: String, limit: u32) {
+        if sql.len() > 256 * 1024 { return Err(invalid_arguments()); }
+        Ok::<_, WebError>(datatrip_core::perf::history_runs(&s.core, connection_id, sql, limit.min(500)).await?)
+    }
+    session_backend(_rt, s, session_id: String) {
+        Ok::<_, WebError>(datatrip_core::perf::session_backend(&s.core, session_id).await?)
+    }
+    slow_history(_rt, s, connection_id: Option<String>, search: Option<String>, min_elapsed_ms: i64, limit: u32) {
+        Ok::<_, WebError>(datatrip_core::perf::slow_history(&s.core, connection_id, search, min_elapsed_ms, limit.min(500)).await?)
+    }
+    schema_relations(_rt, s, session_id: String, parts: Option<Vec<String>>) {
+        if parts.as_ref().is_some_and(|p| p.len() > 8) { return Err(invalid_arguments()); }
+        run_on_session(&s, &session_id, datatrip_core::relations::schema_relations(&s.core, session_id.clone(), parts)).await
     }
     read_text_file(_rt, s, path: String) {
         let file = files::resolve(&s, &path, &[Purpose::Text, Purpose::Sql], true)?;

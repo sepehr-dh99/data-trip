@@ -38,6 +38,18 @@ export interface ConnectionConfig {
   redis?: RedisOptions | null;
   /** v0.16: production data source (colored bar, write confirmation, AI blocking). null / enabled false = not marked. */
   production?: ProductionOptions | null;
+  /** v0.24: performance flags of this data source (Settings › Performance). null = defaults. */
+  performance?: PerformanceOptions | null;
+}
+
+/** v0.24: per data source performance flags (mirror of model.rs PerformanceOptions). */
+export interface PerformanceOptions {
+  /** Pre-run warning (default true). */
+  warn?: boolean;
+  /** Still running: live wait polling (default true). */
+  wait?: boolean;
+  /** Insights enabled — set when the Performance tab is first opened (default false). */
+  insights?: boolean;
 }
 
 /** v0.16: production safety options of a data source (mirror of model.rs ProductionOptions). */
@@ -276,6 +288,22 @@ export interface HistoryEntry {
   rows: number | null;
   ok: boolean;
   error: string | null;
+  /** v0.24: normalized-query fingerprint (literals → ?, IN lists folded, case / whitespace normalized); null for old rows not migrated. */
+  fingerprint?: string | null;
+}
+
+/** v0.24 (board AC): statistics of one table (mirror of datatrip-core table_stats::TableStat). Unknown → null. */
+export interface TableStat {
+  schema: string;
+  name: string;
+  /** Planner / storage-engine row estimate (null = unknown, e.g. never analyzed). */
+  rows: number | null;
+  /** Table + indexes in bytes (null on SQLite / partitioned parents). */
+  totalBytes: number | null;
+  /** ISO 8601 UTC. */
+  lastAnalyze: string | null;
+  /** PostgreSQL only. */
+  lastAutoanalyze: string | null;
 }
 
 export type ExportFormat = "csv" | "json";
@@ -348,6 +376,66 @@ export interface KafkaConfig {
   clientKeyPath?: string | null;
   skipTlsVerify?: boolean;
   showInternal?: boolean;
+  /** v0.24: schema registry (null / missing = not set up). */
+  schemaRegistry?: SchemaRegistryConfig | null;
+}
+/** v0.24 (board AD): read-only schema registry of a Kafka data source. Secrets: set_registry_secret. */
+export interface SchemaRegistryConfig {
+  enabled: boolean;
+  /** "confluent" (default) | "apicurio" (…/apis/ccompat/v7) */
+  api?: string | null;
+  url: string;
+  /** "none" | "basic" | "bearer" */
+  auth?: string | null;
+  username?: string | null;
+  sameAsSasl?: boolean;
+  trustBrokerCa?: boolean;
+}
+/** v0.24: a registry-framed key / value — `json` when decoded, `error` (kind) + `detail` otherwise. */
+export interface KafkaDecoded {
+  /** "confluent" | "apicurio" | "header" */
+  wire: string;
+  schemaId: number;
+  prefixLen: number;
+  idHeader?: string;
+  /** "avro" | "protobuf" | "json" */
+  format?: string;
+  subject?: string;
+  version?: number;
+  messageType?: string;
+  json?: unknown;
+  /** "unknownId" | "registryDown" | "auth" | "decode" | "schema" */
+  error?: string;
+  detail?: string;
+}
+export interface RegistryCheck { ok: boolean; kind: string; message: string; product: string | null; subjects: number | null; compatibility: string | null; }
+export interface RegistrySubjectInfo { name: string; format: string | null; latestVersion: number | null; latestId: number | null; }
+export interface RegistrySubjects { subjects: RegistrySubjectInfo[]; compatibility: string | null; }
+export interface RegistryVersion { version: number; id: number | null; }
+export interface RegistryReference { name: string; subject: string; version: number; }
+export interface RegistrySchemaText { subject: string; version: number; id: number; format: string; schema: string; references: RegistryReference[]; }
+export interface RegistrySubjectDetail {
+  subject: string;
+  /** Newest first. */
+  versions: RegistryVersion[];
+  compatibility: string | null;
+  /** "subject" | "global" | "unknown" */
+  compatibilitySource: string;
+  latest: RegistrySchemaText;
+  truncated: boolean;
+}
+export interface RegistryIssue { pointer: string; message: string; line: number | null; }
+export interface RegistryProduceCheck {
+  subject: string;
+  version: number;
+  schemaId: number;
+  format: string;
+  typeName: string;
+  template: string;
+  issues: RegistryIssue[];
+  notes: string[];
+  encodedBytes: number | null;
+  prefixHex: string;
 }
 export interface KafkaBroker { id: number; host: string; port: number; isController: boolean; }
 export interface KafkaTopicInfo { name: string; partitions: number; replicationFactor: number; internal: boolean; }
@@ -361,6 +449,8 @@ export interface KafkaMessage {
   partition: number; offset: number; timestampMs: number | null;
   key: string | null; value: string | null; headers: KafkaHeader[];
   keySize: number; valueSize: number; valueTruncated: boolean;
+  /** v0.24: registry-framed value / key decoded with its schema (`value` / `key` keep the raw form). */
+  decoded?: KafkaDecoded; keyDecoded?: KafkaDecoded;
 }
 export type KafkaFrom = "latest" | "earliest" | "timestamp" | "offset" | "positions";
 export interface KafkaConsumeRequest {
@@ -368,9 +458,11 @@ export interface KafkaConsumeRequest {
   timestampMs?: number | null; offset?: number | null; positions?: Record<number, number> | null;
   limit: number; keyContains?: string | null; valueContains?: string | null; timeoutMs?: number | null;
 }
-export interface KafkaConsumeResult { messages: KafkaMessage[]; nextPositions: Record<number, number>; reachedEnd: boolean; scanned: number; }
-export interface KafkaProduceRequest { topic: string; partition?: number | null; key?: string | null; value?: string | null; headers: KafkaHeader[]; }
-export interface KafkaProduceResult { partition: number; offset: number; }
+export interface KafkaConsumeResult { messages: KafkaMessage[]; nextPositions: Record<number, number>; reachedEnd: boolean; scanned: number; /** v0.24 */ registryError?: string; }
+/** v0.24: encode `value` (JSON) with an existing registry schema (version null = latest). */
+export interface KafkaProduceSchema { subject: string; version: number | null; }
+export interface KafkaProduceRequest { topic: string; partition?: number | null; key?: string | null; value?: string | null; headers: KafkaHeader[]; valueSchema?: KafkaProduceSchema | null; }
+export interface KafkaProduceResult { partition: number; offset: number; schemaId?: number; }
 export interface KafkaGroupMember { memberId: string; clientId: string; host: string; assignments: string[]; }
 export interface KafkaGroupOffset { topic: string; partition: number; committed: number | null; end: number; lag: number | null; }
 export interface KafkaGroupDetail { groupId: string; state: string; protocol: string; members: KafkaGroupMember[]; offsets: KafkaGroupOffset[]; totalLag: number; }
@@ -660,4 +752,40 @@ export interface ImportProgress {
   rolledBack: boolean;
   stopped: string | null;
   note: string | null;
+}
+
+// ── v0.24: ERD diagram — relations catalog (crates/datatrip-core/src/relations.rs; reused by schema compare) ──
+/** One foreign key: columns in key order, pairwise with `refColumns`. */
+export interface RelationFk {
+  schema: string;
+  table: string;
+  /** Constraint name (SQLite: "<table>_fk_<id>"). */
+  name: string;
+  columns: string[];
+  refSchema: string;
+  refTable: string;
+  /** Empty when the key references the parent's primary key implicitly (SQLite). */
+  refColumns: string[];
+  /** "NO ACTION" | "RESTRICT" | "CASCADE" | "SET NULL" | "SET DEFAULT" */
+  onDelete: string;
+  onUpdate: string;
+}
+
+export interface RelationIndex {
+  schema: string;
+  table: string;
+  name: string;
+  /** Key columns in order; an expression is "(expression)". */
+  columns: string[];
+  unique: boolean;
+  primary: boolean;
+}
+
+export type RelationPart = "foreignKeys" | "indexes";
+
+export interface Relations {
+  /** null when not asked for or not readable (see errors). */
+  foreignKeys: RelationFk[] | null;
+  indexes: RelationIndex[] | null;
+  errors: { part: RelationPart; message: string }[];
 }

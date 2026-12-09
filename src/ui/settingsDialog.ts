@@ -14,13 +14,14 @@ import { THEMES, TOKEN_KEYS, TOKEN_PALETTE } from "./themes";
 import type { TokenKey } from "./themes";
 import { buildAiSettings } from "./aiSettings";
 import { buildSnippetSettings } from "./snippetSettings";
+import { buildPerfSettings } from "./perfSettingsUi";
 import { DEFAULT_COPY_CHOICES } from "./extractors";
 import type { CopyFormat } from "./extractors";
 import { INLINE_ROW_CHOICES } from "./inlineResults";
 import type { ResultsMode } from "./inlineResults";
 import { checkForUpdates, onUpdateState, updateState } from "./updates";
 
-export type SettingsSection = "editor" | "appearance" | "results" | "console" | "tabs" | "keymap" | "data" | "ai" | "updates" | "snippets";
+export type SettingsSection = "editor" | "appearance" | "results" | "console" | "tabs" | "keymap" | "data" | "ai" | "updates" | "snippets" | "performance";
 
 interface SectionDef {
   id: SettingsSection;
@@ -39,6 +40,7 @@ const SECTIONS: SectionDef[] = [
   { id: "keymap", label: "Keymap", short: "Km", color: "#30b0c7", sub: "Keyboard shortcuts" },
   { id: "snippets", label: "Snippets", short: "Sn", color: "#ff2d55", sub: "Abbreviations that expand into SQL" },
   { id: "data", label: "Data & history", short: "Dh", color: "#34c759", sub: "History, safety and reconnects" },
+  { id: "performance", label: "Performance", short: "Pf", color: "#ff9f0a", sub: "Slow-query warnings, history marks and server insights" },
   { id: "updates", label: "Updates", short: "Up", color: "#64d2ff", sub: "Version, checking and installing updates" },
   { id: "ai", label: "AI assistant", short: "AI", color: "#bf5af2", sub: "Codex, Claude Code, API key or Ollama · what is sent" },
 ];
@@ -134,6 +136,12 @@ class SettingsWindow {
       row: (t, d, c, x) => this.row(t, d, c, x),
       toggle: (l, g, st) => this.toggle(l, g, st),
       textField: (l, g, st, m, w) => this.textField(l, g, st, m, w),
+      onSync: (f) => this.syncs.push(f),
+    }));
+    this.section("performance", buildPerfSettings({
+      row: (t, d, c, x) => this.row(t, d, c, x),
+      toggle: (l, g, st) => this.toggle(l, g, st),
+      seg: (l, o, g, st) => this.seg(l, o, g, st),
       onSync: (f) => this.syncs.push(f),
     }));
     this.section("snippets", buildSnippetSettings({
@@ -236,6 +244,7 @@ class SettingsWindow {
       else if (id === "ai") s.ai = d.ai;
       else if (id === "updates") s.updates = d.updates;
       else if (id === "snippets") s.snippets = d.snippets;
+      else if (id === "performance") s.performance = d.performance;
       else if (id === "console") s.console = d.console;
       else {
         s.tabs.placement = d.tabs.placement;

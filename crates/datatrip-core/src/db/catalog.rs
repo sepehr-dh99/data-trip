@@ -288,6 +288,8 @@ pub const MYSQL_USERS: &str =
 pub const MSSQL_VERSION: &str = "SELECT @@VERSION";
 pub const MSSQL_SCHEMA_NAME: &str = "SELECT SCHEMA_NAME()";
 pub const MSSQL_DB_NAME: &str = "SELECT DB_NAME()";
+/// v0.24: the session id (`backend_id`) — Still running reads what this session waits on from a second session.
+pub const MSSQL_SPID: &str = "SELECT CAST(@@SPID AS int)";
 /// Schema names of the current database (cross-source `source.x.table`: database or schema?).
 pub const MSSQL_SCHEMA_NAMES: &str = "SELECT name FROM sys.schemas";
 
@@ -438,6 +440,92 @@ pub const SQLITE_FOREIGN_KEYS: &str = "SELECT m.name, fk.id, fk.\"from\", fk.\"t
                       FROM sqlite_master m, pragma_foreign_key_list(m.name) fk \
                       WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
                       ORDER BY m.name, fk.id, fk.seq";
+
+// ---------------------------------------------------------------------------
+// Relations (v0.24: ERD diagram, meant for schema compare too; `relations.rs` runs them)
+//
+// Every foreign key of the database with its ON DELETE / ON UPDATE rules, one row per column pair in key
+// order: [schema, table, constraint, ref schema, ref table, on delete, on update, column, ref column].
+// SQLite: [table, id, ref table, column, ref column (NULL = the parent's primary key), on delete, on update].
+// Indexes (unique / primary flags, columns in order) reuse the introspection queries above.
+// ---------------------------------------------------------------------------
+
+pub fn pg_relation_fks() -> String {
+    format!(
+        "SELECT n.nspname, t.relname, c.conname, rn.nspname, rt.relname, \
+                c.confdeltype::text, c.confupdtype::text, a.attname, ra.attname \
+         FROM pg_catalog.pg_constraint c \
+         JOIN pg_catalog.pg_class t ON t.oid = c.conrelid \
+         JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace \
+         JOIN pg_catalog.pg_class rt ON rt.oid = c.confrelid \
+         JOIN pg_catalog.pg_namespace rn ON rn.oid = rt.relnamespace \
+         CROSS JOIN LATERAL unnest(c.conkey, c.confkey) WITH ORDINALITY AS k(attnum, rattnum, ord) \
+         JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum \
+         JOIN pg_catalog.pg_attribute ra ON ra.attrelid = c.confrelid AND ra.attnum = k.rattnum \
+         WHERE c.contype = 'f' AND {} \
+         ORDER BY n.nspname, t.relname, c.conname, k.ord",
+        NOT_SYSTEM
+    )
+}
+
+pub fn mysql_relation_fks(has_db: bool) -> String {
+    format!(
+        "SELECT CAST(k.TABLE_SCHEMA AS CHAR), CAST(k.TABLE_NAME AS CHAR), CAST(k.CONSTRAINT_NAME AS CHAR), \
+                CAST(k.REFERENCED_TABLE_SCHEMA AS CHAR), CAST(k.REFERENCED_TABLE_NAME AS CHAR), \
+                CAST(r.DELETE_RULE AS CHAR), CAST(r.UPDATE_RULE AS CHAR), \
+                CAST(k.COLUMN_NAME AS CHAR), CAST(k.REFERENCED_COLUMN_NAME AS CHAR) \
+         FROM information_schema.KEY_COLUMN_USAGE k \
+         JOIN information_schema.REFERENTIAL_CONSTRAINTS r \
+           ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME \
+          AND r.TABLE_NAME = k.TABLE_NAME \
+         WHERE k.REFERENCED_TABLE_NAME IS NOT NULL AND {} \
+         ORDER BY k.TABLE_SCHEMA, k.TABLE_NAME, k.CONSTRAINT_NAME, k.ORDINAL_POSITION",
+        mysql_schema_filter("k.TABLE_SCHEMA", has_db)
+    )
+}
+
+pub fn mssql_relation_fks() -> String {
+    format!(
+        "SELECT s.name, t.name, fk.name, rs.name, rt.name, \
+                fk.delete_referential_action_desc, fk.update_referential_action_desc, pc.name, rc.name \
+         FROM sys.foreign_keys fk \
+         JOIN sys.tables t ON t.object_id = fk.parent_object_id \
+         JOIN sys.schemas s ON s.schema_id = t.schema_id \
+         JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id \
+         JOIN sys.columns pc ON pc.object_id = fkc.parent_object_id AND pc.column_id = fkc.parent_column_id \
+         JOIN sys.tables rt ON rt.object_id = fk.referenced_object_id \
+         JOIN sys.schemas rs ON rs.schema_id = rt.schema_id \
+         JOIN sys.columns rc ON rc.object_id = fkc.referenced_object_id AND rc.column_id = fkc.referenced_column_id \
+         WHERE {} \
+         ORDER BY s.name, t.name, fk.name, fkc.constraint_column_id",
+        SCHEMA_OK.replace("{s}", "s")
+    )
+}
+
+pub const SQLITE_RELATION_FKS: &str =
+    "SELECT m.name, fk.id, fk.\"table\", fk.\"from\", fk.\"to\", fk.on_delete, fk.on_update \
+                      FROM sqlite_master m, pragma_foreign_key_list(m.name) fk \
+                      WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
+                      ORDER BY m.name, fk.id, fk.seq";
+
+/// A foreign key rule as the catalog reports it → `NO ACTION` / `RESTRICT` / `CASCADE` / `SET NULL` /
+/// `SET DEFAULT`: PostgreSQL's one-letter `confdeltype` codes, SQL Server's `SET_NULL` style, MySQL / SQLite
+/// words. Missing → `NO ACTION`.
+pub fn fk_rule(raw: Option<&str>) -> String {
+    match raw.map(str::trim).unwrap_or("") {
+        "" | "a" => "NO ACTION".to_string(),
+        "r" => "RESTRICT".to_string(),
+        "c" => "CASCADE".to_string(),
+        "n" => "SET NULL".to_string(),
+        "d" => "SET DEFAULT".to_string(),
+        other => other
+            .replace('_', " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_uppercase(),
+    }
+}
 
 #[cfg(test)]
 #[path = "catalog_tests.rs"]

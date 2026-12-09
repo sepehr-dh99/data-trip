@@ -9,6 +9,8 @@ import { errorHelpButton } from "./help";
 import { confirmProdKafka } from "./prodUi";
 import { store } from "./state";
 import { toast } from "./toast";
+import { registryOf } from "./registry";
+import type { SchemaMode } from "./produceSchema";
 
 const MOD = /Mac/.test(navigator.userAgent) ? "⌘" : "Ctrl+";
 
@@ -51,6 +53,8 @@ export interface ProducePrefill {
   partition?: number | null;
   headers?: KafkaHeader[];
   value?: string | null;
+  /** v0.24: open in "Use schema" with this subject / version (Resend… of a decoded message). */
+  schema?: { subject: string; version: number | null } | null;
 }
 
 export interface ProduceOpts {
@@ -117,7 +121,46 @@ export function openProduceDialog(o: ProduceOpts): void {
   const btnCancel = h("button", { class: "btn ghost", type: "button" }, "Cancel");
 
   let editor: TextEditor | null = null;
+  // v0.24 schema registry: Plain / Use schema (the schema mode loads lazily).
+  const hasRegistry = registryOf(o.connId) !== null;
+  let mode: "plain" | "schema" = hasRegistry && pre.schema ? "schema" : "plain";
+  let sm: SchemaMode | null = null;
+  const schemaSlot = h("div", { class: "sr-slot" });
+  const belowSlot = h("div", { class: "sr-slot" });
+  const modeSeg = h("div", { class: "kf-mini-seg sr-mode", role: "radiogroup", "aria-label": "Value mode" });
+  const syncSend = (): void => {
+    const off = mode === "schema" && !sm?.ready;
+    btnSend.classList.toggle("sr-off", off);
+    btnSend.setAttribute("aria-disabled", String(off));
+  };
+  const setMode = async (m: "plain" | "schema"): Promise<void> => {
+    mode = m;
+    clear(modeSeg);
+    for (const [v, t] of [["plain", "Plain"], ["schema", "Use schema"]] as const) {
+      modeSeg.append(h("button", { type: "button", class: "kf-mini-btn" + (mode === v ? " on" : ""), role: "radio", "aria-checked": String(mode === v), onclick: () => void setMode(v) }, t));
+    }
+    err.textContent = "";
+    if (m === "plain") {
+      sm?.destroy();
+      sm = null;
+      clear(schemaSlot);
+      clear(belowSlot);
+      refreshHint();
+    } else if (!sm && editor) {
+      const { SchemaMode } = await import("./produceSchema");
+      if (mode !== "schema" || !editor) return;
+      editor.setJson(true);
+      sm = new SchemaMode({ connId: o.connId, topic: o.topic, editor, hint, onChange: syncSend }, pre.schema ?? null);
+      schemaSlot.replaceChildren(sm.el);
+      belowSlot.replaceChildren(sm.below);
+    }
+    syncSend();
+  };
   const refreshHint = (): void => {
+    if (mode === "schema") {
+      sm?.check();
+      return;
+    }
     const t = editor?.getText() ?? "";
     if (!t.trim()) {
       hint.className = "kf-hint";
@@ -154,8 +197,10 @@ export function openProduceDialog(o: ProduceOpts): void {
       h("div", { class: "kf-grid2" }, h("label", { class: "kf-lab" }, "Key", inKey), h("label", { class: "kf-lab" }, "Partition", inPart)),
       h("div", { class: "kf-lab-row", style: "padding-top:6px" }, "Headers"),
       hdrList,
-      h("div", { class: "kf-lab-row" }, "Value", h("div", { class: "spacer" }), hint),
+      h("div", { class: "kf-lab-row" }, "Value", hasRegistry ? modeSeg : null, h("div", { class: "spacer" }), hint),
+      schemaSlot,
       edHost,
+      belowSlot,
       err,
     ),
     h(
@@ -167,9 +212,13 @@ export function openProduceDialog(o: ProduceOpts): void {
       btnSend,
     ),
   );
-  const { close } = shell(dialog, () => editor?.destroy());
+  const { close } = shell(dialog, () => {
+    sm?.destroy();
+    editor?.destroy();
+  });
   editor = new TextEditor(edHost, { doc: pre.value ?? "", placeholder: '{ "hello": "world" }', onChange: refreshHint, onSubmit: () => void send() });
   refreshHint();
+  if (hasRegistry) void setMode(mode);
   btnCancel.onclick = () => close();
 
   const send = async (): Promise<void> => {
@@ -199,16 +248,32 @@ export function openProduceDialog(o: ProduceOpts): void {
     const headers: KafkaHeader[] = hdrRows.filter((r) => r.k.value.trim() !== "").map((r) => ({ key: r.k.value.trim(), value: r.v.value }));
     const text = editor?.getText() ?? "";
     const key = inKey.value === "" ? null : inKey.value;
+    // v0.24: "Use schema" sends only a value that was checked against the schema.
+    const schema = mode === "schema" ? sm?.request() ?? null : null;
+    const summary = mode === "schema" ? sm?.summary() ?? null : null;
+    if (mode === "schema" && (!sm?.ready || !schema || !summary)) {
+      const n = sm?.problems ?? 0;
+      err.textContent = n ? `Fix the ${n} problem${n === 1 ? "" : "s"} first — nothing was sent.` : "The value hasn’t been checked against the schema yet — nothing was sent.";
+      return;
+    }
     btnSend.disabled = true;
     // v0.17: production sources confirm first
-    const prod = await confirmProdKafka(store.conns.get(o.connId)?.config, { kind: "produce", topic: o.topic, partition, key, value: text === "" ? null : text, headers: headers.length });
+    const prod = await confirmProdKafka(store.conns.get(o.connId)?.config, {
+      kind: "produce",
+      topic: o.topic,
+      partition,
+      key,
+      value: text === "" ? null : text,
+      headers: headers.length,
+      schema: summary ? { label: summary.label, format: summary.format, id: summary.id, bytes: summary.bytes } : null,
+    });
     if (prod === false) {
       btnSend.disabled = false;
       return;
     }
     try {
-      const r = await api.kafkaProduce(sid, { topic: o.topic, partition, key, value: text === "" ? null : text, headers });
-      toast(`Sent to p${r.partition} @ ${fmtInt(r.offset)}`, "ok");
+      const r = await api.kafkaProduce(sid, { topic: o.topic, partition, key, value: text === "" ? null : text, headers, valueSchema: schema });
+      toast(`Sent to p${r.partition} @ ${fmtInt(r.offset)}${summary && r.schemaId !== undefined ? ` · ${summary.format}, schema id ${r.schemaId}` : ""}`, "ok");
       o.onSent?.(r);
       if (!keepOpen.checked) close();
     } catch (e) {

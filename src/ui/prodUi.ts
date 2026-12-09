@@ -119,6 +119,10 @@ export interface ProdConfirmInput {
   stmts: string[];
   /** Estimated rows for a single write (null = no estimate). */
   estimate?: (c: StatementClass, sql: string) => Promise<string | null>;
+  /** v0.24: rows the plan reads (pre-run guard folded into this one dialog; null = no line). */
+  reads?: (c: StatementClass, sql: string) => Promise<string | null>;
+  /** v0.24: "Explain first" (cancels the run). */
+  explain?: () => void;
 }
 
 /**
@@ -151,6 +155,8 @@ export async function confirmProdWrites(i: ProdConfirmInput): Promise<boolean> {
       title: `Run ${c.kind} on production?`,
       rows,
       lateRow: i.estimate ? { k: "Affects", value: i.estimate(c, sql), tone: "warn" } : undefined,
+      lateRows: i.reads ? [{ k: "Reads", value: i.reads(c, sql), tone: "warn" }] : undefined,
+      extra: i.explain ? { label: "Explain first", onClick: i.explain } : undefined,
       warn: warn || undefined,
       sql: one.length > 1200 ? one.slice(0, 1200) + "…" : one,
       typeName: needName ? i.config.name : undefined,
@@ -314,6 +320,7 @@ export async function confirmProdKafka(config: ConnectionConfig | null | undefin
   if (a.kind === "reset offsets") rows.push({ k: "Group", v: a.group });
   rows.push({ k: "Topic", v: a.topic });
   if (a.kind === "produce") rows.push({ k: "Partition", v: a.partition === null ? "auto" : String(a.partition) });
+  if (a.kind === "produce" && a.schema) rows.push({ k: "Schema", v: a.schema.label });
   if (a.kind === "create topic") rows.push({ k: "Partitions", v: `${a.partitions} · replication ${a.replication}` });
   if (a.kind === "reset offsets") rows.push({ k: "To", v: `${a.to}${a.value !== null ? " " + a.value : ""} · ${a.partitions} partition${a.partitions === 1 ? "" : "s"}`, tone: "warn" });
   const warn =

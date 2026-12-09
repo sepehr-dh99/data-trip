@@ -34,6 +34,7 @@ export type ActionId =
   | "help"
   | "explain"
   | "showDdl"
+  | "showDiagram"
   | "copyWithHeaders"
   | "toggleInlineResults";
 
@@ -72,6 +73,7 @@ export const ACTIONS: ActionInfo[] = [
   { id: "help", name: "Help" },
   { id: "explain", name: "Explain plan" },
   { id: "showDdl", name: "Show DDL" },
+  { id: "showDiagram", name: "Show diagram" },
   { id: "copyWithHeaders", name: "Copy with column names", grid: true },
   { id: "toggleInlineResults", name: "Toggle results under statements" },
 ];
@@ -104,6 +106,8 @@ const DATATRIP: Table = {
   help: "F1",
   explain: "Mod-Alt-E",
   showDdl: "Mod-Alt-D",
+  // v0.24: ERD diagram of the selected database / schema / table
+  showDiagram: "Mod-Alt-U",
   // v0.21: result grid; no preset or browser binding uses Mod-Shift-C (plain ⌘C stays the grid's fixed Copy)
   copyWithHeaders: "Mod-Shift-C",
   // v0.21: no default binding (assign one in Settings › Keymap)

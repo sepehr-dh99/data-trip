@@ -146,6 +146,13 @@ export interface WriteConfirmContext {
   database: string | null;
   /** The console's session when estimates are safe (auto-commit, no typed transaction), else null. */
   sessionId: () => Promise<string | null>;
+  /**
+   * v0.24: the pre-run guard's "Reads" line for a production write, from the same plain EXPLAIN as the estimate
+   * (`explained` runs it once and shares the result); null = no line.
+   */
+  reads?: (c: StatementClass, sql: string, explained: (q: string) => Promise<QueryResult | null>) => Promise<string | null>;
+  /** v0.24: "Explain first" in the production dialog (the run is cancelled, the plan view opens). */
+  explain?: () => void;
 }
 
 /** Production confirmation; returns null when the data source isn't production (the caller falls back to confirmRisky). */
@@ -156,23 +163,37 @@ export async function confirmWrites(ctx: WriteConfirmContext, stmts: string[]): 
   const writes = stmts.map((s) => classifyStatement(s, ctx.driver)).filter((c) => c.write);
   if (!writes.length) return null;
   if (!p.confirmWrites && !(p.typeNameForDrop && writes.some((w) => w.destructive))) return null;
+  // v0.24: one plain EXPLAIN per statement, shared by "Affects" and the guard's "Reads" (4 s cap, never ANALYZE)
+  const once = new Map<string, Promise<QueryResult | null>>();
+  const explained = (q: string): Promise<QueryResult | null> => {
+    let p = once.get(q);
+    if (!p) {
+      p = (async () => {
+        const sid = await ctx.sessionId().catch(() => null);
+        if (!sid) return null;
+        const timeout = new Promise<null>((res) => window.setTimeout(() => res(null), 4000));
+        return Promise.race([api.execute(sid, q, 50, false).catch(() => null), timeout]);
+      })();
+      once.set(q, p);
+    }
+    return p;
+  };
   return confirmProdWrites({
     config: cfg,
     database: ctx.database,
     driver: ctx.driver,
     stmts,
-    estimate: (c: StatementClass, sql: string) => estimateRows(ctx, c, sql),
+    estimate: (c: StatementClass, sql: string) => estimateRows(ctx, c, sql, explained),
+    reads: ctx.reads ? (c: StatementClass, sql: string) => (ctx.reads as NonNullable<WriteConfirmContext["reads"]>)(c, sql, explained).catch(() => null) : undefined,
+    explain: ctx.explain,
   });
 }
 
-async function estimateRows(ctx: WriteConfirmContext, c: StatementClass, sql: string): Promise<string | null> {
+async function estimateRows(ctx: WriteConfirmContext, c: StatementClass, sql: string, explained: (q: string) => Promise<QueryResult | null>): Promise<string | null> {
   const q = estimateSql(c, sql, ctx.driver);
   if (!q) return c.destructive ? (c.kind === "DROP TABLE" ? "all rows and the table" : "all rows") : null;
-  const sid = await ctx.sessionId().catch(() => null);
-  if (!sid) return null;
-  const run = api.execute(sid, q.sql, 50, false).then((r: QueryResult) => parseEstimate(q.format, r.columns.map((x) => x.name), r.rows));
-  const timeout = new Promise<null>((res) => window.setTimeout(() => res(null), 4000));
-  const n = await Promise.race([run.catch(() => null), timeout]);
+  const r = await explained(q.sql);
+  const n = r ? parseEstimate(q.format, r.columns.map((x) => x.name), r.rows) : null;
   return n === null ? (c.destructive ? "all rows" : null) : formatEstimate(n, c);
 }
 

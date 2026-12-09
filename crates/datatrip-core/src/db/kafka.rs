@@ -11,11 +11,13 @@
 
 use super::{int_value, Connected, DbConn, RowSink, StreamEnd};
 use crate::error::{AppError, AppResult};
+use crate::kafka_registry::{ConsumeDecoder, Registry};
 use crate::model::{
     ColumnMeta, ConnectionConfig, KafkaBroker, KafkaConfigEntry, KafkaConsumeRequest,
     KafkaConsumeResult, KafkaGroupDetail, KafkaGroupInfo, KafkaGroupMember, KafkaGroupOffset,
     KafkaHeader, KafkaMessage, KafkaOverview, KafkaPartitionInfo, KafkaProduceRequest,
-    KafkaProduceResult, KafkaTopicDetail, KafkaTopicInfo, ObjectGroup, ObjectItem,
+    KafkaProduceResult, KafkaProduceSchema, KafkaTopicDetail, KafkaTopicInfo, ObjectGroup,
+    ObjectItem,
 };
 use futures::future::BoxFuture;
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, ResourceSpecifier, TopicReplication};
@@ -42,7 +44,8 @@ const DEFAULT_CONSUME_TIMEOUT_MS: u64 = 3000;
 const MAX_CONSUME_TIMEOUT_MS: u64 = 60_000;
 const COMMANDS_HELP: &str = "topics, groups, brokers, describe topic <t> [configs], describe group <g>, \
 consume <t> [--from-beginning|--latest|--from-timestamp <ISO>|--offset <n>] [--partition <n>] [--limit <n>] \
-[--key-contains <s>] [--value-contains <s>], produce <t> [key=<k>] [partition=<n>] [header.<k>=<v>] value=<v>, \
+[--key-contains <s>] [--value-contains <s>], produce <t> [key=<k>] [partition=<n>] [header.<k>=<v>] \
+[schema=<subject>[@<version>]] value=<v>, \
 create topic <t> [partitions=<n>] [replication=<n>], delete topic <t>";
 
 /// Long-lived client handles of one session (cheap to clone: everything is shared).
@@ -57,6 +60,14 @@ pub struct KafkaConn {
     cfg: Arc<ClientConfig>,
     read_only: bool,
     show_internal: bool,
+    /// v0.24: the session's schema registry (decode on consume, encode on produce with `valueSchema`).
+    registry: Option<Arc<Registry>>,
+}
+
+impl KafkaConn {
+    pub fn set_registry(&mut self, registry: Option<Arc<Registry>>) {
+        self.registry = registry;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -414,6 +425,7 @@ pub fn connect<'a>(
                     cfg: Arc::new(base),
                     read_only,
                     show_internal,
+                    registry: None,
                 },
                 n,
             ))
@@ -739,8 +751,27 @@ pub fn group(c: &KafkaConn, group: &str) -> BoxFuture<'static, AppResult<KafkaGr
 // Consume
 // ---------------------------------------------------------------------------
 
-fn to_message(m: &BorrowedMessage<'_>) -> KafkaMessage {
+/// v0.24: `decoder` decodes registry-framed keys / values from the raw bytes, before the text / hex form.
+fn to_message(m: &BorrowedMessage<'_>, decoder: Option<&mut ConsumeDecoder>) -> KafkaMessage {
     let key = m.key();
+    let (decoded, key_decoded) = match decoder {
+        Some(d) => {
+            let raw: Vec<(&str, Option<&[u8]>)> = match m.headers() {
+                Some(h) => (0..h.count())
+                    .map(|i| {
+                        let hd = h.get(i);
+                        (hd.key, hd.value)
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            (
+                m.payload().and_then(|p| d.decode(p, &raw, false)),
+                key.and_then(|k| d.decode(k, &raw, true)),
+            )
+        }
+        None => (None, None),
+    };
     let (value, value_size, value_truncated) = match m.payload() {
         Some(p) => {
             let cut = p.len() > MAX_VALUE_BYTES;
@@ -772,6 +803,8 @@ fn to_message(m: &BorrowedMessage<'_>) -> KafkaMessage {
         key_size: key.map(|k| k.len() as i64).unwrap_or(0),
         value_size,
         value_truncated,
+        decoded,
+        key_decoded,
     }
 }
 
@@ -780,6 +813,11 @@ fn contains_ci(hay: &Option<String>, needle_lower: &str) -> bool {
         Some(h) => h.to_lowercase().contains(needle_lower),
         None => false,
     }
+}
+
+/// JSON text of a successfully decoded key / value (filters and the console match and show it).
+fn decoded_text(d: &Option<crate::model::KafkaDecoded>) -> Option<String> {
+    d.as_ref()?.json.as_ref().map(|j| j.to_string())
 }
 
 fn consume_blocking(c: &KafkaConn, req: KafkaConsumeRequest) -> AppResult<KafkaConsumeResult> {
@@ -885,6 +923,7 @@ fn consume_blocking(c: &KafkaConn, req: KafkaConsumeRequest) -> AppResult<KafkaC
             next_positions: next,
             reached_end: true,
             scanned: 0,
+            registry_error: None,
         });
     }
     let assigned = pending.clone();
@@ -902,6 +941,7 @@ fn consume_blocking(c: &KafkaConn, req: KafkaConsumeRequest) -> AppResult<KafkaC
         .as_deref()
         .filter(|s| !s.is_empty())
         .map(str::to_lowercase);
+    let mut decoder = c.registry.clone().map(ConsumeDecoder::new);
     let mut kept: Vec<KafkaMessage> = Vec::new();
     let mut scanned: u64 = 0;
     let mut last_err: Option<String> = None;
@@ -928,14 +968,15 @@ fn consume_blocking(c: &KafkaConn, req: KafkaConsumeRequest) -> AppResult<KafkaC
                 if m.offset() + 1 >= high {
                     pending.remove(&p);
                 }
-                let msg = to_message(&m);
+                let msg = to_message(&m, decoder.as_mut());
                 if let Some(f) = &key_f {
-                    if !contains_ci(&msg.key, f) {
+                    if !contains_ci(&msg.key, f) && !contains_ci(&decoded_text(&msg.key_decoded), f)
+                    {
                         continue;
                     }
                 }
                 if let Some(f) = &val_f {
-                    if !contains_ci(&msg.value, f) {
+                    if !contains_ci(&msg.value, f) && !contains_ci(&decoded_text(&msg.decoded), f) {
                         continue;
                     }
                 }
@@ -994,6 +1035,7 @@ fn consume_blocking(c: &KafkaConn, req: KafkaConsumeRequest) -> AppResult<KafkaC
         next_positions: next,
         reached_end: pending.is_empty(),
         scanned,
+        registry_error: decoder.and_then(|d| d.registry_error()),
     })
 }
 
@@ -1094,6 +1136,23 @@ fn produce_blocking(c: &KafkaConn, req: KafkaProduceRequest) -> AppResult<KafkaP
     if req.topic.trim().is_empty() {
         return Err(AppError::new("Topic is required"));
     }
+    // v0.24: "Use schema" encodes the JSON value with an existing registry schema (nothing is registered).
+    let encoded: Option<(Vec<u8>, i64)> = match &req.value_schema {
+        Some(s) => {
+            let reg = c
+                .registry
+                .as_ref()
+                .ok_or_else(|| AppError::new("No schema registry is set up for this connection"))?;
+            let text = req
+                .value
+                .as_deref()
+                .ok_or_else(|| AppError::new("A value is required to encode with a schema"))?;
+            Some(crate::kafka_registry::encode_for_produce(
+                reg, &s.subject, s.version, text,
+            )?)
+        }
+        None => None,
+    };
     let producer = producer_for(c)?;
     let mut headers = OwnedHeaders::new();
     for h in &req.headers {
@@ -1102,12 +1161,14 @@ fn produce_blocking(c: &KafkaConn, req: KafkaProduceRequest) -> AppResult<KafkaP
             value: h.value.as_deref(),
         });
     }
-    let mut record: FutureRecord<'_, str, str> = FutureRecord::to(&req.topic);
+    let mut record: FutureRecord<'_, str, [u8]> = FutureRecord::to(&req.topic);
     if let Some(k) = req.key.as_deref() {
         record = record.key(k);
     }
-    if let Some(v) = req.value.as_deref() {
-        record = record.payload(v);
+    if let Some((bytes, _)) = &encoded {
+        record = record.payload(bytes.as_slice());
+    } else if let Some(v) = req.value.as_deref() {
+        record = record.payload(v.as_bytes());
     }
     if let Some(p) = req.partition {
         record = record.partition(p);
@@ -1118,7 +1179,11 @@ fn produce_blocking(c: &KafkaConn, req: KafkaProduceRequest) -> AppResult<KafkaP
     // VERIFY: FutureProducer::send(record, Timeout) resolves to Result<(i32, i64), (KafkaError, OwnedMessage)>.
     let sent = block_on_rt(producer.send(record, Timeout::After(CALL_TIMEOUT)))?;
     match sent {
-        Ok((partition, offset)) => Ok(KafkaProduceResult { partition, offset }),
+        Ok((partition, offset)) => Ok(KafkaProduceResult {
+            partition,
+            offset,
+            schema_id: encoded.map(|(_, id)| id),
+        }),
         Err((e, _)) => Err(kctx("Produce failed", e)),
     }
 }
@@ -1546,6 +1611,7 @@ fn parse_produce(args: &[String]) -> AppResult<KafkaProduceRequest> {
         key: None,
         value: None,
         headers: Vec::new(),
+        value_schema: None,
     };
     for a in &args[1..] {
         let (k, v) = a.split_once('=').ok_or_else(|| {
@@ -1558,6 +1624,19 @@ fn parse_produce(args: &[String]) -> AppResult<KafkaProduceRequest> {
             "key" => req.key = Some(v.to_string()),
             "value" => req.value = Some(v.to_string()),
             "partition" => req.partition = Some(parse_num::<i32>("partition", v)?),
+            "schema" => {
+                let (subject, version) = match v.rsplit_once('@') {
+                    Some((s, n)) => (s, Some(parse_num::<i64>("schema version", n)?)),
+                    None => (v, None),
+                };
+                if subject.is_empty() {
+                    return Err(AppError::new("schema=<subject>[@<version>] needs a subject"));
+                }
+                req.value_schema = Some(KafkaProduceSchema {
+                    subject: subject.to_string(),
+                    version,
+                });
+            }
             _ => match k.strip_prefix("header.") {
                 Some(name) if !name.is_empty() => req.headers.push(KafkaHeader {
                     key: name.to_string(),
@@ -1565,7 +1644,7 @@ fn parse_produce(args: &[String]) -> AppResult<KafkaProduceRequest> {
                 }),
                 _ => {
                     return Err(AppError::new(format!(
-                        "Unknown produce argument \"{}\" (key, value, partition, header.<name>)",
+                        "Unknown produce argument \"{}\" (key, value, partition, header.<name>, schema)",
                         k
                     )))
                 }
@@ -1762,8 +1841,8 @@ fn run_line(c: &KafkaConn, line: &str) -> BoxFuture<'static, AppResult<Shaped>> 
                                     .and_then(iso_time)
                                     .map(Value::String)
                                     .unwrap_or(Value::Null),
-                                json!(m.key),
-                                json!(m.value),
+                                json!(decoded_text(&m.key_decoded).or_else(|| m.key.clone())),
+                                json!(decoded_text(&m.decoded).or_else(|| m.value.clone())),
                                 Value::String(Value::Array(hdrs).to_string()),
                             ]
                         })
@@ -1775,8 +1854,16 @@ fn run_line(c: &KafkaConn, line: &str) -> BoxFuture<'static, AppResult<Shaped>> 
                 let req = parse_produce(&tokens[1..])?;
                 let r = produce(&c, req).await?;
                 Ok(Shaped {
-                    columns: vec![col("partition", "int"), col("offset", "long")],
-                    rows: vec![vec![json!(r.partition), int_value(r.offset)]],
+                    columns: vec![
+                        col("partition", "int"),
+                        col("offset", "long"),
+                        col("schema_id", "int"),
+                    ],
+                    rows: vec![vec![
+                        json!(r.partition),
+                        int_value(r.offset),
+                        json!(r.schema_id),
+                    ]],
                     rows_affected: None,
                 })
             }

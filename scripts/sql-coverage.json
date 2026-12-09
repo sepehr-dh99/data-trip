@@ -13,7 +13,13 @@
     "src/ui/sqlTemplates.ts",
     "src/ui/federation.ts",
     "src/sqlsplit.ts",
-    "src/ui/runGutter.ts"
+    "src/ui/runGutter.ts",
+    "src/ui/tableStatsCore.ts",
+    "src/ui/perfSettings.ts",
+    "src/ui/perfGuard.ts",
+    "src/ui/perfSql.ts",
+    "src/ui/perfHistory.ts",
+    "src/ui/erdSql.ts"
   ],
   "tests": [
     "scripts/test-sql-safety.mjs",
@@ -25,6 +31,8 @@
     "scripts/test-grid-editor.mjs",
     "scripts/test-inline-results.mjs",
     "scripts/test-ai-context.mjs",
-    "scripts/test-sqlsplit.mjs"
+    "scripts/test-sqlsplit.mjs",
+    "scripts/test-perf.mjs",
+    "scripts/test-erd.mjs"
   ]
 }

@@ -141,6 +141,15 @@ pub struct Session {
     closed: AtomicBool,
     /// Hosted SQLite only: stops the running statement on cancel and close.
     sqlite_interrupt: Mutex<Option<db::sqlite::Interrupter>>,
+    /// v0.24: Kafka schema registry of this session (schema cache shared by every read), when set up.
+    registry: Option<Arc<crate::kafka_registry::Registry>>,
+}
+
+/// v0.24: hands the session's schema registry to a Kafka connection (consume decodes, produce encodes with it).
+fn attach_registry(conn: &mut DbConn, registry: &Option<Arc<crate::kafka_registry::Registry>>) {
+    if let DbConn::Kafka(k) = conn {
+        k.set_registry(registry.clone());
+    }
 }
 
 /// Hosted SQLite connections expose an interrupter (see `db::sqlite::isolate`).
@@ -200,6 +209,8 @@ impl Session {
         creds.enforce_read_only(&mut config);
         let (mut connected, expires) = creds.connect_with_expiry(&config, None, None, true).await?;
         let sqlite_interrupt = sqlite_interrupter(&creds, &mut connected.conn).await;
+        let registry = crate::kafka_registry::for_connection(&creds, &config).await;
+        attach_registry(&mut connected.conn, &registry);
         let info = SessionInfo {
             session_id: uuid::Uuid::new_v4().to_string(),
             connection_id: config.id.clone(),
@@ -227,6 +238,7 @@ impl Session {
             last_used: Mutex::new(Instant::now()),
             closed: AtomicBool::new(false),
             sqlite_interrupt: Mutex::new(sqlite_interrupt),
+            registry,
         });
         Ok((session, info))
     }
@@ -256,6 +268,7 @@ impl Session {
                 .await?;
             let interrupt = sqlite_interrupter(&self.creds, &mut connected.conn).await;
             *lock(&self.sqlite_interrupt) = interrupt;
+            attach_registry(&mut connected.conn, &self.registry);
             *lock(&self.backend_id) = connected.backend_id;
             *lock(&self.tunnel) = connected.tunnel;
             *lock(&self.creds_expire_at) = expires;
@@ -657,6 +670,17 @@ impl Session {
         self.run(Job::RedisSetTtl { key, ttl }).await.map(|_| ())
     }
 
+    /// v0.24: the schema registry (registry calls do not wait for the connection: no Kafka I/O involved).
+    pub fn kafka_registry(&self) -> AppResult<Arc<crate::kafka_registry::Registry>> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(AppError::new("Session not found (it may have been closed)"));
+        }
+        *lock(&self.last_used) = Instant::now();
+        self.registry
+            .clone()
+            .ok_or_else(|| AppError::new("No schema registry is set up for this connection"))
+    }
+
     pub async fn kafka_overview(self: &Arc<Self>) -> AppResult<KafkaOverview> {
         match self.run(Job::KafkaOverview).await? {
             JobOut::KafkaOverview(o) => Ok(o),
@@ -758,6 +782,12 @@ impl Session {
     /// Drops the physical connection and reconnects now (fresh credentials and SSH forward),
     /// keeping the session id. Ok(false): skipped because a transaction is open.
     /// The caller invalidates the connection's credential cache first.
+    /// v0.24: the server's id of this session's connection (PostgreSQL pid, MySQL connection id, SQL Server
+    /// session id), None when unknown. Read without the connection lock, so it works while a statement runs.
+    pub fn backend_id(&self) -> Option<i64> {
+        *lock(&self.backend_id)
+    }
+
     pub async fn reconnect(self: &Arc<Self>) -> AppResult<bool> {
         if self.in_tx.load(Ordering::SeqCst) {
             return Ok(false);

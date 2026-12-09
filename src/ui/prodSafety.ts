@@ -591,17 +591,25 @@ export function classifyKafkaCommand(line: string): CommandClass {
 
 /** Kafka actions of the panes (dialogs), for the production confirmation. */
 export type KafkaAction =
-  | { kind: "produce"; topic: string; partition: number | null; key: string | null; value: string | null; headers: number }
+  | { kind: "produce"; topic: string; partition: number | null; key: string | null; value: string | null; headers: number; schema?: ProduceSchemaInfo | null }
   | { kind: "create topic"; topic: string; partitions: number; replication: number }
   | { kind: "delete topic"; topic: string }
   | { kind: "reset offsets"; group: string; topic: string; to: string; value: number | null; partitions: number };
+
+/** v0.24: the registry schema a produced value is encoded with ("payment-confirmed-value v7 · id 1043"). */
+export interface ProduceSchemaInfo {
+  label: string;
+  format: string;
+  id: number;
+  bytes: number;
+}
 
 /** The equivalent console command / description shown in the confirmation's code block. */
 export function kafkaActionText(a: KafkaAction): string {
   const arg = (s: string): string => (/^[^\s"'=]+$/.test(s) ? s : JSON.stringify(s));
   if (a.kind === "produce") {
-    const v = a.value === null ? null : a.value.length > 600 ? a.value.slice(0, 600) + "…" : a.value;
-    return ["produce", arg(a.topic), a.key !== null ? `key=${arg(a.key)}` : "", a.partition !== null ? `partition=${a.partition}` : "", a.headers ? `(+${a.headers} header${a.headers === 1 ? "" : "s"})` : "", v !== null ? `value=${arg(v)}` : ""].filter(Boolean).join(" ");
+    const v = a.schema ? `<${a.schema.format}, schema id ${a.schema.id}, ${a.schema.bytes} B>` : a.value === null ? null : a.value.length > 600 ? a.value.slice(0, 600) + "…" : a.value;
+    return ["produce", arg(a.topic), a.key !== null ? `key=${arg(a.key)}` : "", a.partition !== null ? `partition=${a.partition}` : "", a.headers ? `(+${a.headers} header${a.headers === 1 ? "" : "s"})` : "", v !== null ? `value=${a.schema ? v : arg(v)}` : ""].filter(Boolean).join(" ");
   }
   if (a.kind === "create topic") return `create topic ${arg(a.topic)} partitions=${a.partitions} replication=${a.replication}`;
   if (a.kind === "delete topic") return `delete topic ${arg(a.topic)}`;

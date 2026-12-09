@@ -26,6 +26,8 @@ import type { TNode } from "./redis";
 import { KeyTrie, dbLabel, leafName, parseTtlInput, redisDbMeta, sentinelLabel, ttlLong, ttlShort, typeInfo } from "./redis";
 import { collate, forgetOverview, loadOverview, onOverview, overviewOf, overviewState, stateClass, stateLabel } from "./kafka";
 import { deleteTopicFlow, openCreateTopicDialog } from "./kafkaDialogs";
+import { forgetSubjects, loadSubjects, onSubjects, openSubject, registryOf, subjectsOf, subjectsState } from "./registry";
+import { formatAbbr, formatLabel, subjectTopic } from "./registryView";
 import { handleActionError } from "./recovery";
 import { openSshProfilesDialog } from "./sshDialog";
 import { vaults } from "./vault";
@@ -40,6 +42,8 @@ import { prodOptions, prodTagClass } from "./prodSafety";
 import { confirmProdRedisAction } from "./prodUi";
 import type { TableDrag } from "./federation";
 import { importData, openDesigner, showDdl } from "./dataActions";
+import { openDiagram } from "./erdOpen";
+import type { TableRef } from "./erdOpen";
 import type { DbTarget } from "./dataTools";
 
 const OVERSCAN = 8;
@@ -99,6 +103,8 @@ export interface ExplorerHost {
   runSqlFile(connId: string): void;
   /** Data source menu › Sessions & locks (v0.16). */
   openSessions?(connId: string): void;
+  /** Data source menu › Performance insights (v0.24). */
+  openPerformance?(connId: string): void;
   /** Sidebar toolbar: ? (help center). */
   openHelp(): void;
 }
@@ -162,8 +168,17 @@ interface RowSpec {
   target?: DbTarget;
   /** Connection id of a connection row (⌘/Ctrl-click multi-selection). */
   multiConn?: string;
+  /** v0.24: a base table of a SQL source (⌘/Ctrl-click multi-selection → Show diagram, Open data). */
+  multiTable?: MultiTable;
   /** Folder appearance: icon stroked and name tinted in the folder's color. */
   look?: { color: string | null; icon: string | null };
+}
+
+interface MultiTable {
+  connId: string;
+  database: string;
+  schema: string;
+  name: string;
 }
 
 interface DragState {
@@ -209,6 +224,8 @@ export class Explorer {
   private rowH = ROW_HEIGHT[getDensity()];
   /** ⌘/Ctrl-click multi-selection of data sources, in the order they were picked. */
   private multi: string[] = [];
+  /** v0.24: ⌘/Ctrl-click multi-selection of tables (one database), by row key, in the order picked. */
+  private multiTables = new Map<string, MultiTable>();
 
   constructor(private host: ExplorerHost) {
     this.filterInput = h("input", {
@@ -291,6 +308,7 @@ export class Explorer {
     onLayoutChange(() => this.render());
     store.subscribe(() => this.render());
     onOverview(() => this.render());
+    onSubjects(() => this.render());
     new ResizeObserver(() => this.paintWindow(false)).observe(this.tree);
   }
 
@@ -361,6 +379,14 @@ export class Explorer {
   // ------------------------------------------------------------------ expansion
 
   /** Opens the connection, its default database, that database's default schema and its tables. */
+  /** v0.24: opens the Kafka data source's Schemas node and (re)loads its subjects. */
+  revealSchemas(id: string): void {
+    this.expanded.add("c:" + id);
+    this.expanded.add(`kf:s:${id}`);
+    void loadSubjects(id);
+    this.render();
+  }
+
   expandConnection(id: string): void {
     this.expanded.add("c:" + id);
     const e = store.conns.get(id);
@@ -586,6 +612,9 @@ export class Explorer {
       onContext: (ev) =>
         showMenu(ev.clientX, ev.clientY, [
           { label: "New console here", icon: "terminal", onClick: () => this.host.openConsole(id, { database: consoleDb }) },
+          ...(FED_DRIVERS.has(e.config.driver)
+            ? [{ label: "Show diagram", icon: "diagram", hint: shortcutLabel("showDiagram"), onClick: () => openDiagram({ connId: id, database: d.name, scope: { kind: "database" } }) }]
+            : []),
           ...this.schemaLevelItems(e, d.name),
           { label: "Refresh", icon: "refresh", onClick: () => void this.refreshDb(id, d.name) },
           { sep: true },
@@ -633,6 +662,9 @@ export class Explorer {
       onContext: (ev) =>
         showMenu(ev.clientX, ev.clientY, [
           { label: "New console", icon: "terminal", onClick: () => this.host.openConsole(id, { database: consoleDb, schema: s.name }) },
+          ...(FED_DRIVERS.has(e.config.driver)
+            ? [{ label: "Show diagram", icon: "diagram", hint: shortcutLabel("showDiagram"), onClick: () => openDiagram({ connId: id, database: db, scope: { kind: "schema", schema: s.name } }) }]
+            : []),
           { label: "New table…", icon: "plus", onClick: () => openDesigner({ connId: id, database: db, schema: s.name, kind: "schema" }, true) },
           { label: "Import data…", icon: "download", onClick: () => importData({ connId: id, database: db, schema: s.name, kind: "schema" }) },
           { label: "Refresh", icon: "refresh", onClick: () => void this.refreshDb(id, db) },
@@ -729,6 +761,7 @@ export class Explorer {
       title: t.comment ? `${s.name}.${t.name} — ${t.comment}` : `${s.name}.${t.name}`,
       dragTable: FED_DRIVERS.has(e.config.driver) ? { connId: id, database: db, schema: s.name, table: t.name } : undefined,
       target: FED_DRIVERS.has(e.config.driver) ? ddlTarget : undefined,
+      multiTable: sqlSrc && isTable ? { connId: id, database: db, schema: s.name, name: t.name } : undefined,
       onOpen: () => this.expanded.add(colsKey),
       onClick: (ev, spec) => {
         if (ev.detail > 1) return;
@@ -740,12 +773,17 @@ export class Explorer {
         openData();
       },
       onContext: (ev) =>
-        showMenu(ev.clientX, ev.clientY, [
+        this.multiTables.size > 1 && this.multiTables.has(key)
+          ? this.tableMultiMenu(ev)
+          : showMenu(ev.clientX, ev.clientY, [
           { label: "Open data", icon: "table", onClick: openData },
           { sep: true },
           ...(sqlSrc
             ? [
                 { label: "Show DDL", icon: "view", hint: shortcutLabel("showDdl"), onClick: () => showDdl(ddlTarget) },
+                ...(isTable
+                  ? [{ label: "Show diagram from here", icon: "diagram", onClick: () => openDiagram({ connId: id, database: db, scope: { kind: "focus", table: { schema: s.name, name: t.name } } }) }]
+                  : []),
                 ...(isTable
                   ? [
                       { label: "Edit table…", icon: "pencil", onClick: () => openDesigner(ddlTarget, false) },
@@ -1158,9 +1196,63 @@ export class Explorer {
             { label: "Refresh", icon: "refresh", onClick: () => void loadOverview(id, true) },
           ]),
       },
+      this.schemasSpec(e),
       { key: `kf:g:${id}`, label: "Consumer groups", icon: "group", meta: String(groups.length), expandable: true, cls: "group", children: groupRows },
       { key: `kf:b:${id}`, label: "Brokers", icon: "server", meta: String(o.brokers.length), expandable: true, cls: "group", children: brokerRows },
     ];
+  }
+
+  /** v0.24 (board AD): the schema registry's subjects, read-only. */
+  private schemasSpec(e: ConnEntry): RowSpec {
+    const id = e.config.id;
+    const reg = registryOf(id);
+    const st = subjectsState(id);
+    const subs = subjectsOf(id);
+    const meta = !reg ? "not set up" : st.error ? "unreachable" : subs ? `${subs.subjects.length} subject${subs.subjects.length === 1 ? "" : "s"}` : st.loading ? "loading…" : "";
+    const rows = (): RowSpec[] => {
+      if (!reg) return [{ key: `kf:sr0:${id}`, label: "Set up schema registry…", cls: "leaf sr-setup", onClick: () => this.host.editConnection(id) }];
+      if (st.error) return [{ ...this.note(`kf:sre:${id}`, "Couldn’t reach the registry · Retry", "err"), title: st.error, onClick: () => void loadSubjects(id, true) }];
+      if (!subs) {
+        if (!st.loading) void loadSubjects(id);
+        return [this.note(`kf:srl:${id}`, "Loading subjects…")];
+      }
+      if (!subs.subjects.length) return [this.note(`kf:srn:${id}`, "No subjects yet")];
+      return subs.subjects.map((s) => {
+        const topic = subjectTopic(s.name);
+        return {
+          key: `kf:sj:${id}:${s.name}`,
+          label: s.name,
+          badge: h("span", { class: "sr-xb fmt-" + (s.format ?? "x"), "aria-hidden": "true" }, formatAbbr(s.format)),
+          meta: s.latestVersion !== null ? `v${s.latestVersion}` : undefined,
+          cls: "leaf ksubject",
+          title: `${s.name} — ${formatLabel(s.format)}${s.latestVersion !== null ? ` · ${s.latestVersion} version${s.latestVersion === 1 ? "" : "s"}` : ""}`,
+          onClick: () => openSubject(id, s.name),
+          onContext: (ev: MouseEvent) =>
+            showMenu(ev.clientX, ev.clientY, [
+              { label: "Open", icon: "view", hint: "↵", onClick: () => openSubject(id, s.name) },
+              { label: "Open topic", icon: "topic", disabled: !topic, onClick: () => topic && this.host.openTopic(id, topic.topic) },
+              { label: "Copy name", icon: "copy", onClick: () => this.host.copy(s.name) },
+            ]),
+        };
+      });
+    };
+    return {
+      key: `kf:s:${id}`,
+      label: "Schemas",
+      icon: "braces",
+      meta,
+      metaCls: st.error ? "k-danger" : undefined,
+      expandable: true,
+      cls: "group",
+      title: "Subjects in the schema registry",
+      children: rows,
+      onOpen: () => void (reg && !subs && loadSubjects(id)),
+      onContext: (ev) =>
+        showMenu(ev.clientX, ev.clientY, [
+          { label: "Refresh", icon: "refresh", disabled: !reg, onClick: () => void loadSubjects(id, true) },
+          { label: reg ? "Edit schema registry…" : "Set up schema registry…", icon: "pencil", onClick: () => this.host.editConnection(id) },
+        ]),
+    };
   }
 
   private async createTopic(id: string): Promise<void> {
@@ -1318,7 +1410,7 @@ export class Explorer {
     const r = h(
       "div",
       {
-        class: "node-row " + (s.cls ?? "") + (this.selected === s.key || (s.multiConn !== undefined && this.multi.includes(s.multiConn)) ? " selected" : "") + (s.actions && s.actions.length ? " has-actions" : "") + (dragging ? " dragging" : ""),
+        class: "node-row " + (s.cls ?? "") + (this.selected === s.key || (s.multiConn !== undefined && this.multi.includes(s.multiConn)) || this.multiTables.has(s.key) ? " selected" : "") + (s.actions && s.actions.length ? " has-actions" : "") + (dragging ? " dragging" : ""),
         role: "treeitem",
         "aria-level": String(fr.depth + 1),
         "aria-expanded": expandable ? String(fr.open) : undefined,
@@ -1368,7 +1460,13 @@ export class Explorer {
         this.toggleMulti(s.multiConn);
         return;
       }
+      // v0.24: ⌘-click (Ctrl-click elsewhere) on tables: multi-selection (Show diagram, Open data).
+      if (s.multiTable !== undefined && (IS_MAC ? e.metaKey : e.ctrlKey)) {
+        this.toggleMultiTable(s.key, s.multiTable);
+        return;
+      }
       if (this.multi.length) this.multi = [];
+      if (this.multiTables.size) this.multiTables.clear();
       this.selected = s.key;
       if (s.onClick) s.onClick(e, s);
       else if (expandable) this.toggle(s);
@@ -1631,6 +1729,61 @@ export class Explorer {
     this.render();
   }
 
+  /** v0.24: ⌘/Ctrl-click on a table: adds it to (or removes it from) the table selection of its database. */
+  private toggleMultiTable(key: string, t: MultiTable): void {
+    const first = this.multiTables.values().next().value;
+    if (first && (first.connId !== t.connId || first.database !== t.database)) this.multiTables.clear();
+    // The first ⌘-click keeps the table that was selected before (same database).
+    if (this.multiTables.size === 0 && this.selected !== key) {
+      const prev = this.flat.find((f) => f.spec.key === this.selected)?.spec.multiTable;
+      if (prev && prev.connId === t.connId && prev.database === t.database) this.multiTables.set(this.selected, prev);
+    }
+    if (this.multiTables.has(key)) this.multiTables.delete(key);
+    else this.multiTables.set(key, t);
+    this.selected = key;
+    this.render();
+  }
+
+  /** v0.24: context menu of a multi-selection of tables. */
+  private tableMultiMenu(ev: MouseEvent): void {
+    const list = [...this.multiTables.values()];
+    const first = list[0];
+    const e = store.conns.get(first.connId);
+    if (!e) return;
+    const refs: TableRef[] = list.map((t) => ({ schema: t.schema, name: t.name }));
+    const consoleDb = first.database === e.defaultDb ? null : first.database;
+    showMenu(
+      ev.clientX,
+      ev.clientY,
+      [
+        { label: `${list.length} tables selected`, disabled: true },
+        {
+          label: `Open data (${list.length} tabs)`,
+          icon: "table",
+          onClick: () => {
+            for (const t of list) {
+              pushRecent(t.connId, { db: t.database, schema: t.schema, name: t.name, kind: "table" });
+              this.host.openConsole(t.connId, { sql: openTableSql(e.config.driver, t.schema, t.name), run: true, title: t.name, table: t.name, database: consoleDb, schema: t.schema });
+            }
+          },
+        },
+        { label: "Show diagram", icon: "diagram", hint: shortcutLabel("showDiagram"), onClick: () => openDiagram({ connId: first.connId, database: first.database, scope: { kind: "tables", tables: refs } }) },
+        { label: "Show diagram with related", icon: "diagram", onClick: () => openDiagram({ connId: first.connId, database: first.database, scope: { kind: "tables", tables: refs, related: true } }) },
+        { sep: true },
+        { label: "Copy names", icon: "copy", onClick: () => this.host.copy(list.map((t) => qualifiedName(e.config.driver, e.config.driver === "mysql" || e.config.driver === "sqlite" ? null : t.schema, t.name)).join(", ")) },
+        {
+          label: "Clear selection",
+          icon: "x",
+          onClick: () => {
+            this.multiTables.clear();
+            this.render();
+          },
+        },
+      ],
+      { minWidth: 240 },
+    );
+  }
+
   /** Context menu of a multi-selection of data sources. */
   private multiMenu(ev: MouseEvent): void {
     const ents = this.multi.map((id) => store.conns.get(id)).filter((e): e is ConnEntry => e !== undefined);
@@ -1683,6 +1836,7 @@ export class Explorer {
       { label: "New console", icon: "terminal", disabled: !connected, onClick: () => this.host.openConsole(id) },
       { label: "Run SQL file…", icon: "playAll", disabled: !FED_DRIVERS.has(e.config.driver), onClick: () => this.host.runSqlFile(id) },
       { label: "Sessions & locks", icon: "server", disabled: !FED_DRIVERS.has(e.config.driver), onClick: () => this.host.openSessions?.(id) },
+      { label: "Performance insights", icon: "clock", disabled: !FED_DRIVERS.has(e.config.driver), onClick: () => this.host.openPerformance?.(id) },
       { label: "Refresh", icon: "refresh", disabled: !connected, onClick: () => void this.refresh(id) },
       { sep: true },
       { label: "Edit…", icon: "pencil", onClick: () => this.host.editConnection(id) },
@@ -1857,6 +2011,7 @@ export class Explorer {
   async disconnect(id: string): Promise<void> {
     this.forgetRedis(id);
     forgetOverview(id);
+    forgetSubjects(id);
     await store.disconnect(id);
   }
 
@@ -1864,7 +2019,7 @@ export class Explorer {
     try {
       await store.refresh(id);
       const e = store.conns.get(id);
-      if (e?.config.driver === "kafka") await loadOverview(id, true);
+      if (e?.config.driver === "kafka") await Promise.all([loadOverview(id, true), registryOf(id) ? loadSubjects(id, true) : null]);
       if (e?.config.driver === "redis") {
         this.forgetRedis(id);
         for (const d of e.databases) if (this.expanded.has(`d:${id}:${d.name}`)) void this.loadRedis(e, d.name);
