@@ -137,6 +137,26 @@ impl CredentialSource {
         self.store.is_hosted()
     }
 
+    /// v0.24: the outbound destination policy (hosted only), for HTTP clients such as the schema registry's.
+    pub fn egress_policy(&self) -> Option<Arc<crate::egress::EgressPolicy>> {
+        self.egress.clone()
+    }
+
+    /// v0.24: the config as a connect sees it (hosted: workspace file references resolved to paths).
+    pub fn effective_config(
+        &self,
+        cfg: &ConnectionConfig,
+    ) -> crate::error::AppResult<ConnectionConfig> {
+        match &self.hosted {
+            Some(resolve) => resolve(cfg),
+            None => Ok(cfg.clone()),
+        }
+    }
+
+    pub fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+
     pub fn enforce_read_only(&self, config: &mut ConnectionConfig) {
         config.read_only |= self.force_read_only;
     }

@@ -408,7 +408,24 @@ The first time, DataTrip shows the server's key fingerprint and asks you to trus
 
 Read-only Kafka data sources can't produce, reset offsets, create or delete topics.`,
     keywords: "kafka topic partition offset consumer group lag produce message broker",
-    related: ["kafka-connect", "trouble-kafka-no-messages"],
+    related: ["kafka-connect", "trouble-kafka-no-messages", "kafka-schema-registry"],
+  },
+  {
+    id: "kafka-schema-registry",
+    topic: "kafka",
+    title: "Kafka schema registry (Avro, Protobuf, JSON Schema)",
+    lead: "With a schema registry, registry-encoded messages show as JSON, subjects can be browsed, and Produce can encode with a schema.",
+    body: `**Set up**: edit the Kafka data source › **Schema Registry** › turn it on, choose **Confluent** or **Apicurio** (its Confluent-compatible API, e.g. \`https://registry.example.com/apis/ccompat/v7\`), enter the URL and the authentication (none, basic, bearer token — or the same user and password as Kafka SASL). Passwords and tokens are kept in the system keychain (web: the workspace's encrypted store). Tick **Trust the brokers' CA certificate** when the registry uses the same private CA. **Test registry** reports the version, subject count and global compatibility, or exactly what failed (401, timeout, a URL that isn't the registry API).
+
+**Reading**: values (and keys) that start with the magic byte 0x00 and a schema id are decoded with their schema and shown as JSON with a badge such as *Avro · v7*. Apicurio serializers (8-byte global id, or the id in an \`apicurio.value.globalId\` header) are recognised too. When a value can't be decoded it stays raw and says why: unknown schema id, registry offline, or bytes that don't match. **Raw bytes** shows the bytes as stored; **Fields as columns** spreads top-level fields into grid columns; the value filter also matches the decoded JSON. Each schema id is fetched once per session.
+
+**Schemas** in the explorer lists the subjects with their format and latest version. A subject tab shows its versions with ids, the compatibility level (set on the subject, or the global default), the schema, and a diff with the previous version.
+
+**Produce › Use schema**: pick a subject and version, **Insert template**, and the JSON is checked as you type; Send stays off until it is valid. Natural JSON is accepted: unions need no wrappers, decimals are strings, timestamps ISO text. The value is sent in the Confluent wire format (magic byte, schema id, body). Console: \`produce orders schema=orders-value value={…}\`.
+
+DataTrip never registers schemas, changes compatibility or deletes anything in the registry. JSON Schema checks cover a practical subset (type, properties, required, enum, const, items, additionalProperties, ranges, lengths, simple patterns, allOf / anyOf / oneOf / not, local $ref); other keywords are listed as not checked.`,
+    keywords: "kafka schema registry avro protobuf json schema confluent apicurio subject version compatibility decode encode magic byte wire format",
+    related: ["kafka", "kafka-connect"],
   },
   {
     id: "redis",
@@ -718,6 +735,35 @@ The block is a preview; the full result is still a result tab. **Open in results
     related: ["production-safety"],
   },
   {
+    id: "performance-insights",
+    topic: "console",
+    title: "Performance insights",
+    lead: "Right-click a data source → Performance insights (or ⌘K): top queries, unused indexes, dead rows, long transactions and cache hit ratios — read-only.",
+    body: `- **Top queries**: PostgreSQL \`pg_stat_statements\` (since its reset), MySQL / MariaDB \`performance_schema\` statement digests (since the server started), SQL Server Query Store (last hour / 24 h / 7 days) or, when Query Store is off, the plan cache. Sort by total time, mean, calls or rows; select a query for its stats, **Explain** (PostgreSQL 16+ plans \`$1…$n\` placeholders with \`EXPLAIN (GENERIC_PLAN)\`; MySQL uses the server's sample statement; SQL Server shows the cached plan) and **Open in console**. Nothing is ever re-run.
+- **Last hour** compares two readings DataTrip takes while the tab is open (one every 5 minutes): open the tab early to cover a longer window. The server itself only keeps totals.
+- **Indexes**: never-used indexes and indexes that duplicate or are covered by another one. Usage is counted per server and since the last reset / restart — an index used by a monthly job or only on a replica looks unused here. Primary keys, unique indexes and constraint indexes are never listed.
+- **Tables & vacuum** (dead rows, last autovacuum / autoanalyze), MySQL reclaimable space, SQL Server fragmentation on request; **Transactions** open longer than 5 minutes (cancel / kill live in Sessions & locks); **Cache & I/O** hit ratios.
+- **My slow queries**: your own runs above the slow mark from this computer's history, grouped by normalized query (literals → ?), with the median, the worst run and the trend — works for SQLite too.
+- **Not set up**: the tab shows what's missing and the setup SQL (\`pg_stat_statements\` needs \`shared_preload_libraries\` and a restart; MariaDB needs \`performance_schema = ON\` in my.cnf). **No permission**: the GRANT to ask an admin for (\`pg_read_all_stats\`, \`SELECT ON performance_schema.*\`, \`VIEW SERVER STATE\`).
+
+> Every action — **Drop…**, **VACUUM…**, **OPTIMIZE…**, **REORGANIZE…**, setup SQL — only opens the SQL in a new console. Running it there goes through the production confirmation. The tab itself only reads statistics views on its own session.`,
+    keywords: "performance insights slow queries top queries pg_stat_statements performance_schema query store unused indexes duplicate vacuum dead rows bloat cache hit long transactions",
+    tryIt: { label: "Open Performance insights", command: "performance" },
+    related: ["slow-queries", "sessions-locks", "explain-plan"],
+  },
+  {
+    id: "slow-queries",
+    topic: "console",
+    title: "Slow query warnings and history",
+    lead: "DataTrip warns before a statement that would scan many rows, shows what a long run waits on, and marks slow runs and regressions in History.",
+    body: `- **Before running**: a SELECT / UPDATE / DELETE on tables the cached statistics show as small runs at once — nothing extra is sent. Otherwise one plain EXPLAIN (never ANALYZE, 1.5 s at most, not inside a transaction) checks the plan; above the threshold (1M rows; 100k on production) a warning appears under the statement: **Run anyway** ↵, **Explain**, **Add LIMIT 500** (checked again on the new plan) or ✕ / Esc (⌥-click ✕: never warn for that statement again). On production, writes keep their one confirmation, now with a **Reads** line.
+- **While running**: after 5 s (3 s on production) **Still running** shows the elapsed time, what the session waits on (PostgreSQL wait events, MySQL processlist state, SQL Server wait types; blocked → the blocking session and **Open Sessions & locks**), **Explain plan** (from a second session — the statement isn't touched) and **Cancel**. A run over 30 s that ends in another tab announces itself.
+- **After**: runs above 2 s are **slow** in History (**Slow only** filter, a "slow" chip on the result). Runs of the same normalized query (literals → ?, IN lists folded, case and spaces ignored) are compared: 3× the median of 3+ earlier runs is flagged "↑ 3.4× slower than usual". **Runs ▾** on an entry shows its runs chart with the median.
+- Settings › Performance sets the thresholds and, per data source, the warning, the live wait and insights.`,
+    keywords: "slow query warning explain scan full table scan seq scan limit still running wait event lock regression median history slow only",
+    related: ["performance-insights", "explain-plan", "production-safety"],
+  },
+  {
     id: "snippets",
     topic: "console",
     title: "Snippets",
@@ -812,6 +858,26 @@ Rows are written with bound parameters in multi-row INSERTs, kept under each ser
     keywords: "table designer create alter add column drop rename type index foreign key primary key schema ddl",
     tryIt: { label: "New table…", command: "newTable" },
     related: ["show-ddl", "import-data"],
+  },
+  {
+    id: "erd-diagram",
+    topic: "results",
+    title: "Schema diagram (ERD)",
+    lead: "Right-click a database or schema › Show diagram ({key:showDiagram}), or ⌘/Ctrl-click several tables › Show diagram: tables as cards, foreign keys as crow’s-foot lines.",
+    body: `Opens as a read-only tab — nothing in it changes the database.
+
+- **Cards** list the columns with **PK** / **FK** / **UQ** (unique) / **IX** (indexed) markers, short types and **?** for nullable. Columns **All / Keys / Names**; ▾ collapses one card. **Color** tints cards by schema, **Group** draws a frame around each schema.
+- **Lines** show cardinality: a crow’s foot on the referencing side (a bar when the foreign key is unique: one-to-one), and a circle on the referenced side when the FK columns are nullable (optional). Self-references are loops, multi-column keys one bracketed line. Only declared foreign keys are drawn — nothing is guessed from column names.
+- Drag cards, drag the background to pan, scroll to move, ⌘/Ctrl-scroll or pinch to zoom, **Fit** to see everything; a minimap appears when the diagram is larger than the view.
+- Click a **column** to trace its FK path (up through every referenced key, one level down to what references it). Hover a **line** for the constraint, cardinality, ON DELETE / ON UPDATE and whether the FK columns have an index (⚠ when not: deleting a parent row scans the child table) — **Copy JOIN** copies the matching JOIN clause.
+- Double-click a card to open its data; right-click for Show DDL, Edit table… (the table designer, which shows its SQL before anything runs) and diagram actions.
+- **Large schemas**: above 80 tables you pick a start table first (or draw all, keys only); then add related tables level by level (0 / 1 / 2 / 3 / All hops, across schemas), tick tables in the list, or click **+n** on a card to add its hidden neighbours. More than 40 cards switch to key columns.
+- **Export ▾**: PNG (1× / 2×, transparent), SVG, or Mermaid / DBML / PlantUML text (keys and cardinality kept, positions dropped).
+
+> The layout (positions, collapsed cards, zoom) is saved on this computer per data source, database and scope — never in the database. **Reset to auto layout** starts over; **Use on <data source>…** copies it to e.g. the staging copy of the same database.`,
+    keywords: "erd diagram entity relationship schema foreign keys relations crow foot model visualize er mermaid dbml plantuml png svg export layout",
+    tryIt: { label: "Show diagram", command: "showDiagram" },
+    related: ["show-ddl", "table-designer"],
   },
 ];
 

@@ -27,6 +27,10 @@ export interface OpsConfirmOptions {
   color?: string;
   /** A row value that is filled in later (estimated rows): resolves to the text, or null to drop the row. */
   lateRow?: { k: string; value: Promise<string | null>; tone?: OpsConfirmRow["tone"] };
+  /** v0.24: more late rows (the pre-run guard's "Reads" line on production). */
+  lateRows?: { k: string; value: Promise<string | null>; tone?: OpsConfirmRow["tone"] }[];
+  /** v0.24: a third button (e.g. "Explain first"): closes the dialog as Cancel, then runs `onClick`. */
+  extra?: { label: string; onClick: () => void };
 }
 
 /** Shows the dialog; true = OK. Esc / Cancel / click outside = false. */
@@ -73,8 +77,7 @@ export function opsConfirm(o: OpsConfirmOptions): Promise<boolean> {
     };
     const grid = h("div", { class: "oc-rows" });
     for (const r of o.rows ?? []) grid.append(h("span", { class: "oc-k" }, r.k), h("span", { class: "oc-v mono" + (r.tone ? " " + r.tone : "") }, r.v));
-    if (o.lateRow) {
-      const late = o.lateRow;
+    for (const late of [...(o.lateRow ? [o.lateRow] : []), ...(o.lateRows ?? [])]) {
       const k = h("span", { class: "oc-k" }, late.k);
       const v = h("span", { class: "oc-v mono muted" }, "estimating…");
       grid.append(k, v);
@@ -103,7 +106,18 @@ export function opsConfirm(o: OpsConfirmOptions): Promise<boolean> {
       o.warn ? h("div", { class: "oc-warn" }, o.warn) : null,
       o.sql ? h("pre", { class: "oc-sql mono" }, o.sql) : null,
       typed ? h("label", { class: "oc-typed" }, h("span", null, "Type ", h("b", null, o.typeName ?? ""), " to confirm"), typed) : null,
-      h("div", { class: "oc-foot" }, h("button", { class: "btn ghost", type: "button", onclick: () => done(false) }, o.cancelLabel ?? "Cancel"), ok),
+      h(
+        "div",
+        { class: "oc-foot" },
+        h("button", { class: "btn ghost", type: "button", onclick: () => done(false) }, o.cancelLabel ?? "Cancel"),
+        o.extra
+          ? h("button", { class: "btn ghost", type: "button", onclick: () => {
+              done(false);
+              o.extra?.onClick();
+            } }, o.extra.label)
+          : null,
+        ok,
+      ),
     );
     overlay.append(dlg);
     overlay.addEventListener("pointerdown", (e) => {

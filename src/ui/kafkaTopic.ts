@@ -25,6 +25,10 @@ import { store } from "./state";
 import type { TabPane } from "./tabs";
 import { toast } from "./toast";
 import { errorHelpButton } from "./help";
+import { openSubject, registryOf } from "./registry";
+import { decodeReason, fieldCell, formatLabel, plainReason, rawBytes, schemaLabel, shownValue, topFields, wireParts } from "./registryView";
+import type { ShowMode } from "./registryView";
+import { badgeEl, hexDumpBytes, miniSeg, noteEl, wireStrip } from "./topicDecode";
 
 type FromMode = "latest" | "earliest" | "timestamp" | "offset";
 
@@ -76,6 +80,15 @@ export class TopicPane implements TabPane {
   private fresh = new Map<string, number>();
   private pretty = true;
   private hex = true;
+  // v0.24 schema registry: Decoded / Raw bytes, fields as columns, detail Decoded / Hex, last registry failure.
+  private show: ShowMode = "decoded";
+  private asCols = false;
+  private dview: "decoded" | "hex" = "decoded";
+  private registryError: string | null = null;
+  private regCtl: HTMLElement;
+  private bannerEl: HTMLElement;
+  private gheadEl: HTMLElement;
+  private cols: string[] = [];
 
   private headEl: HTMLElement;
   private ctlEl: HTMLElement;
@@ -127,9 +140,11 @@ export class TopicPane implements TabPane {
       this.partBtn,
       filt("key", 150, "contains…", () => this.keyQ, (v) => (this.keyQ = v)),
       filt("value", 190, "contains…", () => this.valQ, (v) => (this.valQ = v)),
+      (this.regCtl = h("div", { class: "sr-ctl" })),
       h("div", { class: "spacer" }),
       this.statusEl,
     );
+    this.bannerEl = h("div", { class: "sr-banner", role: "alert" });
 
     this.scrollEl = h("div", { class: "kf-scroll", tabindex: "0", role: "grid", "aria-label": "Messages", onkeydown: (e: KeyboardEvent) => this.onGridKey(e) });
     this.innerEl = h("div", { class: "kf-inner" });
@@ -137,19 +152,10 @@ export class TopicPane implements TabPane {
     this.scrollEl.addEventListener("scroll", () => this.queuePaint(), { passive: true });
     new ResizeObserver(() => this.queuePaint()).observe(this.scrollEl);
     this.bodyMsg = h("div", { class: "kf-bodymsg" });
-    const ghead = h(
-      "div",
-      { class: "kf-grow kf-ghead", role: "row" },
-      h("span", null, "part."),
-      h("span", null, "offset"),
-      h("span", null, "timestamp"),
-      h("span", null, "key"),
-      h("span", null, "value"),
-      h("span", { style: "text-align:right" }, "hdrs"),
-    );
-    const gridWrap = h("div", { class: "kf-gridwrap" }, ghead, h("div", { class: "kf-gbody" }, this.scrollEl, this.bodyMsg));
+    this.gheadEl = h("div", { class: "kf-grow kf-ghead", role: "row" });
+    const gridWrap = h("div", { class: "kf-gridwrap" }, this.gheadEl, h("div", { class: "kf-gbody" }, this.scrollEl, this.bodyMsg));
     this.detailEl = h("aside", { class: "kf-detail", "aria-label": "Message detail" });
-    this.el = h("div", { class: "kafkaview", tabindex: "-1" }, this.headEl, this.ctlEl, h("div", { class: "kf-main" }, gridWrap, this.detailEl));
+    this.el = h("div", { class: "kafkaview", tabindex: "-1" }, this.headEl, this.ctlEl, this.bannerEl, h("div", { class: "kf-main" }, gridWrap, this.detailEl));
 
     this.followBtn = h("button", { class: "kf-follow", type: "button", "aria-pressed": "false", title: "Poll for new messages (newest first)", onclick: () => void this.toggleFollow() });
     this.produceBtn = h("button", { class: "kf-produce-btn", type: "button", title: "Produce a message to this topic", onclick: () => this.produce() }, h("span", { class: "plus" }, "＋"), "Produce");
@@ -159,6 +165,8 @@ export class TopicPane implements TabPane {
 
     this.renderFrom();
     this.renderHead();
+    this.renderRegistryCtl();
+    this.renderGridHead();
     this.renderDetail();
     this.renderStatus();
     void this.loadDetail();
@@ -279,6 +287,7 @@ export class TopicPane implements TabPane {
       this.msgs = sorted;
       this.seen = new Set(sorted.map(msgKey));
       this.scanned = r.scanned;
+      this.registryError = r.registryError ?? null;
       this.next = r.nextPositions;
       this.reachedEnd = r.reachedEnd;
       this.fresh.clear();
@@ -362,6 +371,7 @@ export class TopicPane implements TabPane {
         this.reachedEnd = r.reachedEnd;
       }
       this.scanned += r.scanned;
+      if (r.registryError) this.registryError = r.registryError;
     } catch (e) {
       if (this.alive) toast(errMsg(e), "error");
     } finally {
@@ -423,6 +433,7 @@ export class TopicPane implements TabPane {
       this.next = { ...this.next, ...r.nextPositions };
       this.reachedEnd = r.reachedEnd;
       this.scanned += r.scanned;
+      if (r.registryError) this.registryError = r.registryError;
       const add = r.messages.filter((m) => !this.seen.has(msgKey(m))).sort(cmpDesc);
       if (!add.length) {
         this.renderStatus();
@@ -478,6 +489,16 @@ export class TopicPane implements TabPane {
       const text = [dur ? `retention ${dur}` : "", clean?.value ? clean.value.replace(/,/g, " + ") : ""].filter(Boolean).join(" · ");
       if (text) chip(text);
       if (d.internal) chip("internal", "dim");
+    }
+    // v0.24: which schema the values / keys use (from what was read).
+    if (registryOf(this.connId)) {
+      for (const role of ["value", "key"] as const) {
+        const dec = this.msgs.map((m) => (role === "value" ? m.decoded : m.keyDecoded)).find((x) => x && x.subject);
+        if (dec?.subject) {
+          const subject = dec.subject;
+          chips.push(h("button", { class: "kf-chip sr-subj-chip", type: "button", title: "Open the subject", onclick: () => openSubject(this.connId, subject) }, `${role} · ${formatLabel(dec.format)} · ${subject} ›`));
+        } else if (this.msgs.length && role === "key" && this.msgs.some((m) => m.key !== null)) chip("key · string");
+      }
     }
     this.headEl.append(
       h("span", { class: "kf-name mono", title: this.topic }, this.topic),
@@ -573,12 +594,82 @@ export class TopicPane implements TabPane {
   private renderStatus(): void {
     clear(this.statusEl);
     if (this.loading || this.loadingMore) this.statusEl.append(h("span", { class: "spinner sm", "aria-hidden": "true" }));
-    this.statusEl.append(h("span", null, `${fmtInt(this.msgs.length)} shown · ${fmtInt(this.scanned)} scanned`));
+    const framed = registryOf(this.connId) ? this.msgs.filter((m) => m.decoded).length : 0;
+    if (framed && this.show === "decoded") {
+      const ok = this.msgs.filter((m) => m.decoded?.json !== undefined && !m.decoded.error).length;
+      this.statusEl.append(h("span", null, `${fmtInt(ok)} of ${fmtInt(this.msgs.length)} decoded · ${fmtInt(this.scanned)} scanned`));
+    } else this.statusEl.append(h("span", null, `${fmtInt(this.msgs.length)} shown · ${fmtInt(this.scanned)} scanned`));
+  }
+
+  // ---------------------------------------------------------------- schema registry (v0.24)
+
+  /** Show: Decoded / Raw bytes and "Fields as columns" (only when the data source has a registry). */
+  private renderRegistryCtl(): void {
+    clear(this.regCtl);
+    if (!registryOf(this.connId)) return;
+    const raw = this.show === "raw";
+    const sw = h("button", {
+      class: "sw sm" + (this.asCols && !raw ? " on" : ""),
+      type: "button",
+      role: "switch",
+      "aria-checked": String(this.asCols && !raw),
+      "aria-label": "Fields as columns",
+      disabled: raw,
+      onclick: () => {
+        this.asCols = !this.asCols;
+        this.renderRegistryCtl();
+        this.renderGridHead();
+        this.renderBody();
+      },
+    });
+    this.regCtl.append(
+      h("span", { class: "sr-div", "aria-hidden": "true" }),
+      h("span", { class: "sr-lbl" }, "Show"),
+      miniSeg<ShowMode>("Value display", [["decoded", "Decoded"], ["raw", "Raw bytes"]], this.show, (v) => {
+        this.show = v;
+        this.renderRegistryCtl();
+        this.renderAll();
+      }),
+      h("label", { class: "sr-cols" + (raw ? " off" : "") }, sw, "Fields as columns"),
+    );
+  }
+
+  private get columnsOn(): boolean {
+    return this.asCols && this.show === "decoded" && !!registryOf(this.connId) && this.cols.length > 0;
+  }
+
+  private gridTemplate(): string {
+    return this.columnsOn ? `44px 82px 150px 130px repeat(${this.cols.length}, minmax(70px, 1fr))` : "";
+  }
+
+  private renderGridHead(): void {
+    this.cols = this.asCols ? topFields(this.msgs) : [];
+    clear(this.gheadEl);
+    this.gheadEl.style.gridTemplateColumns = this.gridTemplate();
+    this.gheadEl.append(h("span", null, "part."), h("span", null, "offset"), h("span", null, "timestamp"), h("span", null, "key"));
+    if (this.columnsOn) for (const c of this.cols) this.gheadEl.append(h("span", { class: "sr-colh mono", title: c }, c));
+    else this.gheadEl.append(h("span", null, "value"), h("span", { style: "text-align:right" }, "hdrs"));
+  }
+
+  private renderBanner(): void {
+    clear(this.bannerEl);
+    const show = !!this.registryError && this.show === "decoded" && !!registryOf(this.connId);
+    this.bannerEl.classList.toggle("show", show);
+    if (!show) return;
+    this.bannerEl.append(
+      h("b", { "aria-hidden": "true" }, "!"),
+      h("span", { class: "t" }, `Schema registry unreachable (${this.registryError}). Messages with uncached schema ids are shown raw.`),
+      h("button", { class: "kf-pill-btn", type: "button", onclick: () => void this.reload() }, "Retry"),
+      h("button", { class: "kf-pill-btn", type: "button", onclick: () => window.dispatchEvent(new CustomEvent("dt-edit-connection", { detail: this.connId })) }, "Edit connection…"),
+    );
   }
 
   // ---------------------------------------------------------------- grid
 
   private renderAll(): void {
+    this.renderHead();
+    this.renderGridHead();
+    this.renderBanner();
     this.renderStatus();
     this.renderBody();
     this.renderDetail();
@@ -668,8 +759,8 @@ export class TopicPane implements TabPane {
     const exp = this.fresh.get(k);
     const isFresh = exp !== undefined && exp > Date.now();
     const sel = this.selKey === k;
-    const keyText = m.key === null ? "∅" : m.key;
-    return h(
+    const keyText = m.key === null ? "∅" : this.show === "decoded" && m.keyDecoded?.json !== undefined ? previewValue(JSON.stringify(m.keyDecoded.json)) : m.key;
+    const row = h(
       "div",
       {
         class: "kf-grow kf-row" + (sel ? " sel" : "") + (isFresh ? " fresh" : ""),
@@ -682,9 +773,23 @@ export class TopicPane implements TabPane {
       h("span", { class: "mono" }, fmtInt(m.offset)),
       h("span", { class: "dim" }, fmtTs(m.timestampMs)),
       h("span", { class: "mono ell" + (m.key === null ? " nul" : "") }, keyText),
-      h("span", { class: "mono ell val" + (m.value === null ? " nul" : "") }, m.value === null ? "∅ tombstone" : previewValue(m.value)),
-      h("span", { class: "hdrs" }, m.headers.length ? String(m.headers.length) : ""),
     );
+    const template = this.gridTemplate();
+    if (template) row.style.gridTemplateColumns = template;
+    const shown = registryOf(this.connId) ? shownValue(m, this.show) : null;
+    if (this.columnsOn && shown?.state === "ok") {
+      for (const c of this.cols) {
+        const cell = fieldCell(m, c);
+        row.append(h("span", { class: "mono ell sr-fcell" + (cell.nul ? " nul" : "") + (cell.num ? " num" : "") }, cell.text));
+      }
+      return row;
+    }
+    const valText = m.value === null ? "∅ tombstone" : shown ? previewValue(shown.text) : previewValue(m.value);
+    const cell = h("span", { class: "mono ell val sr-vcell" + (m.value === null ? " nul" : "") + (shown && shown.state !== "ok" && shown.state !== "plain" ? " dim" : "") }, shown?.badge ? badgeEl(shown.badge) : null, h("span", { class: "sr-vtext" }, valText));
+    if (this.columnsOn) cell.style.gridColumn = "5 / -1";
+    row.append(cell);
+    if (!this.columnsOn) row.append(h("span", { class: "hdrs" }, m.headers.length ? String(m.headers.length) : ""));
+    return row;
   }
 
   private select(k: string | null): void {
@@ -741,7 +846,7 @@ export class TopicPane implements TabPane {
       h("span", { class: "mono dim sm" }, `p${m.partition} · #${fmtInt(m.offset)}`),
       h("div", { class: "spacer" }),
       btn("Copy", () => void copyText(m.value ?? "").then(() => toast("Value copied", "ok")), m.value === null, "Copy the value"),
-      this.readOnly ? null : btn("Resend…", () => this.produce({ key: m.key, headers: m.headers, value: isJson ? JSON.stringify(parsed, null, 2) : m.value }), false, "Open the produce dialog with this message"),
+      this.readOnly ? null : btn("Resend…", () => this.produce(this.resendPrefill(m, isJson ? JSON.stringify(parsed, null, 2) : m.value)), false, "Open the produce dialog with this message"),
     );
     const props = h(
       "div",
@@ -753,6 +858,32 @@ export class TopicPane implements TabPane {
       h("span", { class: "k" }, "Size"),
       h("span", null, `key ${fmtInt(m.keySize)} B · value ${bytesText(m.valueSize)}`),
     );
+    // v0.24: schema registry — which schema, the wire format, why a value stayed raw, Decoded / Hex.
+    const reg = registryOf(this.connId) !== null;
+    const d = reg ? m.decoded : undefined;
+    const regBits: HTMLElement[] = [];
+    if (reg && m.value !== null) {
+      const bytes = rawBytes(m.value);
+      if (d) {
+        const known = d.error !== "unknownId" && !!d.subject;
+        const subject = d.subject;
+        props.append(
+          h("span", { class: "k" }, "Schema"),
+          h(
+            "span",
+            { class: "sr-schema-cell" },
+            h("span", { class: "mono ell" + (d.error === "unknownId" ? " sr-warn" : "") }, d.error === "unknownId" ? `id ${d.schemaId} · not in registry` : schemaLabel(d)),
+            known && subject ? h("button", { class: "sr-open", type: "button", onclick: () => openSubject(this.connId, subject) }, "Open ›") : null,
+          ),
+        );
+        regBits.push(wireStrip(wireParts(d, bytes)));
+        const why = decodeReason(d, m.valueSize);
+        if (why) regBits.push(noteEl(why.text, why.tone));
+      } else {
+        props.append(h("span", { class: "k" }, "Schema"), h("span", { class: "dim" }, "none · no magic byte"));
+        regBits.push(noteEl(plainReason(m.value), "muted"));
+      }
+    }
     const hdrs = h(
       "div",
       { class: "kf-d-hdrs" },
@@ -784,8 +915,19 @@ export class TopicPane implements TabPane {
         ),
       );
     const pre = h("pre", { class: "kf-pre mono", tabindex: "0", "aria-label": "Value" });
+    let regHead: string | null = null;
+    const decodedOk = !!d && d.json !== undefined && !d.error;
     if (m.value === null) pre.append(h("span", { class: "dim" }, "null — a tombstone (no value)"));
-    else if (binary) {
+    else if (d) {
+      const showDecoded = decodedOk && this.dview === "decoded" && this.show === "decoded";
+      if (decodedOk && this.show === "decoded") toggle = miniSeg<"decoded" | "hex">("Value view", [["decoded", "Decoded"], ["hex", "Hex"]], this.dview, (v) => ((this.dview = v), this.renderDetail()), "kf-mini-seg");
+      regHead = showDecoded ? `Value · ${formatLabel(d.format)} → JSON` : "Value · bytes";
+      if (showDecoded) {
+        const text = JSON.stringify(d.json, null, 2);
+        if (text.length <= 250_000) pre.appendChild(tintJson(text));
+        else pre.textContent = text.slice(0, 250_000);
+      } else pre.textContent = hexDumpBytes(rawBytes(m.value));
+    } else if (binary) {
       toggle = mkToggle("Hex", "Text", this.hex, (v) => (this.hex = v));
       pre.textContent = this.hex ? hexDump(raw) : raw.slice(0, 20_000);
     } else if (isJson) {
@@ -799,11 +941,20 @@ export class TopicPane implements TabPane {
     const valHead = h(
       "div",
       { class: "kf-d-sec flex" },
-      `Value · ${kind}`,
+      regHead ?? `Value · ${kind}`,
       m.valueTruncated ? h("span", { class: "kf-trunc", title: "The broker value was cut off for display" }, "truncated") : null,
       h("div", { class: "spacer" }),
       toggle,
     );
-    this.detailEl.append(head, props, h("div", { class: "kf-d-sec" }, "Headers"), hdrs, valHead, h("div", { class: "kf-prewrap" }, pre));
+    this.detailEl.append(head, props, ...regBits, h("div", { class: "kf-d-sec" }, "Headers"), hdrs, valHead, h("div", { class: "kf-prewrap" }, pre));
+  }
+
+  /** Resend…: decoded registry values are resent as JSON with "Use schema" on the same subject and version. */
+  private resendPrefill(m: KafkaMessage, plainValue: string | null): ProducePrefill {
+    const d = m.decoded;
+    if (d && d.json !== undefined && !d.error && d.subject) {
+      return { key: m.key, headers: m.headers, value: JSON.stringify(d.json, null, 2), schema: { subject: d.subject, version: d.version ?? null } };
+    }
+    return { key: m.key, headers: m.headers, value: plainValue };
   }
 }

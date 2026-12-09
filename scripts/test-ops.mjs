@@ -652,6 +652,12 @@ test("Kafka command / action classification", () => {
   const d = k("DELETE TOPIC orders.v1");
   assert.deepEqual([d.write, d.destructive, d.target, d.kind], [true, true, "orders.v1", "delete topic"]);
   assert.equal(W.kafkaActionText({ kind: "produce", topic: "orders", partition: null, key: "k 1", value: "{}", headers: 2 }), 'produce orders key="k 1" (+2 headers) value={}');
+  // v0.24: a value encoded with a registry schema shows as <format, id, size>, not as text.
+  assert.equal(
+    W.kafkaActionText({ kind: "produce", topic: "payment-confirmed", partition: null, key: "pay_92a0", value: "{}", headers: 0, schema: { label: "payment-confirmed-value v7 · id 1043", format: "Avro", id: 1043, bytes: 64 } }),
+    "produce payment-confirmed key=pay_92a0 value=<Avro, schema id 1043, 64 B>",
+  );
+  assert.equal(W.kafkaActionText({ kind: "produce", topic: "t", partition: 2, key: null, value: null, headers: 1, schema: null }), "produce t partition=2 (+1 header)");
   assert.equal(W.kafkaActionText({ kind: "delete topic", topic: "orders" }), "delete topic orders");
   assert.equal(W.kafkaActionText({ kind: "create topic", topic: "t", partitions: 3, replication: 2 }), "create topic t partitions=3 replication=2");
   assert.equal(W.kafkaActionText({ kind: "reset offsets", group: "g", topic: "t", to: "offset", value: 42, partitions: 3 }), "reset offsets of group g on t to offset 42");

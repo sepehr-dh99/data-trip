@@ -4,7 +4,7 @@ use super::*;
 fn listing_sql() {
     assert_eq!(
         list_sql(false, false),
-        "SELECT id, connection_id, \"sql\", executed_at, elapsed_ms, \"rows\", ok, error FROM history WHERE 1 = 1 ORDER BY id DESC LIMIT ?"
+        "SELECT id, connection_id, \"sql\", executed_at, elapsed_ms, \"rows\", ok, error, fingerprint FROM history WHERE 1 = 1 ORDER BY id DESC LIMIT ?"
     );
     assert!(list_sql(true, false)
         .ends_with("WHERE 1 = 1 AND connection_id = ? ORDER BY id DESC LIMIT ?"));
@@ -59,4 +59,50 @@ fn statements_bind_every_value() {
     assert!(CREATE_TIME_INDEX.contains("(executed_at)"));
     assert_eq!(CLEAR_ALL, "DELETE FROM history");
     assert_eq!(COUNT_ALL, "SELECT COUNT(*) AS n FROM history");
+}
+
+#[test]
+fn fingerprint_statements() {
+    assert_eq!(FINGERPRINT_VERSION, 1);
+    assert_eq!(
+        set_user_version(FINGERPRINT_VERSION),
+        "PRAGMA user_version = 1"
+    );
+    assert_eq!(USER_VERSION, "PRAGMA user_version");
+    assert!(HAS_FINGERPRINT.contains("pragma_table_info('history')"));
+    assert_eq!(
+        ADD_FINGERPRINT,
+        "ALTER TABLE history ADD COLUMN fingerprint TEXT NULL"
+    );
+    assert!(CREATE_FINGERPRINT_INDEX.contains("(connection_id, fingerprint, id)"));
+    assert!(CLEAR_FINGERPRINTS.starts_with("UPDATE history SET fingerprint = NULL"));
+    assert_eq!(MISSING_FINGERPRINTS.matches('?').count(), 1);
+    assert_eq!(SET_FINGERPRINT.matches('?').count(), 2);
+    assert_eq!(INSERT_WITH_FINGERPRINT.matches('?').count(), 8);
+    for q in [
+        MISSING_FINGERPRINTS,
+        SET_FINGERPRINT,
+        INSERT_WITH_FINGERPRINT,
+    ] {
+        assert!(!q.contains('\''), "{}", q);
+    }
+    assert_eq!(
+        runs_sql(false),
+        "SELECT id, connection_id, \"sql\", executed_at, elapsed_ms, \"rows\", ok, error, fingerprint FROM history WHERE fingerprint = ? ORDER BY id DESC LIMIT ?"
+    );
+    assert!(runs_sql(true)
+        .ends_with("WHERE fingerprint = ? AND connection_id = ? ORDER BY id DESC LIMIT ?"));
+    assert!(slow_sql(false, false)
+        .ends_with("FROM history WHERE elapsed_ms >= ? ORDER BY id DESC LIMIT ?"));
+    assert!(slow_sql(true, true).ends_with(
+        "WHERE elapsed_ms >= ? AND connection_id = ? AND \"sql\" LIKE ? ESCAPE '\\' ORDER BY id DESC LIMIT ?"
+    ));
+    for (c, s, n) in [
+        (false, false, 2),
+        (true, false, 3),
+        (false, true, 3),
+        (true, true, 4),
+    ] {
+        assert_eq!(slow_sql(c, s).matches('?').count(), n);
+    }
 }

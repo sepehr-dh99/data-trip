@@ -1754,3 +1754,302 @@ MySQL sets the BINARY flag on text columns with a `_bin` collation (e.g. `utf8mb
 
 ### v0.23 — SQL Server negative decimals
 tiberius' `Display` for `Numeric` prints a sign on both the integer and the fractional part (`-5.25` became `-5.-25`), so negative DECIMAL / NUMERIC values from SQL Server showed wrong in the grid and broke SQL export, Copy as and re-import. Found by the real-database export round-trip test. `db/mssql.rs` `numeric_text` now formats the unscaled value and scale itself.
+
+## v0.24 — performance insights & slow query detection (board AC)
+
+Approved design: `/home/claude/canvas/project/Performance.dc.html` (generator `gen/perf.py`).
+
+### Table statistics (shared API — the SQL editor, board AB, consumes it)
+
+| command | args | returns |
+|---|---|---|
+| table_stats | sessionId, schema: string\|null | TableStat[] |
+
+- `TableStat { schema, name, rows: number|null, totalBytes: number|null, lastAnalyze: string|null, lastAutoanalyze:
+  string|null }` (ISO 8601 UTC `2026-12-08T09:14:00Z`; null = unknown). One entry per table of the session's database
+  (`schema` limits it to one schema; MySQL: one database; SQLite: always `main`).
+- Per engine (pure, coverage-gated `crates/datatrip-core/src/table_stats_sql.rs`; I/O glue `table_stats.rs`; real-DB
+  test `tests/sql_table_stats.rs` through a **read-only** session — every query passes the read-only guard):
+  PostgreSQL `pg_class.reltuples` (null when never analyzed: `reltuples < 0`, or 0 rows in 0 pages while the heap has
+  data; partitioned parents null), `pg_total_relation_size`, `pg_stat_user_tables.last_analyze / last_autoanalyze`
+  (tables, partitioned tables, materialized views); MySQL / MariaDB `information_schema.TABLES` `TABLE_ROWS`,
+  `DATA_LENGTH + INDEX_LENGTH` (base tables), last analyze = `mysql.innodb_table_stats.last_update` when readable;
+  SQL Server rows `sys.dm_db_partition_stats` (heap / clustered index; without VIEW DATABASE STATE: `sys.partitions`),
+  size `sys.allocation_units`, last analyze = newest `STATS_DATE` (UTC); SQLite `sqlite_stat1` (first number of
+  `stat`, max per table) when ANALYZE has run, else rows null; size null.
+- Frontend: `src/ui/tableStats.ts` (wiring) + `src/ui/tableStatsCore.ts` (pure, gated, tests in
+  `scripts/test-perf.mjs`):
+
+```ts
+getTableStats(connectionId: string, database: string | null): Promise<Map<string, TableStat>>
+peekTableStats(connectionId: string, database: string | null): Map<string, TableStat> | undefined
+statKey(driver, schema, table): string            // map key
+identKey(driver, ident, quoted): string           // fold one identifier as the server resolves it
+findStat(map, driver, { schema: string|null, table }, defaultSchema: string|null): TableStat | undefined
+invalidateTableStats(connectionId?: string): void
+TABLE_STATS_TTL_MS                                // 10 min
+```
+
+  - Keys: `schema + "." + table` as the catalog spells them, **lower-cased for MySQL / MariaDB, SQL Server and
+    SQLite**; PostgreSQL keeps the catalog spelling (fold an unquoted reference with `identKey(driver, x, false)`
+    first: unquoted → lower case, quoted → as written). Two tables with the same key (MySQL names differing only in
+    case): the entry with more rows (unknown counts as more) wins, so lookups stay conservative.
+  - `database` null = the connection's default database (the explorer's main session); another name runs on the
+    explorer's session of that database (`store.ensureDb`, opened if needed). Rejects when the data source isn't
+    connected in the explorer, is Redis / Kafka, or the server refuses — treat a rejection as "unknown".
+  - Cache: one in-flight request per (connection, database); entries live `TABLE_STATS_TTL_MS`; **every schema
+    refresh of the connection** (`store.onSchema`: explorer Refresh, DDL run in a console, connect / reconnect) drops
+    them, and a refresh during a request drops that request's result. `peekTableStats` never sends anything (use it in
+    render / completion paths; call `getTableStats` once when a console connects to warm it).
+  - `findStat`: qualified reference → exactly that schema; unqualified → the default schema first (PostgreSQL search
+    path head, SQL Server default schema, MySQL database, SQLite `main`), else the only table of that name in any
+    schema; undefined when unknown / ambiguous.
+
+### History runs (slow marks, regressions, My slow queries)
+
+| command | args | returns |
+|---|---|---|
+| history_runs | connectionId: string\|null, sql, limit | HistoryEntry[] |
+| slow_history | connectionId: string\|null, search: string\|null, minElapsedMs, limit | HistoryEntry[] |
+| session_backend | sessionId | number\|null |
+
+- `HistoryEntry.fingerprint: string|null` — normalized query (`crates/datatrip-core/src/query_fingerprint.rs`, pure,
+  coverage-gated): comments / whitespace dropped, literals and parameters → `?`, words lower-cased (quoted names kept),
+  `IN (…)` folded, alike `VALUES` tuples folded, DataTrip's paging wrapper removed. Stored with every new history row;
+  opening an older `history.db` adds the column (`ADD COLUMN`, rows kept) and back-fills it (`PRAGMA user_version` =
+  fingerprint version, so a later normalization change re-fingerprints). SQL in `store_sql.rs` (gated); real-file test
+  `tests/sql_history_fingerprint.rs`.
+- `history_runs`: entries with the fingerprint of `sql` (one connection, or all when null), newest first. `slow_history`:
+  entries with `elapsedMs >= minElapsedMs` (History › Slow only, My slow queries), newest first. Both read the local
+  history only — nothing is sent to a data source. Web: limits capped at 500, `sql` ≤ 256 KiB.
+- `session_backend`: the server id of a session's connection (PostgreSQL pid, MySQL connection id, SQL Server session
+  id) for "Still running"; sends nothing; null when unknown.
+
+### Settings and per data source flags
+
+- `settings.json` `performance` (`src/ui/perfSettings.ts`, pure, gated; Settings › Performance, `perfSettingsUi.ts`):
+  `{ warn: true, warnRows: 100000|1000000|10000000 = 1000000, checkSelect: true, stillAfter: 3|5|10|30 = 5,
+  showWait: true, notify: true, slowMs: 1000|2000|5000|10000 = 2000, regression: 2|3|5 = 3, prodStrict: true }`.
+  Unknown keys dropped, bad values → defaults. `prodStrict` on a production data source: warning threshold ÷ 10
+  (100k by default), Still running after at most 3 s.
+- `ConnectionConfig.performance: PerformanceOptions | null` (model.rs, beside `production`): `{ warn = true, wait = true,
+  insights = false }`. `insights` turns on when the Performance tab of the source is first opened (the config is saved
+  with it). SQLite: no live wait, no insights (warning only).
+
+### Pre-run guard (console Run)
+
+- Pure part `src/ui/perfGuard.ts` (gated); glue `perfConsole.ts`, loaded with the first run (dynamic import). Runs
+  after the parameters popover and before the production / risky confirmations; never in a manual or typed transaction,
+  never for Redis / Kafka, cross-source statements or production writes (those get the estimate in their single
+  confirmation instead: a "Reads ~83M rows · Seq Scan …" line from the same plain EXPLAIN).
+- Candidates: one SELECT (plain reads; only with `checkSelect`), UPDATE, DELETE. The tables after FROM / JOIN / UPDATE /
+  USING are looked up in the cached table statistics (`peekTableStats`, else `getTableStats` raced against 1 s): all
+  known and together under the threshold → the statement runs with **zero extra round-trips**. Otherwise one plain
+  EXPLAIN (never ANALYZE; SQL Server `SHOWPLAN_XML`, SQLite `EXPLAIN QUERY PLAN`) on the console's session with a 1.5 s
+  timeout; a timeout / error lets the run go ahead. The plan's scanned rows above the threshold → the warning chip under
+  the statement: "Scans ~83M rows · Seq Scan on payments …" with **Run anyway ↵**, **Explain** (plan view; nothing
+  runs), **Add LIMIT 500** (plain SELECT only; writes `LIMIT 500` / SQL Server `TOP (500)` into the editor and checks the
+  new plan again) and **✕ / Esc** (nothing runs; ⌥-click: never warn for this exact statement again this session).
+  The user's SQL is never changed without the Add LIMIT click; the guard never blocks without a visible choice.
+
+### While running / after
+
+- "Still running" (`stillRunning`) after `stillAfter` seconds: elapsed time, Explain plan (a second session — the
+  explorer's — never the running statement's: PostgreSQL plain EXPLAIN, MySQL `EXPLAIN FOR CONNECTION`, SQL Server the
+  running request's plan), Cancel; with `showWait` and the source's `wait` flag, every 2 s the live wait from the second
+  session (`liveWaitSql`: `pg_stat_activity` + `pg_blocking_pids`, PROCESSLIST + `sys.innodb_lock_waits`,
+  `sys.dm_exec_requests`) and, for a lock, the blocking session with "Open Sessions & locks".
+- Runs over 30 s that end in a tab that isn't shown (or while DataTrip is in the background) → toast / system
+  notification (`notify`).
+- After a run ≥ `slowMs`: a "slow" chip on its result tab (`slow · 3.4×` when it is a regression); History marks slow
+  entries, has **Slow only**, and expands an entry into its runs chart (median line, ≤ 12 newest runs), the note,
+  Explain, Open in console and All runs. Regression = this run ≥ `regression` × the median of **at least 3** earlier
+  successful runs of the same fingerprint (`perfHistory.ts`, pure, gated; failed runs are never a baseline).
+
+### Performance tab (insights)
+
+- `TabPane.kind = "performance"`, one per data source, `src/ui/perfPane.ts` loaded on first open (dynamic import), not
+  restored on launch. Opened from the explorer's data source menu › Performance insights, ⌘K "Performance insights of
+  <source>" / "My slow queries" (section `mine`), the app menu (and macOS native menu) Performance insights, and the
+  remappable keymap action `performance` (no default binding).
+- Its own read-only session; every statement is one read of statistics views / catalogs from `src/ui/perfSql.ts`
+  (pure, gated; every statement runs on PostgreSQL 13 / 16, MySQL 8.4, MariaDB 11 and SQL Server 2022 in
+  `ts-perf.jsonl`, both the Ready and Not set up paths through `when` probes). Sections: Top queries
+  (`pg_stat_statements` since reset; `events_statements_summary_by_digest` since start; Query Store last hour / 24 h /
+  7 days, else the plan cache; "Last hour" on PostgreSQL / MySQL = the difference of DataTrip's own readings, one every
+  5 minutes while the tab is open), Indexes (unused since reset / start, duplicate or prefix-covered; primary keys,
+  unique indexes and constraint indexes never listed), Tables & vacuum / Tables (dead rows, autovacuum, DATA_FREE,
+  SQL Server fragmentation on request), Transactions (open > 5 min, blocking, holds back vacuum), Cache & I/O, and My
+  slow queries (local history grouped by fingerprint: runs, median, worst, last, trend — works for every engine,
+  SQLite included).
+- States per section: Loading, Ready, Not set up (setup SQL with "Open setup SQL in console", Check again), No
+  permission (the GRANT to ask for, Copy GRANT), Error. Actions (Drop…, VACUUM…, OPTIMIZE…, REORGANIZE…, setup, Query
+  Store on) only open their SQL in a new console; running it there goes through the production confirmation.
+
+## v0.24 — ERD schema diagram (board Z)
+
+A read-only diagram tab (`TabPane.kind = "diagram"`, `src/ui/erdPane.ts`, loaded on first use through
+`src/ui/erdOpen.ts`; styles `src/styles/erd.css`). Not restored on launch and not in "Reopen closed tab" (its layout is
+saved on its own).
+
+### Command
+
+| command | args | returns |
+|---|---|---|
+| schema_relations | sessionId, parts: ("foreignKeys" \| "indexes")[] \| null | Relations |
+| write_binary_file (desktop only) | path, hex: string | null |
+
+```ts
+Relations { foreignKeys: RelationFk[] | null, indexes: RelationIndex[] | null, errors: { part, message }[] }
+RelationFk { schema, table, name, columns: string[], refSchema, refTable, refColumns: string[], onDelete, onUpdate }
+RelationIndex { schema, table, name, columns: string[], unique: boolean, primary: boolean }
+```
+
+- Rust: `crates/datatrip-core/src/relations.rs` (I/O glue + row grouping, unit tests `relations_tests.rs`); SQL in the
+  coverage-gated `db/catalog.rs` (`pg_relation_fks`, `mysql_relation_fks(has_db)`, `mssql_relation_fks`,
+  `SQLITE_RELATION_FKS`, rule normalisation `fk_rule`); indexes reuse the introspection index queries. Each statement
+  runs through `Session::execute` (read-only guard applies, no history). Desktop adapter `src-tauri/src/erd.rs`; web
+  `src-web/src/operations.rs` (per-user session, ≤ 8 parts).
+- Scope: PostgreSQL / SQL Server every non-system schema of the session's database; MySQL / MariaDB the current
+  database (`DATABASE()`; every non-system one without); SQLite `main`. One FK row per column pair in key order.
+- `onDelete` / `onUpdate`: `NO ACTION` | `RESTRICT` | `CASCADE` | `SET NULL` | `SET DEFAULT` (PostgreSQL codes, SQL
+  Server `SET_NULL` style and MySQL words normalised; MariaDB reports an unspecified rule as `RESTRICT`, MySQL as
+  `NO ACTION`). SQLite: constraint name `<table>_fk_<id>` (as the explorer shows it); `refColumns` empty when the key
+  references the parent's primary key implicitly (the UI uses the parent's key).
+- A part that fails (timeout, permission) is in `errors` with its message — the other part still comes back; the call
+  itself only fails for an unknown session or a Redis / Kafka source. More than 500 000 catalog rows for a part = that
+  part fails (never cut silently).
+- Meant for reuse (schema compare): `RelationFk` / `RelationIndex` plus `introspect` (columns, types, nullability,
+  primary keys) describe a schema's tables and constraints; `buildModel` (`src/ui/erdModel.ts`) turns them into
+  tables with markers and relations with cardinality / index coverage.
+- `write_binary_file`: hex text → bytes, written atomically (temp file + rename) to a path from the save dialog, ≤ 256 MiB.
+  Desktop only (`scripts/check-operation-parity.mjs`); the browser build downloads the PNG itself.
+
+### Opening
+
+- Explorer: database row › **Show diagram** (scope database), schema row › Show diagram (scope schema), table ›
+  **Show diagram from here** (start from that table). ⌘/Ctrl-click tables (one database; another database starts a
+  new selection; the first ⌘-click keeps the selected table) — the selection's menu: Open data (n tabs), Show diagram,
+  Show diagram with related (+ one FK hop), Copy names, Clear selection. Nothing else in the explorer changed.
+- ⌥⌘U / Ctrl+Alt+U (`showDiagram`, menu File › Show diagram, native macOS menu too): the explorer's selected
+  table (start from it) / schema / database, else the active tab's database.
+- ⌘K: "Show diagram" per loaded database (the current one first, with the shortcut), "Show diagram from table…"
+  (a table picker), group "Recent diagrams" (saved layouts).
+- `DiagramRequest { connId, database (real name), scope: database | schema | tables (+related) | focus }`; one tab per
+  (connection, database, scope) — opening it again focuses it.
+
+### Behaviour
+
+- Data: columns / types / nullability / primary keys from the explorer's introspection (`store.schemasFor`), then
+  `schema_relations` for indexes, then foreign keys (loading card with steps, Cancel → `cancel` on that session).
+  Explorer refreshes re-read the relations and keep the layout. Base tables only (no views).
+- Markers: PK; FK (column of any FK); UQ (the only column of a unique, non-primary index); IX (leads another index);
+  `?` nullable. Types shortened (`timestamp with time zone` → `timestamptz`, `character varying(n)` → `varchar(n)`,
+  MySQL display widths dropped…).
+- Relations: unique FK (columns = a unique index / the primary key) → one-to-one; a nullable FK column → optional
+  parent end; self-references loop; multi-column keys one bracketed line. Index check: some index (or the primary key)
+  whose leading columns are the FK columns; none → ⚠ in the tooltip and "⚠ n without index" in the tab's controls
+  (click highlights them). Relations are never inferred from column names.
+- No foreign keys → info banner and a grid; a failed part → warning banner with Retry (that part only).
+- Large scopes: more than 80 tables and no start table → nothing drawn, a picker (most connected tables) and
+  "Draw all n (keys only)"; the table list (☰ Tables) shows every table by schema with a checkbox, hop distance and
+  ⌖ (start from); Related 0 / 1 / 2 / 3 / All hops in both directions across schemas; "+n" on a card adds its hidden
+  neighbours. More than 40 cards → columns Keys unless the user picked a mode.
+- Layout (`src/ui/erdLayout.ts`): components laid out separately (layers by longest path, parents left, cycles broken,
+  barycenter ordering, tall layers wrapped, isotonic alignment), isolated tables in a grid; Group lays out each schema
+  on its own. Cards that were dragged keep their place; new tables are placed beside them.
+- Saved (`src/ui/erdStore.ts`, local preferences `dt.erd.layout.<[conn, db, scope]>`, recent list `dt.erd.recent`)
+  after a drag, zoom / pan, collapse or a toggle: positions, collapsed cards, zoom, pan, columns mode (when chosen),
+  color, group. Reset to auto layout forgets the positions; "Use on <data source>…" copies the layout to the same
+  database name (else the default database) and scope of another SQL data source.
+- Card actions: double-click → open data (console with `SELECT * …`, run); menu: Open data, Show DDL (⌥⌘D also works
+  on the selected card), Edit table… (designer), Copy name, Select related tables, Show only this and related,
+  Collapse / Expand, Hide from diagram.
+- Copy JOIN (`src/ui/erdSql.ts`, coverage-gated, run on every engine by `ts-erd.jsonl` fixtures):
+  `JOIN <parent> [AS parent] ON <parent>.<col> = <child>.<col> [AND …]`; parent schema-qualified when it is in
+  another schema than the child; alias `parent` (`parent_row` when the child is called `parent`) for equal names;
+  identifiers quoted only when needed.
+- Export (`erdExport.ts`, `erdSvg.ts`, golden tests `scripts/test-erd.mjs`): PNG 1× / 2× (≤ 16 000 px per side,
+  transparent optional; Copy image → clipboard), SVG (system fonts, nothing embedded), Mermaid (types without commas,
+  non-default schemas prefixed `schema_table`, names reduced to `[A-Za-z0-9_]` and made unique), DBML (quoted names,
+  composite keys as index blocks, rules as ref settings), PlantUML (a package per schema, `*` = NOT NULL).
+
+## v0.24 — Kafka schema registry (board AD)
+
+Approved design: `/home/claude/canvas/project/SchemaRegistry.dc.html`. Read-only registry: DataTrip only sends GET
+requests (never registers schemas, changes compatibility or deletes); Produce encodes with an existing schema.
+
+### Model
+- `KafkaConfig.schemaRegistry: SchemaRegistryConfig | null` (all fields `#[serde(default)]`, old configs load
+  unchanged): `{ enabled, api: "confluent"|"apicurio", url, auth: "none"|"basic"|"bearer", username, sameAsSasl,
+  trustBrokerCa }`. Apicurio is used through its Confluent-compatible API (`…/apis/ccompat/v7`).
+- Secret (basic password or bearer token): `set_registry_secret(connectionId, secret)` ("" clears) → keychain user
+  `<id>:registry` (desktop) / `registry_secret` of the encrypted hosted record, which is dropped when the registry
+  URL, API, auth kind or user changes. `sameAsSasl` uses the Kafka SASL user / password (Vault included); hosted, a
+  registry change then counts as a destination change for the stored SASL password. Deleted with the connection.
+- `KafkaMessage.decoded` / `keyDecoded: KafkaDecoded` (only registry-framed values when a registry is on; `value` /
+  `key` keep the text / hex form for "Raw bytes"): `{ wire: "confluent"|"apicurio"|"header", schemaId, prefixLen,
+  idHeader?, format?: "avro"|"protobuf"|"json", subject?, version?, messageType?, json? | error?:
+  "unknownId"|"registryDown"|"auth"|"decode"|"schema", detail? }`. `KafkaConsumeResult.registryError?` = why the
+  registry counted as offline during that read. `KafkaProduceRequest.valueSchema?: { subject, version|null }`;
+  `KafkaProduceResult.schemaId?`.
+
+### Commands
+| command | args | returns |
+|---|---|---|
+| kafka_registry_test | config, password\|null, registrySecret\|null | RegistryCheck `{ ok, kind, message, product, subjects, compatibility }` |
+| kafka_registry_subjects | sessionId | `{ subjects: {name, format, latestVersion, latestId}[], compatibility }` |
+| kafka_registry_subject | sessionId, subject | `{ subject, versions: {version, id}[] (newest first, ids for the newest 50), compatibility, compatibilitySource: "subject"\|"global"\|"unknown", latest: RegistrySchemaText, truncated }` |
+| kafka_registry_schema | sessionId, subject, version\|null | `{ subject, version, id, format, schema, references }` |
+| kafka_registry_check | sessionId, subject, version\|null, value\|null | `{ subject, version, schemaId, format, typeName, template, issues: {pointer, message, line}[], notes, encodedBytes, prefixHex }` |
+| set_registry_secret | connectionId, secret | null |
+
+`kind` of a failed test / registry call: `auth` (401/403), `timeout` (connect 5 s / request 10 s), `unreachable`,
+`notRegistry` (HTML or a 404 without a registry error body: "For Apicurio use …/apis/ccompat/v7"), `notFound`,
+`server`, `config`. Hosted: registered in `src-web/src/operations.rs` (session operations through the user's own
+session registry; test validated like `test_connection`, audited with the registry host only); the registry URL goes
+through the workspace egress policy (IP-literal check, policy DNS resolver, no redirects, no proxy) and the brokers'
+CA file reference is resolved like the Kafka CA.
+
+### Decoding (`crates/datatrip-core/src/kafka_registry.rs`, `sr_*.rs`)
+- On the raw bytes, before the text / hex conversion: `apicurio.<value|key>.globalId` / `.contentId` header → header
+  framing; else byte 0 = 0x00 and ≥ 5 bytes → Confluent (4-byte id); when bytes 1–4 are all zero and ≥ 9 bytes →
+  Apicurio 8-byte global id. Anything else is shown as before.
+- Ids are fetched with `GET /schemas/ids/{id}` (+ `/schemas/ids/{id}/versions` for subject / version), references
+  with `/subjects/{s}/versions/{v}` (depth ≤ 8, ≤ 64), compiled and cached per session (unknown ids too). After one
+  network failure the rest of that read does not call the registry again (values stay raw, "registry offline").
+- Avro (`sr_avro.rs`): natural JSON — no union wrappers (accepted when encoding), decimals as strings with the
+  declared scale, date / time / timestamp(-millis|micros|nanos) / local-timestamp as ISO text, uuid, duration,
+  bytes / fixed base64, maps as objects; block-encoded arrays / maps incl. negative counts with sizes.
+- Protobuf (`sr_proto.rs`): proto3 + basic proto2 parser (package, imports — registry references and embedded
+  google/protobuf well-known types —, nested types, maps, oneof, packed / unpacked); proto3 JSON mapping (JSON names,
+  64-bit integers as strings, bytes base64, enums by name, WKT JSON forms; absent proto3 scalars shown with their
+  default). Confluent message indexes after the id (a single 0 = first message); Apicurio `Ref` name prefix.
+  Produce encodes the file's first message. Not supported: groups, extensions.
+- JSON Schema (`sr_jsonschema.rs`): body = UTF-8 JSON; Produce validates type, enum, const, properties, required,
+  additionalProperties, items / prefixItems, item / property counts, uniqueItems, ranges (incl. draft-4 booleans),
+  multipleOf, lengths, simple `pattern`s (bounded backtracking matcher), allOf / anyOf / oneOf / not, local $ref.
+  Other keywords (format, patternProperties, if / then / else, …) are returned as notes ("… is not checked here").
+- Value / key filters also match the decoded JSON text. The console's `consume` shows decoded values;
+  `produce <t> schema=<subject>[@<version>] value=<json>` encodes like Produce › Use schema.
+- All decoders are pure, never panic on malformed input (property tests: decode(encode(x)) == x; random / mutated
+  bytes); malformed data returns a decode error shown in the detail panel ("stopped at byte N").
+
+### UI
+- Connection dialog › **Schema Registry** (`registryConn.ts`, vault-adv style): switch, API, URL, auth, "Same as
+  Kafka SASL", "Trust the brokers' CA" (shown when a Kafka CA file is set), **Test registry**.
+- Explorer › Kafka › **Schemas** (between Topics and Consumer groups): subjects with AV / PB / JS chip and latest
+  version; states not set up / loading / unreachable · Retry / no subjects. ⌘K / Console menu › Kafka schema registry.
+- Subject tab (`subjectPane.ts`, lazy; kind "subject", not restored on launch): versions with ids, compatibility with
+  its source, highlighted schema, line diff with the previous version, Used by (TopicNameStrategy) / References,
+  Copy schema, Open topic; loading / unreachable / not set up states.
+- Topic tab: subject chips, Show Decoded | Raw bytes, Fields as columns, badges (`Avro · v7`, `raw · id 2210?`,
+  `raw · registry offline`, `raw · decode error`), "N of M decoded", offline banner (Retry / Edit connection…),
+  detail panel with Schema row (Open ›), wire-format strip, reason note, Decoded | Hex. Resend… of a decoded message
+  opens Produce in "Use schema" on its subject and version.
+- Produce: Plain | Use schema (`produceSchema.ts`, lazy): subject + version, format / id chip, Insert template, live
+  check (debounced `kafka_registry_check`, problem lines marked in the editor and listed), Send refuses until valid,
+  encoding note. Production confirmation adds a **Schema** row; its command text shows
+  `value=<Avro, schema id 1043, 64 B>`.
+- Tests: Rust unit tests in `sr_*_tests.rs` and `kafka_registry_tests.rs` (fake transport + an in-process HTTP stub on
+  127.0.0.1); `scripts/test-registry.mjs` for `registryView.ts`.

@@ -13,6 +13,9 @@ import type { OpenConsoleOpts } from "./explorer";
 import { HistoryPanel } from "./history";
 import { GroupPane } from "./kafkaGroup";
 import { SessionsPane } from "./sessionsPane";
+import type { PerfPane } from "./perfPane";
+import type { Section as PerfSection } from "./perfSql";
+import { sourceFlags } from "./perfSettings";
 import { prodOptions } from "./prodSafety";
 import { TopicPane } from "./kafkaTopic";
 import { KeyPane } from "./keyView";
@@ -47,6 +50,7 @@ import { maybeStartTour, startTour } from "./tour";
 import { checkForUpdates, initUpdates, setBeforeRestart } from "./updates";
 import { initDataTools } from "./dataTools";
 import { importData, openDesigner, showDdl } from "./dataActions";
+import { diagramPaletteItems, openDiagramFromContext } from "./erdOpen";
 import type { Workspace, WsSessions, WsTab } from "./workspace";
 import { DdlPane } from "./ddlPane";
 import { visibleGrid } from "./grid";
@@ -147,6 +151,7 @@ export class App {
       newCrossSource: (ids) => void this.newCrossSource(ids),
       runSqlFile: (id) => void runSqlFileFlow({ connId: id }),
       openSessions: (id) => void this.openSessions(id),
+      openPerformance: (id) => void this.openPerformance(id),
       openHelp: () => openHelp(),
     });
     this.navigator = new Navigator({
@@ -171,6 +176,13 @@ export class App {
       },
       close: () => {
         if (this.history.isOpen()) this.toggleHistory();
+      },
+      // v0.24: Explain from a history entry's runs comparison
+      explain: (sql) => {
+        const c = this.activeConsole();
+        if (!c) return toast("Open a console first", "info");
+        c.insertStatement(sql);
+        void c.explain();
       },
     });
     this.btnAdd = h("button", { class: "cap-icon cap-add", type: "button", title: `New console (${shortcutLabel("newConsole")})`, "aria-label": "New console", onclick: () => void this.newConsole() }, icon("plus", 15));
@@ -225,7 +237,7 @@ export class App {
       },
       tabs: () => this.tabs,
       activate: (pane) => this.activate(pane),
-      openConsole: (connId, o) => void this.openConsole(connId, { sql: o.sql, database: o.database, schema: o.schema, title: o.title }),
+      openConsole: (connId, o) => void this.openConsole(connId, { sql: o.sql, database: o.database, schema: o.schema, title: o.title, run: o.run, table: o.table }),
       ensureConnected: (id) => this.ensureConn(id),
       selectedTarget: () => this.explorer.selectedTarget(),
       activeContext: () => {
@@ -249,6 +261,12 @@ export class App {
       },
     });
     window.addEventListener("paste", (e) => this.onPaste(e));
+    // v0.24: "Edit connection…" from a Kafka topic tab's schema-registry banner / subject tab.
+    window.addEventListener("dt-edit-connection", (e) => this.editConnection(String((e as CustomEvent).detail)));
+    window.addEventListener("dt-open-topic", (e) => {
+      const d = (e as CustomEvent<{ connId: string; topic: string }>).detail;
+      void this.openTopic(d.connId, d.topic);
+    });
     // In-app updates: the open tabs are saved right before an update restarts the app.
     if (isDesktop()) {
       // v0.21: an update restart asks about unsaved SQL files first, like quitting
@@ -418,7 +436,7 @@ export class App {
       else if (t instanceof DdlPane) tabs.push({ kind: "ddl", key, name, connId: t.connId, title: t.title, database: t.target.database, ddl: t.snapshot() });
     }
     // Every open tab but table designers (v0.17: not restored) has an entry, so indexes match.
-    const savedTabs = this.tabs.filter((t) => t.kind !== "design");
+    const savedTabs = this.tabs.filter((t) => t.kind !== "design" && t.kind !== "diagram" && t.kind !== "performance" && t.kind !== "subject");
     const active = this.active && tabs.length === savedTabs.length ? savedTabs.indexOf(this.active) : -1;
     return { version: 1, tabs, active };
   }
@@ -668,6 +686,14 @@ export class App {
       }
     },
     onSchemaChanged: (id) => void store.refresh(id).catch(() => undefined),
+    openSessions: (id) => void this.openSessions(id),
+    showHistoryEntry: (entryId) => {
+      if (!this.history.isOpen()) this.toggleHistory();
+      this.history.reveal(entryId);
+    },
+    focusConsole: (c) => {
+      if (this.tabs.includes(c)) this.activate(c);
+    },
     onDatabase: () => {
       this.renderTabs();
       this.syncHistoryConn();
@@ -812,6 +838,49 @@ export class App {
     this.activate(pane);
   }
 
+  /**
+   * v0.24: opens (or focuses) the Performance tab of a data source (its own session; the module loads on first use).
+   * Opening it turns insights on for the data source (Settings › Performance shows the flag).
+   */
+  private async openPerformance(connId: string, section: PerfSection | null = null): Promise<void> {
+    const e = store.conns.get(connId);
+    if (!e) return;
+    if (e.config.driver === "redis" || e.config.driver === "kafka") {
+      toast("Performance insights are for SQL data sources", "info");
+      return;
+    }
+    if (e.config.driver !== "sqlite" && !(await this.ensureConn(connId))) return;
+    let pane = this.tabs.find((t): t is PerfPane => t.kind === "performance" && t.connId === connId);
+    if (!pane) {
+      let mod: typeof import("./perfPane");
+      try {
+        mod = await import("./perfPane");
+      } catch (err) {
+        toastTitled("Couldn’t open Performance insights", `Part of the app failed to load. ${errMsg(err)}`);
+        return;
+      }
+      pane = new mod.PerfPane(connId, {
+        openConsole: (id, sql) => void this.openConsole(id, { sql }),
+        openSessions: (id) => void this.openSessions(id),
+        openHistory: (entryId) => {
+          if (!this.history.isOpen()) this.toggleHistory();
+          this.history.reveal(entryId);
+        },
+      });
+      this.tabs.push(pane);
+      this.stack.appendChild(pane.el);
+      const flags = sourceFlags(e.config);
+      if (!flags.insights && e.config.driver !== "sqlite") {
+        void api
+          .saveConnection({ ...e.config, performance: { ...flags, insights: true } }, null)
+          .then(() => store.load())
+          .catch(() => undefined);
+      }
+    }
+    if (section) pane.show(section);
+    this.activate(pane);
+  }
+
   private async openGroup(connId: string, groupId: string): Promise<void> {
     if (!(await this.ensureConn(connId))) return;
     const restored = this.findRestored("group", connId, groupId);
@@ -900,7 +969,7 @@ export class App {
 
   private rememberClosed(t: TabPane): void {
     // DDL / designer tabs (v0.16) are reopened from the explorer, not by "Reopen closed tab".
-    if (t.kind === "ddl" || t.kind === "design") return;
+    if (t.kind === "ddl" || t.kind === "design" || t.kind === "diagram" || t.kind === "subject") return;
     const c = t instanceof ConsolePane ? t : null;
     this.closed.push({
       kind: t.kind,
@@ -1139,6 +1208,9 @@ export class App {
       case "showDdl":
         showDdl();
         return;
+      case "showDiagram":
+        openDiagramFromContext();
+        return;
       case "importData":
         importData();
         return;
@@ -1186,6 +1258,25 @@ export class App {
       case "sessions": {
         const cid = this.active?.connId ?? this.selectedConn;
         if (cid) void this.openSessions(cid);
+        else toast("Select a data source first", "info");
+        return;
+      }
+      case "schemaRegistry": {
+        // v0.24: the selected Kafka data source's subjects (explorer › Schemas), or its registry settings.
+        const cid = this.active?.connId ?? this.selectedConn;
+        const e = cid ? store.conns.get(cid) : undefined;
+        if (!cid || e?.config.driver !== "kafka") {
+          toast("Select a Kafka data source first", "info");
+          return;
+        }
+        if (!e.config.kafka?.schemaRegistry?.enabled) this.editConnection(cid);
+        else void this.ensureConn(cid).then((ok) => ok && this.explorer.revealSchemas(cid));
+        return;
+      }
+      case "performance":
+      case "slowQueries": {
+        const cid = this.active?.connId ?? this.selectedConn;
+        if (cid) void this.openPerformance(cid, id === "slowQueries" ? "mine" : null);
         else toast("Select a data source first", "info");
         return;
       }
@@ -1327,6 +1418,9 @@ export class App {
     act("explain", "Explain plan", "layers", k("explain"), "explain analyze query plan performance index slow", !c || c.isLineBased);
     act("toggleInlineResults", "Toggle results under statements", "table", k("toggleInlineResults"), "inline results under statements below each statement panel toggle", !c);
     act("sessions", curName ? `Sessions & locks of ${curName}` : "Sessions & locks", "server", "", "processlist activity blocking kill cancel running queries locks", !cur);
+    act("performance", curName ? `Performance insights of ${curName}` : "Performance insights…", "clock", k("performance"), "perf slow top queries pg_stat_statements performance_schema query store unused indexes vacuum cache", !cur);
+    act("schemaRegistry", "Kafka schema registry (subjects)…", "braces", "", "kafka avro protobuf json schema subjects registry confluent apicurio decode", !cur || store.conns.get(cur)?.config.driver !== "kafka");
+    act("slowQueries", "My slow queries", "clock", "", "perf slow history regression median", !cur);
     act("snippets", "Snippets…", "sliders", "", "live templates abbreviation expand settings");
     act("newConsole", "New console", "terminal", k("newConsole"));
     act("newConnection", "New connection…", "plus", "", "data source add");
@@ -1354,6 +1448,10 @@ export class App {
     act("runSqlFile", "Run SQL file on a data source…", "playAll", "", "execute script seed dump import batch");
     act("help", "Help", "search", k("help"), "documentation docs guide manual how troubleshooting");
     act("showDdl", "Show DDL of the selected object", "view", k("showDdl"), "create statement definition source script table view function");
+    {
+      const a = this.active;
+      out.push(...diagramPaletteItems(a && a.connId ? { connId: a.connId, database: a.effectiveDatabase } : cur ? { connId: cur, database: null } : null));
+    }
     act("importData", "Import data (CSV / JSON) into a table…", "download", "", "csv tsv json ndjson load upload file wizard");
     act("newTable", "New table…", "plus", "", "create table designer schema");
     act("designTable", "Edit table (table designer)…", "pencil", "", "alter table designer columns indexes foreign keys");
@@ -1376,7 +1474,7 @@ export class App {
     }
     for (const t of this.strip.ordered()) {
       const e = store.conns.get(t.connId);
-      out.push({ group: "Open tabs", label: autoName(t), icon: t.kind === "console" ? "terminal" : t.kind === "key" ? "key" : t.kind === "topic" ? "topic" : t.kind === "sessions" ? "server" : t.kind === "ddl" ? "view" : t.kind === "design" ? "table" : "group", detail: e?.config.name, run: () => this.activate(t) });
+      out.push({ group: "Open tabs", label: autoName(t), icon: t.kind === "console" ? "terminal" : t.kind === "key" ? "key" : t.kind === "topic" ? "topic" : t.kind === "sessions" ? "server" : t.kind === "ddl" ? "view" : t.kind === "design" ? "table" : t.kind === "diagram" ? "diagram" : t.kind === "subject" ? "braces" : "group", detail: e?.config.name, run: () => this.activate(t) });
     }
     // Tables: only what the explorer already loaded (nothing is fetched for the palette).
     let n = 0;
@@ -1434,6 +1532,7 @@ export class App {
           { id: "importData", label: "Import data…" },
           { id: "newTable", label: "New table…" },
           { id: "showDdl", label: "Show DDL", hint: k("showDdl") },
+          { id: "showDiagram", label: "Show diagram", hint: k("showDiagram") },
           sep,
           { id: "importDataGrip", label: "Import from DataGrip…" },
           { id: "vaultProfiles", label: "Vault profiles…" },
@@ -1484,6 +1583,8 @@ export class App {
           sep,
           { id: "reconnect", label: "Reconnect data source", hint: k("reconnect") },
           { id: "sessions", label: "Sessions & locks" },
+          { id: "performance", label: "Performance insights" },
+          { id: "schemaRegistry", label: "Kafka schema registry" },
         ],
       },
       {
@@ -1561,6 +1662,11 @@ export class App {
         e.preventDefault();
         c.toggleResultsMode();
         return;
+      case "performance":
+        // v0.24: no default binding; a user binding opens the current data source's Performance tab
+        e.preventDefault();
+        this.runCommand("performance");
+        return;
       case "runStatement":
       case "runAll":
         // The editor handles these itself while it has focus; elsewhere (grid, tab strip) they still run.
@@ -1637,6 +1743,11 @@ export class App {
         if (editable) return;
         e.preventDefault();
         showDdl();
+        return;
+      case "showDiagram":
+        if (editable) return;
+        e.preventDefault();
+        openDiagramFromContext();
         return;
     }
   }

@@ -25,7 +25,8 @@ export interface DataToolsHost {
   addTab(pane: TabPane): void;
   tabs(): TabPane[];
   activate(pane: TabPane): void;
-  openConsole(connId: string, o: { sql: string; database: string | null; schema: string | null; title?: string }): void;
+  /** v0.24: `run` runs the SQL at once and `table` names the console after the table (open data from a diagram). */
+  openConsole(connId: string, o: { sql: string; database: string | null; schema: string | null; title?: string; run?: boolean; table?: string }): void;
   ensureConnected(connId: string): Promise<boolean>;
   /** The explorer's selected object. */
   selectedTarget(): DbTarget | null;

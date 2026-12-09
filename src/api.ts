@@ -5,6 +5,7 @@ import type {
   DatabaseNode,
   ExportFormat,
   HistoryEntry,
+  TableStat,
   ObjectGroup,
   QueryResult,
   RedisScanResult,
@@ -15,6 +16,11 @@ import type {
   KafkaProduceRequest,
   KafkaProduceResult,
   KafkaGroupDetail,
+  RegistryCheck,
+  RegistryProduceCheck,
+  RegistrySchemaText,
+  RegistrySubjectDetail,
+  RegistrySubjects,
   RedisValue,
   RowEdit,
   SchemaNode,
@@ -47,6 +53,8 @@ import type {
   ImportPreview,
   ImportRequest,
   ImportProgress,
+  Relations,
+  RelationPart,
 } from "./types";
 
 /** Normalizes any thrown value from invoke() into an Error with a readable message. */
@@ -130,6 +138,19 @@ export const api = {
   kafkaCreateTopic: (sessionId: string, topic: string, partitions: number, replicationFactor: number) =>
     call<null>("kafka_create_topic", { sessionId, topic, partitions, replicationFactor }),
   kafkaDeleteTopic: (sessionId: string, topic: string) => call<null>("kafka_delete_topic", { sessionId, topic }),
+  /** v0.24 schema registry (read-only). Test with the dialog's settings; typed secrets override stored ones. */
+  kafkaRegistryTest: (config: ConnectionConfig, password: string | null, registrySecret: string | null) =>
+    call<RegistryCheck>("kafka_registry_test", { config, password, registrySecret }),
+  kafkaRegistrySubjects: (sessionId: string) => call<RegistrySubjects>("kafka_registry_subjects", { sessionId }),
+  kafkaRegistrySubject: (sessionId: string, subject: string) => call<RegistrySubjectDetail>("kafka_registry_subject", { sessionId, subject }),
+  /** version null = latest. */
+  kafkaRegistrySchema: (sessionId: string, subject: string, version: number | null) =>
+    call<RegistrySchemaText>("kafka_registry_schema", { sessionId, subject, version }),
+  /** Produce "Use schema": template, and the value's problems / encoded size when `value` is given. */
+  kafkaRegistryCheck: (sessionId: string, subject: string, version: number | null, value: string | null) =>
+    call<RegistryProduceCheck>("kafka_registry_check", { sessionId, subject, version, value }),
+  /** Stores ("" clears) a saved connection's registry password / bearer token. */
+  setRegistrySecret: (connectionId: string, secret: string) => call<null>("set_registry_secret", { connectionId, secret }),
 
   // ── Explorer layout (order, folder color/icon) ──
   getExplorerLayout: () => call<ExplorerLayout>("get_explorer_layout"),
@@ -246,4 +267,19 @@ export const api = {
   importRun: (sessionId: string, path: string, request: ImportRequest, runId: string) =>
     call<ImportProgress>("import_run", { sessionId, path, request, runId }),
   importCancel: (runId: string) => call<null>("import_cancel", { runId }),
+  // ── v0.24: ERD diagram ──
+  /** Foreign keys (with ON DELETE / ON UPDATE) and / or indexes of the session's database; a part that fails is in `errors`. */
+  schemaRelations: (sessionId: string, parts: RelationPart[] | null = null) => call<Relations>("schema_relations", { sessionId, parts }),
+  /** Desktop only: writes bytes given as hex (an exported diagram PNG) to a path from the save dialog. */
+  writeBinaryFile: (path: string, hex: string) => call<null>("write_binary_file", { path, hex }),
+  // ── v0.24 (board AC): performance insights ──
+  /** Row estimate, total size and last analyze / autoanalyze of every table of the session's database (or one schema). Read-only. */
+  tableStats: (sessionId: string, schema: string | null = null) => call<TableStat[]>("table_stats", { sessionId, schema }),
+  /** Runs of the same normalized query as `sql` (fingerprint), newest first; connectionId null = every connection. */
+  historyRuns: (connectionId: string | null, sql: string, limit: number) => call<HistoryEntry[]>("history_runs", { connectionId, sql, limit }),
+  /** The server id of the session's connection (PG pid, MySQL connection id, SQL Server session id); sends nothing. */
+  sessionBackend: (sessionId: string) => call<number | null>("session_backend", { sessionId }),
+  /** History entries that took at least minElapsedMs, newest first (History › Slow only, My slow queries). */
+  slowHistory: (connectionId: string | null, search: string | null, minElapsedMs: number, limit: number) =>
+    call<HistoryEntry[]>("slow_history", { connectionId, search, minElapsedMs: Math.max(0, Math.round(minElapsedMs)), limit }),
 };

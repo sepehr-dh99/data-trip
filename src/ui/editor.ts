@@ -1289,6 +1289,8 @@ export class TextEditor {
   private view: EditorView;
   private lang = new Compartment();
   private json = false;
+  /** v0.24: problem lines (Produce "Use schema"). */
+  private marks = new Compartment();
 
   constructor(parent: HTMLElement, private opts: TextEditorOptions) {
     const onChange = opts.onChange;
@@ -1301,6 +1303,7 @@ export class TextEditor {
           closeBrackets(),
           syntaxHighlighting(highlight),
           this.lang.of(this.langExtension()),
+          this.marks.of([]),
           keymap.of([...closeBracketsKeymap, ...defaultKeymap, ...historyKeymap, indentWithTab]),
           theme,
           EditorView.updateListener.of((u: { docChanged: boolean }) => {
@@ -1336,6 +1339,18 @@ export class TextEditor {
 
   getText(): string {
     return this.view.state.doc.toString();
+  }
+
+  /** v0.24: marks lines (1-based) that have problems; the title shows the message. Recomputed on every check. */
+  setLineMarks(marks: { line: number; message: string }[]): void {
+    const doc = this.view.state.doc;
+    const seen = new Set<number>();
+    const ranges = marks
+      .filter((m) => m.line >= 1 && m.line <= doc.lines)
+      .sort((a, b) => a.line - b.line)
+      .filter((m) => !seen.has(m.line) && seen.add(m.line) !== undefined)
+      .map((m) => Decoration.line({ attributes: { class: "cm-sr-err", title: m.message } }).range(doc.line(m.line).from));
+    this.view.dispatch({ effects: this.marks.reconfigure(ranges.length ? EditorView.decorations.of(Decoration.set(ranges)) : []) });
   }
 
   setText(text: string): void {

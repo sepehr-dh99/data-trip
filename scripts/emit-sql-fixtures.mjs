@@ -44,6 +44,9 @@ const W = await import("../src/ui/prodSafety.ts");
 const S = await import("../src/ui/sessionsData.ts");
 const N = await import("../src/ui/snippets.ts");
 const T = await import("../src/ui/sqlTemplates.ts");
+const R = await import("../src/ui/erdSql.ts");
+const PQ = await import("../src/ui/perfSql.ts");
+const PG_ = await import("../src/ui/perfGuard.ts");
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const outDir = join(root, "target/sql-fixtures");
@@ -492,8 +495,120 @@ function standard(d) {
 
 // ================================================================ build, validate, write
 
+// ================================================================ ERD diagram: Copy JOIN (v0.24)
+
+/** The JOIN clause "Copy JOIN" puts on the clipboard, after a FROM of the child table: hostile names, a self-reference
+ *  (alias), a two-column key and (SQL Server / SQLite, whose namespace schema is known) a schema-qualified parent. */
+function erd(d) {
+  const dd = drv(d);
+  const parent = 'dt_ts erd "parent"';
+  const child = "dt_ts erd ch'ild";
+  const setup = [
+    drop(d, child),
+    drop(d, parent),
+    `CREATE TABLE ${q(d, parent)} (${q(d, "Id")} INT NOT NULL PRIMARY KEY, ${q(d, "line")} INT NOT NULL)${charset(d)}`,
+    `CREATE TABLE ${q(d, child)} (id INT NOT NULL PRIMARY KEY, ${q(d, "p id")} INT NULL, ${q(d, "order")} INT NULL, up INT NULL)${charset(d)}`,
+    `INSERT INTO ${q(d, parent)} (${q(d, "Id")}, ${q(d, "line")}) VALUES (1, 10)`,
+    `INSERT INTO ${q(d, parent)} (${q(d, "Id")}, ${q(d, "line")}) VALUES (2, 20)`,
+    `INSERT INTO ${q(d, child)} (id, ${q(d, "p id")}, ${q(d, "order")}, up) VALUES (1, 1, 10, NULL)`,
+    `INSERT INTO ${q(d, child)} (id, ${q(d, "p id")}, ${q(d, "order")}, up) VALUES (2, 1, 20, 1)`,
+    `INSERT INTO ${q(d, child)} (id, ${q(d, "p id")}, ${q(d, "order")}, up) VALUES (3, 2, 20, 2)`,
+    `INSERT INTO ${q(d, child)} (id, ${q(d, "p id")}, ${q(d, "order")}, up) VALUES (4, NULL, NULL, 3)`,
+  ];
+  const cases = [
+    ["parent", { schema: "s", table: child, cols: ["p id"], refSchema: "s", refTable: parent, refCols: ["Id"] }, "3"],
+    ["self", { schema: "s", table: child, cols: ["up"], refSchema: "s", refTable: child, refCols: ["id"] }, "3"],
+    ["two-columns", { schema: "s", table: child, cols: ["p id", "order"], refSchema: "s", refTable: parent, refCols: ["Id", "line"] }, "2"],
+  ];
+  if (dd === "mssql") cases.push(["qualified", { schema: "other", table: child, cols: ["p id"], refSchema: "dbo", refTable: parent, refCols: ["Id"] }, "3"]);
+  if (dd === "sqlite") cases.push(["qualified", { schema: "other", table: child, cols: ["p id"], refSchema: "main", refTable: parent, refCols: ["Id"] }, "3"]);
+  for (const [name, fk, n] of cases) {
+    const sql = `SELECT COUNT(*) FROM ${q(d, child)} ${R.joinSql(dd, fk)}`;
+    emit("erd", { id: `erd/copy-join-${name}/${d}`, dialect: d, fixture: "none", setup, sql: [sql], expect: "ok", verify: [{ sql, rows: [[n]] }], unchanged: "*" });
+  }
+}
+
+// ================================================================ v0.24 performance insights (board AC)
+// Every statement the Performance tab / Still running sends by itself, the guard's Add LIMIT rewrite and the console
+// actions (DROP INDEX, VACUUM, OPTIMIZE, REORGANIZE) on hostile names. Lines with `when` only run on servers where the
+// probe matches (pg_stat_statements installed on PostgreSQL 16 in CI, not on 13; performance_schema on MySQL, off on
+// MariaDB), so both the Ready and the Not set up paths run.
+
+function perf(d) {
+  const dd = drv(d);
+  const t = "dt_ts_perf";
+  // `note` is in no index: the runner's `unchanged` snapshot (SELECT * of every table) must not be answerable from the
+  // (a, b) index alone. On SQL Server a covering index scan counts as a read in sys.dm_db_index_usage_stats, and that
+  // index then (rightly) stops being "unused" — the snapshot itself would make it used.
+  const base = [drop(d, t), `CREATE TABLE ${q(d, t)} (id INT NOT NULL PRIMARY KEY, a INT NULL, b INT NULL, note VARCHAR(20) NULL)${charset(d)}`];
+  for (let i = 1; i <= 5; i++) base.push(`INSERT INTO ${q(d, t)} (id, a, b, note) VALUES (${i}, ${i % 2}, ${i}, 'n${i}')`);
+  // Add LIMIT n (pre-run guard): the limited statement runs and returns at most n rows
+  const lim = PG_.addLimit(dd, `SELECT id FROM ${q(d, t)} ORDER BY id -- newest`, 2);
+  emit("perf", { id: `perf/add-limit/${d}`, dialect: d, fixture: "none", setup: base, sql: [lim], expect: "ok", verify: [{ sql: lim, rows: [["1"], ["2"]] }], unchanged: "*" });
+  if (!PQ.hasInsights(dd)) return;
+  const idx = [...base, `CREATE INDEX ${q(d, "dt_ts_perf_a")} ON ${q(d, t)} (a)`, `CREATE INDEX ${q(d, "dt_ts_perf_ab")} ON ${q(d, t)} (a, b)`];
+  const reads = PQ.readQueries(dd);
+  // MariaDB has performance_schema off by default: those reads run in the `when` lines below
+  reads.forEach((sql, i) => (d === "mariadb" && sql.includes("performance_schema.") ? null : emit("perf", { id: `perf/read-${i}/${d}`, dialect: d, fixture: "none", setup: idx, sql: [sql], expect: "ok", unchanged: "*" })));
+  if (dd === "postgres") {
+    const installed = { sql: "SELECT count(*) FROM pg_catalog.pg_extension WHERE extname = 'pg_stat_statements'", rows: [["1"]] };
+    const missing = { sql: installed.sql, rows: [["0"]] };
+    const top = PQ.pgTopSql("public", "1.10");
+    const state = `SELECT CASE WHEN x.s IS NULL THEN 'setup' ELSE 'ready' END FROM (${PQ.PG_PROBE}) AS x(v, s, ev, pre, ra, u, db, r)`;
+    emit("perf", { id: `perf/top-ready/${d}`, dialect: d, fixture: "none", when: installed, setup: idx, sql: [top], expect: "ok", verify: [{ sql: state, rows: [["ready"]] }, { sql: `SELECT CASE WHEN count(*) > 0 THEN 'rows' ELSE 'none' END FROM (${top}) AS x`, rows: [["rows"]] }], unchanged: "*" });
+    emit("perf", { id: `perf/top-not-set-up/${d}`, dialect: d, fixture: "none", when: missing, setup: idx, sql: [top], expect: { error: "pg_stat_statements" }, verify: [{ sql: state, rows: [["setup"]] }], unchanged: "*" });
+    const v16 = { sql: "SELECT CASE WHEN current_setting('server_version_num')::int >= 160000 THEN 'yes' ELSE 'no' END", rows: [["yes"]] };
+    const gen = PQ.topExplain("postgres", { id: "1", text: `SELECT id FROM ${q(d, t)} WHERE a = $1 AND b > $2`, sample: null }, 160000, "16");
+    emit("perf", { id: `perf/generic-plan/${d}`, dialect: d, fixture: "none", when: v16, setup: idx, sql: [gen.sql], expect: "ok", unchanged: "*" });
+    const sel = (sqlText, cols, where) => `SELECT ${where} FROM (${sqlText}) AS x(${cols}) WHERE x.tbl = '${t}' AND x.sch = current_schema() ORDER BY 1`;
+    emit("perf", { id: `perf/indexes/${d}`, dialect: d, fixture: "none", setup: idx, sql: [PQ.PG_UNUSED_INDEXES, PQ.PG_DUPLICATE_INDEXES], expect: "ok", verify: [
+      { sql: sel(PQ.PG_UNUSED_INDEXES, "sch, tbl, idx, bytes, scans, w, def", "x.idx"), rows: [["dt_ts_perf_a"], ["dt_ts_perf_ab"]] },
+      { sql: sel(PQ.PG_DUPLICATE_INDEXES, "sch, tbl, idx, covering, bytes, kind, d1, d2", "x.idx, x.covering, x.kind"), rows: [["dt_ts_perf_a", "dt_ts_perf_ab", "prefix"]] },
+    ], unchanged: "*" });
+  }
+  if (dd === "mysql") {
+    const on = { sql: "SELECT @@performance_schema", rows: [["1"]] };
+    const off = { sql: on.sql, rows: [["0"]] };
+    emit("perf", { id: `perf/top-ready/${d}`, dialect: d, fixture: "none", when: on, setup: idx, sql: [PQ.mysqlTopSql(d === "mysql"), PQ.MYSQL_UNUSED_INDEXES, PQ.mysqlBlockerSql(1)], expect: "ok", unchanged: "*" });
+    emit("perf", { id: `perf/top-not-set-up/${d}`, dialect: d, fixture: "none", when: off, setup: idx, sql: [PQ.MYSQL_PROBE], expect: "ok", verify: [{ sql: "SELECT CASE WHEN @@performance_schema = 0 THEN 'setup' ELSE 'ready' END", rows: [["setup"]] }], unchanged: "*" });
+    emit("perf", { id: `perf/indexes/${d}`, dialect: d, fixture: "none", setup: idx, sql: [PQ.MYSQL_DUPLICATE_INDEXES], expect: "ok", verify: [{ sql: `SELECT x.idx, x.covering, x.cols, x.covering_cols FROM (${PQ.MYSQL_DUPLICATE_INDEXES}) x`, rows: [["dt_ts_perf_a", "dt_ts_perf_ab", "a", "a,b"]] }], unchanged: "*" });
+  }
+  if (dd === "mssql") {
+    emit("perf", { id: `perf/top-qs/${d}`, dialect: d, fixture: "none", setup: idx, sql: [PQ.mssqlTopQsSql(24), PQ.mssqlTopQsSql(168), PQ.mssqlQsPlanSql("1")], expect: "ok", unchanged: "*" });
+    const unused = `SELECT x.idx FROM (${PQ.MSSQL_UNUSED_INDEXES}) x WHERE x.tbl = N'${t}' ORDER BY x.idx`;
+    emit("perf", { id: `perf/indexes/${d}`, dialect: d, fixture: "none", setup: idx, sql: [PQ.MSSQL_UNUSED_INDEXES], expect: "ok", verify: [{ sql: unused, rows: [["dt_ts_perf_a"], ["dt_ts_perf_ab"]] }], unchanged: "*" });
+    // the other side: an index that served a read (a seek, counted at once in sys.dm_db_index_usage_stats) is not listed
+    const seek = `SELECT id FROM ${q(d, t)} WITH (INDEX(${q(d, "dt_ts_perf_a")})) WHERE a = 1`;
+    emit("perf", { id: `perf/indexes-used/${d}`, dialect: d, fixture: "none", setup: idx, sql: [seek, PQ.MSSQL_UNUSED_INDEXES], expect: "ok", verify: [{ sql: unused, rows: [["dt_ts_perf_ab"]] }], unchanged: "*" });
+  }
+  // console actions on hostile names (the user runs them; production confirmation applies there). PostgreSQL / MySQL
+  // need a known schema: a fixed one (dropped first) holds the hostile table; SQL Server uses dbo of the namespace.
+  const ht = `dt_ts perf "it's"`;
+  const hi = `dt_ts ix ]"x'`;
+  const sch = { postgres: `dt_ts perf "s"`, mysql: `dt_ts_perf "s'`, mssql: "dbo" }[dd];
+  const qt = `${q(d, sch)}.${q(d, ht)}`;
+  const setup = [
+    ...(dd === "postgres" ? [`DROP SCHEMA IF EXISTS ${q(d, sch)} CASCADE`, `CREATE SCHEMA ${q(d, sch)}`] : dd === "mysql" ? [`DROP DATABASE IF EXISTS ${q(d, sch)}`, `CREATE DATABASE ${q(d, sch)}`] : [drop(d, ht)]),
+    `CREATE TABLE ${qt} (id INT NOT NULL PRIMARY KEY, a INT NULL)${charset(d)}`,
+    `INSERT INTO ${qt} (id, a) VALUES (1, 1)`,
+    `CREATE INDEX ${q(d, hi)} ON ${qt} (a)`,
+  ];
+  const indexCount = {
+    postgres: `SELECT count(*) FROM pg_catalog.pg_indexes WHERE schemaname = ${lit(d, sch)} AND indexname = ${lit(d, hi)}`,
+    mysql: `SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ${lit(d, sch)} AND INDEX_NAME = ${lit(d, hi)}`,
+    mssql: `SELECT COUNT(*) FROM sys.indexes WHERE name = ${lit(d, hi)}`,
+  }[dd];
+  const strip = (sql) => sql.replace(/^--[^\n]*\n/, "");
+  const maint = { postgres: PQ.vacuumSql(sch, ht), mysql: strip(PQ.optimizeSql(sch, ht)), mssql: PQ.reorganizeSql(sch, ht) }[dd];
+  const rows = [{ sql: `SELECT id, a FROM ${qt}`, rows: [["1", "1"]] }];
+  // one line per dialect: the fixed schema is shared, so two lines could race on it
+  emit("perf", { id: `perf/actions/${d}`, dialect: d, fixture: "none", setup, sql: [maint, strip(PQ.dropIndexSql(dd, sch, ht, hi))], expect: "ok", verify: [...rows, { sql: indexCount, rows: [["0"]] }] });
+}
+
 for (const d of DIALECTS) {
   designer(d);
+  perf(d);
+  erd(d);
   extractors(d);
   params(d);
   paging(d);
@@ -505,7 +620,7 @@ for (const d of DIALECTS) {
   standard(d);
 }
 
-const KEYS = ["id", "dialect", "fixture", "setup", "sql", "expect", "verify", "unchanged", "rollback"];
+const KEYS = ["id", "dialect", "fixture", "when", "setup", "sql", "expect", "verify", "unchanged", "rollback"];
 const isStr = (x) => typeof x === "string";
 const ids = new Set();
 const problems = [];
@@ -526,8 +641,9 @@ function validate(line, where) {
   }
   if (line.unchanged !== undefined && !(line.unchanged === "*" || (Array.isArray(line.unchanged) && line.unchanged.every(isStr)))) bad('unchanged must be "*" or string[]');
   if (line.rollback !== undefined && typeof line.rollback !== "boolean") bad("rollback must be a boolean");
+  if (line.when !== undefined && !(line.when && isStr(line.when.sql) && Object.keys(line.when).sort().join() === "rows,sql" && Array.isArray(line.when.rows) && line.when.rows.every((r) => Array.isArray(r) && r.every((c) => c === null || isStr(c))))) bad("when must be {sql, rows: (string|null)[][]}");
   // every statement is one well-formed statement for its dialect (nothing unterminated)
-  for (const s of [...(line.setup ?? []), ...(line.sql ?? []), ...(line.verify ?? []).map((v) => v.sql)]) {
+  for (const s of [...(line.setup ?? []), ...(line.sql ?? []), ...(line.verify ?? []).map((v) => v.sql), ...(line.when ? [line.when.sql] : [])]) {
     if (!isStr(s)) continue;
     const toks = lexRef(s, line.dialect);
     if (toks.some((x) => x.open)) bad(`unterminated token in ${JSON.stringify(s)}`);

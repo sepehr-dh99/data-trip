@@ -58,12 +58,18 @@ pub fn connect<'a>(
         let server_version = version.lines().next().unwrap_or("").trim().to_string();
         let default_schema = scalar(&mut client, catalog::MSSQL_SCHEMA_NAME).await?;
         let database = scalar(&mut client, catalog::MSSQL_DB_NAME).await?;
+        // v0.24: Still running looks this session up in sys.dm_exec_requests (never used to cancel on SQL Server).
+        let backend_id = scalar(&mut client, catalog::MSSQL_SPID)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|s| s.trim().parse::<i64>().ok());
         Ok(Connected {
             conn: DbConn::Mssql(client),
             server_version,
             default_schema,
             database,
-            backend_id: None,
+            backend_id,
             tunnel: None,
         })
     })

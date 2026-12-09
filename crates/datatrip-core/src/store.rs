@@ -22,6 +22,18 @@ fn sentinel_key(id: &str) -> String {
     format!("{}:sentinel", id)
 }
 
+/// v0.24: keychain user holding a Kafka connection's schema-registry password or bearer token.
+fn registry_key(id: &str) -> String {
+    format!("{}:registry", id)
+}
+
+/// Where a registry secret may be sent: URL, API, auth kind and user. A stored secret is dropped (hosted) or
+/// ignored when these change, so a secret never follows a connection to another registry.
+fn registry_destination(cfg: &ConnectionConfig) -> Option<serde_json::Value> {
+    let r = cfg.kafka.as_ref()?.schema_registry.as_ref()?;
+    Some(serde_json::json!([r.url.trim(), r.api, r.auth, r.username]))
+}
+
 pub struct Store {
     connections_path: PathBuf,
     file_lock: tokio::sync::Mutex<()>,
@@ -62,6 +74,20 @@ struct HostedConnection {
     sentinel_password: Option<String>,
     #[serde(default)]
     vault_token: Option<String>,
+    /// v0.24: schema-registry password / token (cleared when the registry destination changes).
+    #[serde(default)]
+    registry_secret: Option<String>,
+}
+
+/// Kafka settings that decide where the SASL password goes. The schema registry has its own secret, so it only
+/// counts when it reuses the SASL credentials ("same as SASL").
+fn kafka_brokers(c: &ConnectionConfig) -> Option<crate::model::KafkaConfig> {
+    c.kafka.clone().map(|mut k| {
+        if !k.schema_registry.as_ref().is_some_and(|r| r.same_as_sasl) {
+            k.schema_registry = None;
+        }
+        k
+    })
 }
 
 fn same_destination(a: &ConnectionConfig, b: &ConnectionConfig) -> bool {
@@ -75,7 +101,8 @@ fn same_destination(a: &ConnectionConfig, b: &ConnectionConfig) -> bool {
         && a.ssl_ca_path == b.ssl_ca_path
         && a.ssl_cert_path == b.ssl_cert_path
         && a.ssl_key_path == b.ssl_key_path
-        && serde_json::to_value(&a.kafka).ok() == serde_json::to_value(&b.kafka).ok()
+        && serde_json::to_value(kafka_brokers(a)).ok()
+            == serde_json::to_value(kafka_brokers(b)).ok()
         && serde_json::to_value(&a.redis).ok() == serde_json::to_value(&b.redis).ok()
 }
 
@@ -243,6 +270,10 @@ impl Store {
         sqlx::query(crate::store_sql::CREATE_TIME_INDEX)
             .execute(&pool)
             .await?;
+        // v0.24: normalized-query fingerprints (adds a column; never drops or rewrites history rows). The column
+        // must exist (listing reads it); a failed backfill only leaves old rows without one (they then match no run).
+        add_fingerprint_column(&pool).await?;
+        let _ = backfill_fingerprints(&pool).await;
         Ok(Store {
             connections_path: config_dir.join("connections.json"),
             file_lock: tokio::sync::Mutex::new(()),
@@ -326,6 +357,7 @@ impl Store {
                             password: None,
                             sentinel_password: None,
                             vault_token: None,
+                            registry_secret: None,
                         });
                         records.last_mut().expect("record just inserted")
                     }
@@ -338,6 +370,9 @@ impl Store {
                 }
                 if serde_json::to_value(&record.config.vault)? != serde_json::to_value(&config.vault)? {
                     record.vault_token = None;
+                }
+                if registry_destination(&record.config) != registry_destination(&config) {
+                    record.registry_secret = None;
                 }
                 record.config = config.clone();
                 if let Some(password) = password {
@@ -383,6 +418,7 @@ impl Store {
         }
         self.clear_password(id);
         self.clear_password(&sentinel_key(id));
+        self.clear_password(&registry_key(id));
         self.clear_vault_token(id);
         Ok(())
     }
@@ -418,6 +454,52 @@ impl Store {
                 .clone();
         }
         self.get_password(&sentinel_key(&config.id))
+    }
+
+    /// v0.24: stores the schema-registry password / token of a saved connection ("" clears it).
+    pub fn set_registry_secret(&self, id: &str, secret: &str) -> AppResult<()> {
+        if id.is_empty() {
+            return Ok(());
+        }
+        if let Some(hosted) = &self.hosted {
+            return hosted.update(|records| {
+                let record = records
+                    .connections
+                    .iter_mut()
+                    .find(|r| r.config.id == id)
+                    .ok_or_else(|| AppError::new("Connection not found"))?;
+                record.registry_secret = (!secret.is_empty()).then(|| secret.to_owned());
+                Ok(())
+            });
+        }
+        if secret.is_empty() {
+            self.clear_password(&registry_key(id));
+        } else {
+            self.set_password(&registry_key(id), secret);
+        }
+        Ok(())
+    }
+
+    /// The stored schema-registry secret (hosted: only while the registry destination is unchanged).
+    pub fn get_registry_secret(&self, config: &ConnectionConfig) -> Option<String> {
+        if config.id.is_empty() {
+            return None;
+        }
+        if let Some(hosted) = &self.hosted {
+            return hosted
+                .records
+                .lock()
+                .ok()?
+                .connections
+                .iter()
+                .find(|record| {
+                    record.config.id == config.id
+                        && registry_destination(&record.config) == registry_destination(config)
+                })?
+                .registry_secret
+                .clone();
+        }
+        self.get_password(&registry_key(&config.id))
     }
 
     // ----- passwords -----
@@ -564,7 +646,7 @@ impl Store {
         error: Option<&str>,
     ) -> AppResult<()> {
         let executed_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        sqlx::query(crate::store_sql::INSERT)
+        sqlx::query(crate::store_sql::INSERT_WITH_FINGERPRINT)
             .bind(connection_id.to_string())
             .bind(sql.to_string())
             .bind(executed_at)
@@ -572,6 +654,7 @@ impl Store {
             .bind(rows)
             .bind(if ok { 1_i64 } else { 0_i64 })
             .bind(error.map(|s| s.to_string()))
+            .bind(crate::query_fingerprint::fingerprint(sql))
             .execute(&self.history)
             .await?;
         sqlx::query(crate::store_sql::TRIM)
@@ -657,20 +740,125 @@ impl Store {
         }
         q = q.bind(limit);
         let rows = q.fetch_all(&self.history).await?;
-
-        let mut out: Vec<HistoryEntry> = Vec::with_capacity(rows.len());
-        for r in rows {
-            out.push(HistoryEntry {
-                id: r.try_get::<i64, _>("id")?,
-                connection_id: r.try_get::<String, _>("connection_id")?,
-                sql: r.try_get::<String, _>("sql")?,
-                executed_at: r.try_get::<String, _>("executed_at")?,
-                elapsed_ms: r.try_get::<i64, _>("elapsed_ms")?,
-                rows: r.try_get::<Option<i64>, _>("rows")?,
-                ok: r.try_get::<i64, _>("ok")? != 0,
-                error: r.try_get::<Option<String>, _>("error")?,
-            });
-        }
-        Ok(out)
+        history_entries(rows)
     }
+
+    /// v0.24: runs of the same normalized query as `sql` (its fingerprint), newest first.
+    pub async fn history_runs(
+        &self,
+        connection_id: Option<String>,
+        sql: &str,
+        limit: u32,
+    ) -> AppResult<Vec<HistoryEntry>> {
+        let conn_filter = connection_id.filter(|c| !c.is_empty());
+        let q_sql = crate::store_sql::runs_sql(conn_filter.is_some());
+        let mut q =
+            sqlx::query::<sqlx::Sqlite>(&q_sql).bind(crate::query_fingerprint::fingerprint(sql));
+        if let Some(c) = conn_filter {
+            q = q.bind(c);
+        }
+        q = q.bind(crate::store_sql::list_limit(limit));
+        history_entries(q.fetch_all(&self.history).await?)
+    }
+
+    /// v0.24: runs that took at least `min_elapsed_ms` (History › Slow only, My slow queries), newest first.
+    pub async fn slow_history(
+        &self,
+        connection_id: Option<String>,
+        search: Option<String>,
+        min_elapsed_ms: i64,
+        limit: u32,
+    ) -> AppResult<Vec<HistoryEntry>> {
+        let conn_filter = connection_id.filter(|c| !c.is_empty());
+        let search_filter = search
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let q_sql = crate::store_sql::slow_sql(conn_filter.is_some(), search_filter.is_some());
+        let mut q = sqlx::query::<sqlx::Sqlite>(&q_sql).bind(min_elapsed_ms.max(0));
+        if let Some(c) = conn_filter {
+            q = q.bind(c);
+        }
+        if let Some(s) = search_filter {
+            q = q.bind(crate::store_sql::like_pattern(&s));
+        }
+        q = q.bind(crate::store_sql::list_limit(limit));
+        history_entries(q.fetch_all(&self.history).await?)
+    }
+}
+
+fn history_entries(rows: Vec<sqlx::sqlite::SqliteRow>) -> AppResult<Vec<HistoryEntry>> {
+    let mut out: Vec<HistoryEntry> = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(HistoryEntry {
+            id: r.try_get::<i64, _>("id")?,
+            connection_id: r.try_get::<String, _>("connection_id")?,
+            sql: r.try_get::<String, _>("sql")?,
+            executed_at: r.try_get::<String, _>("executed_at")?,
+            elapsed_ms: r.try_get::<i64, _>("elapsed_ms")?,
+            rows: r.try_get::<Option<i64>, _>("rows")?,
+            ok: r.try_get::<i64, _>("ok")? != 0,
+            error: r.try_get::<Option<String>, _>("error")?,
+            fingerprint: r.try_get::<Option<String>, _>("fingerprint")?,
+        });
+    }
+    Ok(out)
+}
+
+/// Rows fingerprinted per batch while migrating.
+const FINGERPRINT_BATCH: i64 = 500;
+
+/// v0.24: adds `history.fingerprint` to databases of earlier versions (`ADD COLUMN` keeps every row).
+async fn add_fingerprint_column(pool: &SqlitePool) -> AppResult<()> {
+    use crate::store_sql as q;
+    let has = sqlx::query(q::HAS_FINGERPRINT)
+        .fetch_one(pool)
+        .await?
+        .try_get::<i64, _>("n")?;
+    if has == 0 {
+        sqlx::query(q::ADD_FINGERPRINT).execute(pool).await?;
+    }
+    sqlx::query(q::CREATE_FINGERPRINT_INDEX)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// v0.24: fills the fingerprint of every row that has none (all rows after a
+/// [`crate::store_sql::FINGERPRINT_VERSION`] change), in one transaction: a failure rolls the backfill back and
+/// leaves the history as it was.
+async fn backfill_fingerprints(pool: &SqlitePool) -> AppResult<()> {
+    use crate::store_sql as q;
+    let version = sqlx::query(q::USER_VERSION)
+        .fetch_one(pool)
+        .await?
+        .try_get::<i64, _>(0)?;
+    let mut tx = pool.begin().await?;
+    if version != q::FINGERPRINT_VERSION {
+        sqlx::query(q::CLEAR_FINGERPRINTS).execute(&mut *tx).await?;
+    }
+    loop {
+        let rows = sqlx::query(q::MISSING_FINGERPRINTS)
+            .bind(FINGERPRINT_BATCH)
+            .fetch_all(&mut *tx)
+            .await?;
+        if rows.is_empty() {
+            break;
+        }
+        for r in rows {
+            let id = r.try_get::<i64, _>("id")?;
+            let sql = r.try_get::<String, _>("sql")?;
+            sqlx::query(q::SET_FINGERPRINT)
+                .bind(crate::query_fingerprint::fingerprint(&sql))
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    if version != q::FINGERPRINT_VERSION {
+        sqlx::query(&q::set_user_version(q::FINGERPRINT_VERSION))
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }

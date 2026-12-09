@@ -94,6 +94,24 @@ jobs:
         with:
           tool: cargo-llvm-cov@0.9.4
 
+      # v0.24 (performance insights): PostgreSQL 16 loads pg_stat_statements so the Top queries SQL runs for real;
+      # PostgreSQL 13 stays without it, so the "Not set up" path runs too (fixture lines with `when`). Service
+      # containers take no command line: set the option, restart the container, create the extension.
+      - name: Enable pg_stat_statements on PostgreSQL 16
+        run: |
+          id=${{ job.services.postgres.id }}
+          docker exec "$id" psql -U datatrip -d datatrip -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET shared_preload_libraries = 'pg_stat_statements'"
+          docker restart "$id"
+          for i in $(seq 1 60); do
+            if docker exec "$id" pg_isready -U datatrip -d datatrip >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          for i in $(seq 1 30); do
+            if docker exec "$id" psql -U datatrip -d datatrip -v ON_ERROR_STOP=1 -c "CREATE EXTENSION IF NOT EXISTS pg_stat_statements SCHEMA public"; then break; fi
+            sleep 1
+          done
+          docker exec "$id" psql -U datatrip -d datatrip -tAc "SELECT extversion FROM pg_extension WHERE extname = 'pg_stat_statements'"
+
       # crates/*/Cargo.lock is not committed, so `--locked` cannot apply to the shared crates. As in
       # web.yml, their lockfiles are seeded from the committed src-web lock (the versions the web server ships).
       - name: Seed lockfiles

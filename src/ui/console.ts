@@ -17,6 +17,8 @@ import type { HibConsole } from "./hibernate";
 import { store } from "./state";
 import { buildCompletionSchema, buildFilteredSql, connColor, countSql, detectEditContext, filterProblem, nextOrder, orderMarks, pagedSql, pagingFirstPageOnly, parseFilterable, qualifiedName, quoteIdent } from "./sqlutil";
 import { getSettings } from "./settings";
+import type { GuardStatement, StillContext } from "./perfConsole";
+import { classifyStatement as classifyForGuard, prodOptions as prodFlagsForGuard } from "./prodSafety";
 import { handleActionError } from "./recovery";
 import { FED_DRIVERS, aliasSlug, defaultSchemaOf, droppedTable, fedSourcesFor, findTableRefs, hasTableDrag, isAlias, refPart, resolveSource, routeStatement, sourceRef, tableDrag, tableRef, uniqueAlias } from "./federation";
 import type { CatalogSource, Route, RouteContext, TableDrag } from "./federation";
@@ -52,6 +54,9 @@ import { buildInlineBlock, setInlineRunning } from "./inlineView";
 import type { InlineBlockSpec } from "./inlineView";
 import type { Runnable } from "./editor";
 
+// v0.24: slow query detection loads with the first run (keeps the initial web bundle small)
+const perfConsole = () => import("./perfConsole");
+
 const DEFAULT_MAX_ROWS = 500;
 const MOD = /Mac/.test(navigator.userAgent) ? "⌘" : "Ctrl+";
 
@@ -77,6 +82,12 @@ export interface ConsoleHost {
   onWorkspace(): void;
   /** Reconnects the data source like the explorer does (toasts the outcome). */
   reconnect(connId: string): Promise<void>;
+  /** v0.24: Sessions & locks of a data source (Still running → blocked by another session). */
+  openSessions?(connId: string): void;
+  /** v0.24: the History panel on one entry (the slow chip of a result). */
+  showHistoryEntry?(entryId: number): void;
+  /** v0.24: brings this console to the front (notice of a long run that ended in the background). */
+  focusConsole?(c: ConsolePane): void;
 }
 
 interface ResultItem {
@@ -1180,8 +1191,13 @@ export class ConsolePane implements TabPane {
     if (!prepared || this.running) return;
     const originals = stmts.map((s, i) => prepared.info[i]?.original ?? s);
     stmts = prepared.stmts;
+    // v0.24: pre-run guard — nothing is sent when cached stats show small tables; else one plain EXPLAIN (board AC)
+    const guarded = await this.perfGuard(stmts, originals, prepared.info.map((x) => !!x));
+    if (!guarded || this.running) return;
+    stmts = guarded;
     if (!(await this.confirmWrites(stmts))) return;
     if (this.running) return;
+    const runStarted = Date.now();
     // v0.15: the error underline of the previous run goes away
     this.editor.clearErrorMark();
     this.idleClosedMin = 0;
@@ -1266,7 +1282,13 @@ export class ConsolePane implements TabPane {
           try {
             let counted: ResultItem | null;
             try {
-              counted = await runOne();
+              // v0.24: "Still running" after a few seconds (elapsed, live wait, Explain plan, Cancel)
+              const stopStill = this.watchRun(sql, sid);
+              try {
+                counted = await runOne();
+              } finally {
+                stopStill();
+              }
             } catch (e) {
               // Connection dropped (idle timeout, server restart…): reconnect silently and run a read-only
               // statement once more (Settings › Data › Auto-reconnect). Anything else surfaces the error.
@@ -1275,6 +1297,7 @@ export class ConsolePane implements TabPane {
               counted = await runOne();
             }
             if (counted) autoCount = counted;
+            this.markSlow(sql);
             this.tagParams(prepared.info[i]);
             this.trackTx(sql);
             if (!this.isLineBased && /^\s*(create|alter|drop|rename)\b/i.test(sql)) schemaTouched = true;
@@ -1305,8 +1328,100 @@ export class ConsolePane implements TabPane {
       if (schemaTouched) this.host.onSchemaChanged(this.connId);
       // v0.17: finished while hidden: its new results may need hibernating
       if (this.alive && !this.shown) sweepResults();
+      // v0.24: a long run that ended while its tab wasn't shown (or DataTrip was in the background)
+      if (this.alive && (!this.shown || document.hidden)) {
+        const last = this.items[this.items.length - 1];
+        const [ms, rows, err] = [Date.now() - runStarted, this.status.rows, last?.err?.msg ?? null];
+        void perfConsole().then((m) => m.notifyFinished(this.title, ms, rows, err, () => this.host.focusConsole?.(this)));
+      }
     }
     if (autoCount && this.alive) await this.countRows(autoCount);
+  }
+
+  // ---------------------------------------------------------------- v0.24 slow query detection (perfConsole.ts)
+
+  /** The pre-run guard over the statements of a run; null = the user stopped it. Updates `originals` after Add LIMIT. */
+  private async perfGuard(stmts: string[], originals: string[], withParams: boolean[]): Promise<string[] | null> {
+    if (this.isLineBased) return stmts;
+    const p = prodFlagsForGuard(store.conns.get(this.connId)?.config);
+    const list: GuardStatement[] = stmts.map((sql, i) => {
+      const c = classifyForGuard(sql, this.driver);
+      const prodWrite = !!p && c.write && (p.confirmWrites || (p.typeNameForDrop && c.destructive));
+      return { sql, original: withParams[i] ? null : originals[i], skip: prodWrite || this.routeOf(sql).kind !== "native" };
+    });
+    // the guard never blocks a run: if its chunk can't load (e.g. a stale web deploy), the statements run as before
+    const guard = await perfConsole().catch(() => null);
+    if (!guard) return stmts;
+    const out = await guard.preRunGuard(
+      {
+        connId: this.connId,
+        driver: this.driver,
+        database: this.effectiveDatabase,
+        defaultSchema: this.statsSchema(),
+        serverVersion: this.status.serverVersion,
+        inTx: !this.autoCommit || this.typedTx,
+        sessionId: async () => {
+          if (this.needsConnect) await this.wake();
+          return (await this.ensureSession()).sessionId;
+        },
+        wrap: this.editorWrap,
+        view: this.editor.cmView,
+        anchor: (o) => {
+          const at = this.locateStatement(this.editor.getText(), o);
+          return at < 0 ? -1 : at + o.length;
+        },
+        explain: () => void this.explain(),
+        replace: (a, b) => this.editor.replaceStatementText(a, b),
+      },
+      list,
+    );
+    if (out) list.forEach((x, i) => {
+      if (x.original !== null) originals[i] = x.original;
+    });
+    return out;
+  }
+
+  /** The schema unqualified names resolve in, for table statistics lookups. */
+  private statsSchema(): string | null {
+    const d = this.driver;
+    return this.currentSchemaName() ?? (d === "sqlite" ? "main" : d === "mssql" ? "dbo" : d === "postgres" ? "public" : this.effectiveDatabase);
+  }
+
+  /** "Still running" for one native statement; returns the function that ends it. */
+  private watchRun(sql: string, sid: string): () => void {
+    if (this.isLineBased) return () => undefined;
+    let stop: (() => void) | null = null;
+    let ended = false;
+    const ctx: StillContext = {
+      connId: this.connId,
+      driver: this.driver,
+      database: this.effectiveDatabase,
+      serverVersion: this.status.serverVersion,
+      sql,
+      consoleSessionId: sid,
+      host: this.bodyEl,
+      spinner: this.waitEl,
+      cancel: () => void this.cancel(),
+      openSessions: (id) => this.host.openSessions?.(id),
+      reveal: () => this.setPeek(true),
+    };
+    void perfConsole().then((m) => {
+      if (!ended) stop = m.stillRunning(ctx);
+    });
+    return () => {
+      ended = true;
+      stop?.();
+    };
+  }
+
+  /** The slow / regression chip on the result tab of the statement that just ran (History has the run). */
+  private markSlow(sql: string): void {
+    const it = this.items[this.items.length - 1];
+    const ms = it?.last?.elapsedMs ?? it?.ok?.elapsedMs;
+    if (!it || ms === undefined || this.isLineBased || ms < getSettings().performance.slowMs) return;
+    void perfConsole().then((m) => m.slowChip(this.connId, sql, ms, this.host.showHistoryEntry ? (id) => this.host.showHistoryEntry?.(id) : null)).then((chip) => {
+      if (chip && this.items.includes(it)) it.tab.appendChild(chip);
+    });
   }
 
   /**
@@ -2122,6 +2237,9 @@ export class ConsolePane implements TabPane {
           if (!this.autoCommit || this.typedTx || !this.session) return null;
           return this.session.sessionId;
         },
+        // v0.24: the scan estimate joins the production confirmation (one dialog, same plain EXPLAIN)
+        reads: async (c, sql, explained) => (await perfConsole()).prodReads(this.connId, this.driver, this.effectiveDatabase, this.statsSchema(), c, sql, explained),
+        explain: () => void this.explain(),
       },
       writes,
     );

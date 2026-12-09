@@ -4,8 +4,11 @@ pub mod ai;
 pub mod app_menu;
 pub mod commands;
 pub mod ddl;
+pub mod erd;
 pub mod exit;
 pub mod import;
+pub mod perf;
+pub mod registry;
 pub mod sqlfile;
 pub mod updater;
 
@@ -92,6 +95,12 @@ pub fn run() {
             commands::kafka_reset_offsets,
             commands::kafka_create_topic,
             commands::kafka_delete_topic,
+            registry::kafka_registry_test,
+            registry::kafka_registry_subjects,
+            registry::kafka_registry_subject,
+            registry::kafka_registry_schema,
+            registry::kafka_registry_check,
+            registry::set_registry_secret,
             commands::get_settings,
             commands::save_settings,
             commands::get_workspace,
@@ -119,9 +128,15 @@ pub fn run() {
             sqlfile::run_sql_file_cancel,
             ddl::get_ddl,
             ddl::table_extras,
+            erd::schema_relations,
+            erd::write_binary_file,
             import::import_preview,
             import::import_run,
             import::import_cancel,
+            perf::table_stats,
+            perf::history_runs,
+            perf::slow_history,
+            perf::session_backend,
         ])
         .build(tauri::generate_context!())
         .expect("error while building DataTrip")

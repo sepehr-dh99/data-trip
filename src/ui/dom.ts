@@ -110,6 +110,9 @@ const ICONS: Record<string, string> = {
   sliders: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
   pin: '<path d="M9 4h6l-1 5 3 3v2H7v-2l3-3zM12 14v6"/>',
   layers: '<path d="M12 4l8.5 4.5L12 13 3.5 8.5z"/><path d="M3.5 12.500L12 17l8.5-4.500"/>',
+  /** v0.24: schema registry subjects. */
+  braces: '<path d="M8 4c-2 0-2.5 1-2.5 3v2c0 1.6-.8 3-2.5 3 1.7 0 2.5 1.4 2.5 3v2c0 2 .5 3 2.5 3M16 4c2 0 2.5 1 2.5 3v2c0 1.6.8 3 2.5 3-1.7 0-2.5 1.4-2.5 3v2c0 2-.5 3-2.5 3"/>',
+  diagram: '<rect x="2.5" y="3.5" width="8" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="8" height="7" rx="1.5"/><path d="M10.5 7h3a2 2 0 0 1 2 2v4.5"/>',
 };
 
 export function icon(name: string, size = 16): HTMLSpanElement {

@@ -13,6 +13,8 @@ import { defaultCopyFormat } from "./extractors";
 import type { CopyFormat } from "./extractors";
 import { DEFAULT_INLINE_ROWS, parseResultsMode } from "./inlineResults";
 import type { ResultsMode } from "./inlineResults";
+import { defaultPerfSettings, mergePerfSettings } from "./perfSettings";
+import type { PerfSettings } from "./perfSettings";
 
 export type EditorFont = "jetbrains" | "sf" | "fira" | "cascadia" | "system";
 export type LineHeight = "tight" | "normal" | "loose";
@@ -137,6 +139,8 @@ export interface AppSettings {
   grid: { copyFormat: CopyFormat };
   /** v0.21: Settings › Console — results panel or results under statements (new consoles), rows shown inline. */
   console: { showResults: ResultsMode; inlineRows: number };
+  /** v0.24: Settings › Performance — pre-run warning, Still running, slow / regression marks (perfSettings.ts). */
+  performance: PerfSettings;
 }
 
 export const FONT_STACKS: Record<EditorFont, string> = {
@@ -172,6 +176,7 @@ export function defaultSettings(): AppSettings {
     explain: { analyze: false, buffers: false },
     grid: { copyFormat: "tsv" },
     console: { showResults: "panel", inlineRows: DEFAULT_INLINE_ROWS },
+    performance: defaultPerfSettings(),
   };
 }
 
@@ -301,6 +306,7 @@ export function mergeSettings(raw: unknown): AppSettings {
       showResults: parseResultsMode(isObj(raw.console) ? raw.console.showResults : undefined) ?? d.console.showResults,
       inlineRows: Math.round(num(isObj(raw.console) ? raw.console.inlineRows : undefined, d.console.inlineRows, 1, 100)),
     },
+    performance: mergePerfSettings(raw.performance),
   };
 }
 

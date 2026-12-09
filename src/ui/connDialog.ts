@@ -15,6 +15,7 @@ import { DRIVER_ABBR, fillBadge, hasIcon } from "./icons";
 import { closeLookPicker, openLookPicker } from "./lookPicker";
 import { folderNames } from "./scope";
 import { productionSection } from "./prodUi";
+import { registrySection } from "./registryConn";
 
 function fmtLease(secs: number): string {
   if (secs >= 86400 && secs % 86400 === 0) return secs / 86400 + "d";
@@ -108,6 +109,8 @@ export function openConnectionDialog(existing: ConnectionConfig | null, onSaved:
   const chkRo = h("input", { type: "checkbox", checked: cfg.readOnly === true });
   // v0.16: Production data source (colored bar, write confirmation, AI blocking)
   const prodSec = productionSection(existing?.production ?? null, () => inName.value.trim());
+  // v0.24: Kafka schema registry (board AD)
+  const regSec = registrySection(existing?.kafka?.schemaRegistry ?? null, { editing, config: () => collect(), password: () => passwordArg() });
   // ----- Kafka -----
   const k0 = existing?.kafka ?? {};
   let kProtocol = (k0.securityProtocol ?? "plaintext").toLowerCase();
@@ -813,6 +816,7 @@ export function openConnectionDialog(existing: ConnectionConfig | null, onSaved:
     tokenFilePane.style.display = tokenSource === "file" ? "" : "none";
     tokenEnvPane.style.display = tokenSource === "env" ? "" : "none";
     tokenKeyPane.style.display = tokenSource === "keychain" ? "" : "none";
+    regSec.sync({ kafka, sasl: kafkaSasl(), caPath: kafkaTls() ? inKCa.value.trim() : "" });
     inUser.placeholder = vault ? "Fallback if the secret has no username" : driver === "redis" ? "default (optional)" : "";
     userLabel.textContent = driver === "redis" ? "ACL user" : "User";
   };
@@ -865,6 +869,7 @@ export function openConnectionDialog(existing: ConnectionConfig | null, onSaved:
     clientKeyPath: kafkaTls() ? inKKey.value.trim() || null : null,
     skipTlsVerify: kafkaTls() && chkKSkip.checked,
     showInternal: chkKInternal.checked,
+    schemaRegistry: regSec.value(),
   });
   const collectVault = (): VaultConfig =>
     vaultProfileId
@@ -900,7 +905,7 @@ export function openConnectionDialog(existing: ConnectionConfig | null, onSaved:
   const sslProblem = (): string | null => (sslShown() && inSslCert.value.trim() !== "" && inSslKey.value.trim() === "" ? "A client certificate needs its private key." : null);
   const sshProblem = (): string | null => (driver !== "sqlite" && driver !== "kafka" && chkSsh.checked && !sshId ? "Choose an SSH configuration for the tunnel (or turn the tunnel off)." : null);
   const formProblem = (): string | null =>
-    driver === "redis" && redisIndex() === null ? "Database index must be a whole number from 0 to 15." : sentinelProblem() ?? kafkaProblem() ?? vaultProblem() ?? sslProblem() ?? sshProblem();
+    driver === "redis" && redisIndex() === null ? "Database index must be a whole number from 0 to 15." : sentinelProblem() ?? kafkaProblem() ?? (driver === "kafka" ? regSec.problem() : null) ?? vaultProblem() ?? sslProblem() ?? sshProblem();
   const showErr = (el: HTMLElement, msg: string): void => {
     el.className = el.className.replace(/\b(ok|err|busy)\b/g, "").trim() + " err";
     clear(el);
@@ -1004,6 +1009,8 @@ export function openConnectionDialog(existing: ConnectionConfig | null, onSaved:
       const saved = await api.saveConnection(collect(), passwordArg(), sentinelPasswordArg(true));
       const tok = typedToken();
       if (tok !== null) await api.setVaultToken(saved.id, tok);
+      const regSecret = driver === "kafka" ? regSec.secretArg() : null;
+      if (regSecret !== null) await api.setRegistrySecret(saved.id, regSecret);
       close();
       onSaved(saved);
     } catch (e) {
@@ -1034,6 +1041,7 @@ export function openConnectionDialog(existing: ConnectionConfig | null, onSaved:
       vaultFields,
       sshSec,
       kafkaTlsFields,
+      regSec.el,
       fileFields,
       optionRow,
       sslFiles,
@@ -1054,6 +1062,7 @@ export function openConnectionDialog(existing: ConnectionConfig | null, onSaved:
   setDriver(driver, false);
   pick(color, false);
   for (const i of [inSslCa, inSslCert, inSslKey]) i.addEventListener("input", syncSsl);
+  inKCa.addEventListener("input", syncAuth);
   if (editing && authMethod === "vault" && vaultProfileId && !inVPath.value.trim()) {
     vaultResult.className = "test-result vault-result busy";
     vaultResult.textContent = "This connection has no Vault secret path yet — enter where its credentials live.";

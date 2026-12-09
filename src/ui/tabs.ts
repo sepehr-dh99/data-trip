@@ -1,7 +1,8 @@
 // What the shell needs from anything that lives in a capsule tab (SQL / Redis console, Redis key viewer).
 export interface TabPane {
-  /** v0.16: "ddl" = Show DDL tab, "design" = table designer. v0.17: sessions and DDL tabs are restored on launch, designers aren't. */
-  readonly kind: "console" | "key" | "topic" | "group" | "sessions" | "ddl" | "design";
+  /** v0.16: "ddl" = Show DDL tab, "design" = table designer. v0.17: sessions and DDL tabs are restored on launch, designers aren't.
+   *  v0.24: "diagram" = ERD diagram (not restored; its layout is saved on its own). */
+  readonly kind: "console" | "key" | "topic" | "group" | "sessions" | "ddl" | "design" | "diagram" | "performance" | "subject";
   readonly el: HTMLElement;
   /** Controls shown in the capsule while this tab is active (may be empty). */
   readonly controls: HTMLElement;

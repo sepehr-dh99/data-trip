@@ -10,7 +10,8 @@
 //! (its own error ignored) so a transaction the statements opened can't block `verify`. `verify` rows are
 //! compared as text (NULL = null, numbers in JSON form, booleans true / false), in order. `unchanged`: the
 //! listed tables ("*": every table of the namespace) have the same rows afterwards. `rollback: true`: `sql`
-//! runs between BEGIN and ROLLBACK, and every table must be unchanged afterwards.
+//! runs between BEGIN and ROLLBACK, and every table must be unchanged afterwards. `when: {sql, rows}` (v0.24): the
+//! line runs only on servers where that probe returns exactly those rows (others count as "not applicable").
 
 mod common;
 
@@ -142,6 +143,37 @@ async fn snap(
     Ok(out)
 }
 
+/// Expected rows of a `verify` / `when` item, as the contract compares them.
+fn want_rows(c: &Value) -> Result<Vec<Vec<Option<String>>>, String> {
+    Ok(c["rows"]
+        .as_array()
+        .ok_or("rows must be an array")?
+        .iter()
+        .map(|r| {
+            r.as_array()
+                .map(|cells| cells.iter().map(text).collect())
+                .unwrap_or_default()
+        })
+        .collect())
+}
+
+/// `when: {sql, rows}` (v0.24): the line only applies to servers where the probe returns exactly these rows
+/// (e.g. pg_stat_statements installed or not). Ok(false) = skipped on this server.
+async fn applies(ns: &Ns, case: &Case) -> Result<bool, String> {
+    let w = &case.v["when"];
+    if w.is_null() {
+        return Ok(true);
+    }
+    let sql = w["sql"].as_str().ok_or("when.sql must be a string")?;
+    let want = want_rows(w)?;
+    let mut conn = ns.conn().await;
+    let got = rows_of(&mut conn, sql)
+        .await
+        .map_err(|e| format!("when failed: {}\n  {}", e, sql));
+    conn.close().await;
+    Ok(got? == want)
+}
+
 async fn run_in(ns: &Ns, case: &Case) -> Result<(), String> {
     let v = &case.v;
     let mut conn = ns.conn().await;
@@ -217,16 +249,7 @@ async fn run_in(ns: &Ns, case: &Case) -> Result<(), String> {
     if let Value::Array(checks) = &v["verify"] {
         for c in checks {
             let sql = c["sql"].as_str().ok_or("verify.sql must be a string")?;
-            let want: Vec<Vec<Option<String>>> = c["rows"]
-                .as_array()
-                .ok_or("verify.rows must be an array")?
-                .iter()
-                .map(|r| {
-                    r.as_array()
-                        .map(|cells| cells.iter().map(text).collect())
-                        .unwrap_or_default()
-                })
-                .collect();
+            let want = want_rows(c).map_err(|e| format!("verify.{}", e))?;
             let got = rows_of(&mut conn, sql)
                 .await
                 .map_err(|e| format!("verify failed: {}\n  {}", e, sql))?;
@@ -250,9 +273,13 @@ async fn run_in(ns: &Ns, case: &Case) -> Result<(), String> {
     Ok(())
 }
 
-async fn run_case(t: &Target, case: &Case) -> Result<(), String> {
+/// Ok(false): the line's `when` probe didn't match this server (skipped).
+async fn run_case(t: &Target, case: &Case) -> Result<bool, String> {
     let ns = Ns::create(t).await;
-    let r = run_in(&ns, case).await;
+    let r = match applies(&ns, case).await {
+        Ok(true) => run_in(&ns, case).await.map(|_| true),
+        other => other,
+    };
     ns.drop().await;
     r
 }
@@ -283,7 +310,7 @@ async fn typescript_generated_sql_runs_as_expected() {
         }
     }
     let total = jobs.len();
-    let results: Vec<(String, Result<(), String>)> = futures::stream::iter(jobs)
+    let results: Vec<(String, Result<bool, String>)> = futures::stream::iter(jobs)
         .map(|(t, c)| async move {
             let label = format!("{} [{}] ({})", c.id, t.label, c.origin);
             (label, run_case(&t, c).await)
@@ -291,15 +318,20 @@ async fn typescript_generated_sql_runs_as_expected() {
         .buffer_unordered(6)
         .collect()
         .await;
+    let not_applicable = results
+        .iter()
+        .filter(|(_, r)| matches!(r, Ok(false)))
+        .count();
     let failures: Vec<String> = results
         .into_iter()
         .filter_map(|(label, r)| r.err().map(|e| format!("{}: {}", label, e)))
         .collect();
     eprintln!(
-        "TS SQL fixtures: {} run, {} failed, {} lines skipped (no server for their dialect)",
-        total,
+        "TS SQL fixtures: {} run, {} failed, {} lines skipped (no server for their dialect), {} not applicable (`when`)",
+        total - not_applicable,
         failures.len(),
-        skipped
+        skipped,
+        not_applicable
     );
     assert!(
         failures.is_empty(),
