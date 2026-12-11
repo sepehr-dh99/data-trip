@@ -1,5 +1,6 @@
 // Typed wrappers around shared operations. Contract: see CONTRACT.md.
 import { invoke } from "./platform";
+import type { CompareLabels, CompareOptions, CompareResult, ComparePart, MigrationScript, SchemaSnapshot, ScriptOptions } from "./ui/compareTypes";
 import type {
   ConnectionConfig,
   DatabaseNode,
@@ -214,6 +215,9 @@ export const api = {
   /** Raw workspace object from <config>/workspace.json ({} when none). Shape owned by src/ui/workspace.ts. */
   getWorkspace: () => call<Record<string, unknown>>("get_workspace"),
   saveWorkspace: (workspace: Record<string, unknown>) => call<null>("save_workspace", { workspace }),
+  /** v0.25: the user's saved-query library from <config>/saved_queries.json ({} when none); private per user on the hosted build. Shape owned by src/ui/savedModel.ts. */
+  getSavedQueries: () => call<Record<string, unknown>>("get_saved_queries"),
+  saveSavedQueries: (library: Record<string, unknown>) => call<null>("save_saved_queries", { library }),
   /** Deletes history older than `days` days (0 = keep forever, no-op). Returns the deleted count. */
   pruneHistory: (days: number) => call<number>("prune_history", { days }),
   /** Deletes the history of one connection, or all history when null. Returns the deleted count. */
@@ -272,6 +276,15 @@ export const api = {
   schemaRelations: (sessionId: string, parts: RelationPart[] | null = null) => call<Relations>("schema_relations", { sessionId, parts }),
   /** Desktop only: writes bytes given as hex (an exported diagram PNG) to a path from the save dialog. */
   writeBinaryFile: (path: string, hex: string) => call<null>("write_binary_file", { path, hex }),
+  // ── board AA: schema compare ──
+  /** One part of a schema's catalog snapshot (read-only catalog queries); a part that fails is in `errors`. */
+  schemaSnapshot: (sessionId: string, schema: string, parts: ComparePart[] | null = null) => call<SchemaSnapshot>("schema_snapshot", { sessionId, schema, parts }),
+  /** Pure: compares the two sides' snapshots (parts merged) and lists the changes that make the target like the source. */
+  schemaCompare: (source: SchemaSnapshot[], target: SchemaSnapshot[], options: CompareOptions, script: ScriptOptions, labels: CompareLabels) =>
+    call<CompareResult>("schema_compare", { source, target, options, script, labels }),
+  /** Pure: the migration script of the ticked changes (it is only ever opened in a console). */
+  schemaMigration: (source: SchemaSnapshot[], target: SchemaSnapshot[], options: CompareOptions, script: ScriptOptions, labels: CompareLabels, selected: string[]) =>
+    call<MigrationScript>("schema_migration", { source, target, options, script, labels, selected }),
   // ── v0.24 (board AC): performance insights ──
   /** Row estimate, total size and last analyze / autoanalyze of every table of the session's database (or one schema). Read-only. */
   tableStats: (sessionId: string, schema: string | null = null) => call<TableStat[]>("table_stats", { sessionId, schema }),

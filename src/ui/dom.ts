@@ -112,6 +112,8 @@ const ICONS: Record<string, string> = {
   layers: '<path d="M12 4l8.5 4.5L12 13 3.5 8.5z"/><path d="M3.5 12.500L12 17l8.5-4.500"/>',
   /** v0.24: schema registry subjects. */
   braces: '<path d="M8 4c-2 0-2.5 1-2.5 3v2c0 1.6-.8 3-2.5 3 1.7 0 2.5 1.4 2.5 3v2c0 2 .5 3 2.5 3M16 4c2 0 2.5 1 2.5 3v2c0 1.6.8 3 2.5 3-1.7 0-2.5 1.4-2.5 3v2c0 2-.5 3-2.5 3"/>',
+  /** v0.25: saved queries. */
+  bookmark: '<path d="M6 3h12v18l-6-4.5L6 21z"/>',
   diagram: '<rect x="2.5" y="3.5" width="8" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="8" height="7" rx="1.5"/><path d="M10.5 7h3a2 2 0 0 1 2 2v4.5"/>',
 };
 

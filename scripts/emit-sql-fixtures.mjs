@@ -47,6 +47,8 @@ const T = await import("../src/ui/sqlTemplates.ts");
 const R = await import("../src/ui/erdSql.ts");
 const PQ = await import("../src/ui/perfSql.ts");
 const PG_ = await import("../src/ui/perfGuard.ts");
+const SQF = await import("../src/ui/savedQueryFile.ts");
+const SQR = await import("../src/ui/savedRules.ts");
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const outDir = join(root, "target/sql-fixtures");
@@ -528,6 +530,33 @@ function erd(d) {
   }
 }
 
+// ================================================================ v0.25 saved queries (board AE)
+
+/** A saved query exported with a hostile header, then run the way a console runs it: the saved defaults (hostile text,
+ *  a negative number, a relative date) go through `substituteParams`. The header lines are SQL comments on every server
+ *  (the name tries to end its comment and drop a table: the guard table must survive), and the row holds the values. */
+function saved(d) {
+  const dd = drv(d);
+  const t = `dt_ts_saved ${d}`;
+  const guard = `dt_ts_saved_guard ${d}`;
+  const evil = `x\nDROP TABLE ${q(d, guard)}; --\r\nDELETE FROM ${q(d, guard)}\u2028;`;
+  const text = "O'Re\\illy; -- /* x */";
+  const body = `INSERT INTO ${q(d, t)} (id, v, n, created_at) VALUES (1, :v, :n, :day)`;
+  const sq = {
+    id: "q1", name: evil, folder: evil, scope: { kind: "any" }, description: evil, tags: [evil], sql: body, ask: true, star: true, chart: { type: "bar", x: evil },
+    params: [{ key: ":v", kind: "text", default: text, defaultNull: false }, { key: ":n", kind: "number", default: "-5", defaultNull: false }, { key: ":day", kind: "date", default: "today-10d", defaultNull: false }],
+    createdAt: 0, updatedAt: 0, lastRun: null,
+  };
+  const file = SQF.exportFile([sq], { engineOf: () => dd }).text;
+  const parsed = SQF.parseSavedFile(file, "x.sql").queries[0];
+  const now = new Date(2026, 0, 12, 12);
+  const tokens = P.scanParams(file, dd);
+  const values = Object.fromEntries(parsed.params.map((p) => [p.key, SQR.defaultValue(p, now)]));
+  const run = P.substituteParams(file, tokens, values, dd).sql;
+  const setup = [...table(d, t), drop(d, guard), `CREATE TABLE ${q(d, guard)} (id INT NOT NULL PRIMARY KEY)${charset(d)}`, `INSERT INTO ${q(d, guard)} (id) VALUES (1)`];
+  emit("saved", { id: `saved/export-run/${d}`, dialect: d, fixture: "none", setup, sql: [run], expect: "ok", verify: [{ sql: `SELECT v, n, ${dateText(d, "created_at")} FROM ${q(d, t)}`, rows: [[text, "-5", "2026-01-02"]] }, { sql: `SELECT COUNT(*) FROM ${q(d, guard)}`, rows: [["1"]] }] });
+}
+
 // ================================================================ v0.24 performance insights (board AC)
 // Every statement the Performance tab / Still running sends by itself, the guard's Add LIMIT rewrite and the console
 // actions (DROP INDEX, VACUUM, OPTIMIZE, REORGANIZE) on hostile names. Lines with `when` only run on servers where the
@@ -609,6 +638,7 @@ for (const d of DIALECTS) {
   designer(d);
   perf(d);
   erd(d);
+  saved(d);
   extractors(d);
   params(d);
   paging(d);

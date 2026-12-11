@@ -612,6 +612,17 @@ pub async fn save_workspace(state: &AppState, workspace: serde_json::Value) -> A
     state.profiles.save_workspace(&workspace).await
 }
 
+// ----- v0.25: saved queries (the user's library; private per user on the hosted build) -----
+
+/// Raw library object from `<config>/saved_queries.json` (`{}` when none). Shape owned by src/ui/savedModel.ts.
+pub async fn get_saved_queries(state: &AppState) -> AppResult<serde_json::Value> {
+    Ok(state.profiles.get_saved_queries().await)
+}
+
+pub async fn save_saved_queries(state: &AppState, library: serde_json::Value) -> AppResult<()> {
+    state.profiles.save_saved_queries(&library).await
+}
+
 /// Drops and re-opens the physical connection of every open session of the connection
 /// (fresh Vault credentials and SSH forward); sessions inside a transaction are skipped.
 pub async fn reconnect_connection(

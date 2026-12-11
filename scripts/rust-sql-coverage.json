@@ -12,7 +12,11 @@
       "src/fed_sql.rs",
       "src/store_sql.rs",
       "src/table_stats_sql.rs",
-      "src/query_fingerprint.rs"
+      "src/query_fingerprint.rs",
+      "src/schema_sql.rs",
+      "src/schema_canon.rs",
+      "src/schema_diff.rs",
+      "src/schema_migrate.rs"
     ],
     "crates/datatrip-import-format": [
       "src/sql.rs"

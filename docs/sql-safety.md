@@ -48,6 +48,13 @@ Legend for "Tests": **U** unit tests in the module's `*_tests.rs`, **I** integra
 | Cross-source schema lists `SELECT nspname FROM pg_catalog.pg_namespace`, `SELECT name FROM sys.schemas` | read | constant | U |
 | v0.24 relations catalog (ERD diagram, `relations.rs`): every FK with its rules — PG `pg_constraint` × `unnest(conkey, confkey)` (`confdeltype` / `confupdtype`), MySQL `KEY_COLUMN_USAGE` ⋈ `REFERENTIAL_CONSTRAINTS` (`DELETE_RULE` / `UPDATE_RULE`), SQL Server `sys.foreign_keys` (`*_referential_action_desc`), SQLite `pragma_foreign_key_list` (`on_delete` / `on_update`); indexes reuse the introspection queries | read the catalog | one SELECT each, no user text, same system filters as introspection; run through `Session::execute` (read-only guard); a failing part is reported, not fatal | U `catalog_tests` (guard under every lexing mode, `fk_rule`), `relations_tests`; I `sql_erd.rs` (FKs with CASCADE / SET NULL / RESTRICT, a self-reference, a composite key, a unique one-to-one key, hostile column name; indexes with unique / primary flags; read-only session; nothing changes) |
 
+### Schema compare (`schema_sql.rs`, `schema_canon.rs`, `schema_diff.rs`, `schema_migrate.rs`; board AA)
+
+| What | Effect | Invariants | Tests |
+|---|---|---|---|
+| Snapshot catalog queries per part and engine (`schema_sql.rs`) run by `schema_snapshot.rs` | read the catalog | one SELECT each, filtered by the compared schema as a string literal (SQLite: a quoted identifier); every statement passes the read-only guard under every lexing mode for hostile schema names and server versions | U `schema_sql_tests`; I `sql_schema_compare.rs` (the source is read through a read-only session) |
+| Canonical DDL, comparison, migration plan and script (`schema_canon.rs`, `schema_diff.rs`, `schema_migrate.rs`) | none: the script is text the user opens in a console | identifiers quoted per dialect (`schema_canon::ident`), string literals escaped per dialect, the own schema's qualifiers removed / retargeted only outside strings and comments; risky steps (data loss, narrowing, NOT NULL) never in the default selection; a change is left out when one it needs isn't ticked; drops of objects in the way come before, re-creates after | U `schema_canon_tests`, `schema_diff_tests`, `schema_migrate_tests` (golden parts per dialect, hostile names); I `sql_schema_compare.rs`: two namespaces per engine differ in every way, the migration with every change ticked runs on the target, a re-compare finds nothing, the target keeps its rows and the source namespace is unchanged |
+
 ### Statement routing (`db/sqlgen.rs`, `session.rs`)
 
 | Rule | Decides | Invariants | Tests |

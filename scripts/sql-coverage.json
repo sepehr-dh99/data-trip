@@ -19,7 +19,12 @@
     "src/ui/perfGuard.ts",
     "src/ui/perfSql.ts",
     "src/ui/perfHistory.ts",
-    "src/ui/erdSql.ts"
+    "src/ui/erdSql.ts",
+    "src/ui/savedQueryFile.ts",
+    "src/ui/savedRules.ts",
+    "src/ui/sqlScope.ts",
+    "src/ui/insightCore.ts",
+    "src/ui/insightSettings.ts"
   ],
   "tests": [
     "scripts/test-sql-safety.mjs",
@@ -33,6 +38,8 @@
     "scripts/test-ai-context.mjs",
     "scripts/test-sqlsplit.mjs",
     "scripts/test-perf.mjs",
-    "scripts/test-erd.mjs"
+    "scripts/test-erd.mjs",
+    "scripts/test-saved.mjs",
+    "scripts/test-insight.mjs"
   ]
 }

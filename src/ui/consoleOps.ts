@@ -5,7 +5,7 @@ import type { EditorView } from "@codemirror/view";
 import { api } from "../api";
 import type { ConnectionConfig, Driver, QueryResult, SchemaNode } from "../types";
 import { h } from "./dom";
-import { chipText, describeParams, mapParamError, nullHint, paramsSupported, positionalCount, scanParams, substituteParams } from "./params";
+import { chipText, describeParams, mapParamError, nullHint, paramsSupported, positionalCount, scanParams, substituteParams, validateParam } from "./params";
 import type { ParamInfo, ParamToken, ParamValue, RememberedParams, Substitution } from "./params";
 import { askParams, lastUsedNote } from "./paramsPopover";
 import { classifyStatement, estimateSql, formatEstimate, parseEstimate, prodOptions } from "./prodSafety";
@@ -35,6 +35,8 @@ export interface ParamContext {
   schemas: SchemaNode[];
   defaultSchema: string | null;
   memory: RememberedParams | null;
+  /** v0.25: values already chosen (a saved query's run prompt): when they cover every parameter and are valid, no popover. */
+  preset?: Record<string, ParamValue> | null;
   setMemory(m: RememberedParams): void;
   /** Dialect the literals are written in for a statement (cross-source statements: SQLite). */
   dialectFor(sql: string): Driver;
@@ -81,17 +83,20 @@ export async function prepareParams(ctx: ParamContext, stmts: string[]): Promise
         ? `${stmts.length} statements`
         : "statement";
   const mem = ctx.memory;
-  const ans = await askParams({
-    wrap: ctx.wrap,
-    view: ctx.view,
-    anchor: Math.max(0, Math.min(anchor, ctx.view.state.doc.length)),
-    subtitle: `${where} · ${styleText} parameter${params.length === 1 ? "" : "s"}`,
-    params,
-    values: mem?.values ?? {},
-    remember: mem ? mem.remember : true,
-    rememberNote: mem ? lastUsedNote(mem.at) : "",
-    action: ctx.action,
-  });
+  const pre = ctx.preset;
+  const ans = pre && params.every((p) => pre[p.key] && !validateParam(pre[p.key], p.columnType))
+    ? { values: pre, remember: false }
+    : await askParams({
+        wrap: ctx.wrap,
+        view: ctx.view,
+        anchor: Math.max(0, Math.min(anchor, ctx.view.state.doc.length)),
+        subtitle: `${where} · ${styleText} parameter${params.length === 1 ? "" : "s"}`,
+        params,
+        values: mem?.values ?? {},
+        remember: mem ? mem.remember : true,
+        rememberNote: mem ? lastUsedNote(mem.at) : "",
+        action: ctx.action,
+      });
   if (!ans) return null;
   // keep every value seen so far (other statements' parameters stay remembered)
   const values: Record<string, ParamValue> = { ...(mem?.values ?? {}), ...ans.values };

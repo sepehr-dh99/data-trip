@@ -141,6 +141,8 @@ export interface AppSettings {
   console: { showResults: ResultsMode; inlineRows: number };
   /** v0.24: Settings › Performance — pre-run warning, Still running, slow / regression marks (perfSettings.ts). */
   performance: PerfSettings;
+  /** v0.25: Settings › Code insight, stored as written; the lazy code-insight modules merge it (insightSettings.ts). */
+  insight: unknown;
 }
 
 export const FONT_STACKS: Record<EditorFont, string> = {
@@ -177,6 +179,7 @@ export function defaultSettings(): AppSettings {
     grid: { copyFormat: "tsv" },
     console: { showResults: "panel", inlineRows: DEFAULT_INLINE_ROWS },
     performance: defaultPerfSettings(),
+    insight: {},
   };
 }
 
@@ -307,6 +310,7 @@ export function mergeSettings(raw: unknown): AppSettings {
       inlineRows: Math.round(num(isObj(raw.console) ? raw.console.inlineRows : undefined, d.console.inlineRows, 1, 100)),
     },
     performance: mergePerfSettings(raw.performance),
+    insight: raw.insight ?? {},
   };
 }
 

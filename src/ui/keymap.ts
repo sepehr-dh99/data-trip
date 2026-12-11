@@ -37,7 +37,11 @@ export type ActionId =
   | "showDiagram"
   | "copyWithHeaders"
   | "toggleInlineResults"
-  | "performance";
+  | "performance"
+  | "saveQuery"
+  | "savedQueries"
+  | "goToDeclaration"
+  | "quickFix";
 
 export interface ActionInfo {
   id: ActionId;
@@ -78,6 +82,10 @@ export const ACTIONS: ActionInfo[] = [
   { id: "copyWithHeaders", name: "Copy with column names", grid: true },
   { id: "toggleInlineResults", name: "Toggle results under statements" },
   { id: "performance", name: "Performance insights" },
+  { id: "saveQuery", name: "Save query…" },
+  { id: "savedQueries", name: "Saved queries" },
+  { id: "goToDeclaration", name: "Go to declaration", editor: true },
+  { id: "quickFix", name: "Show quick fixes", editor: true },
 ];
 
 type Table = Record<ActionId, string>;
@@ -116,6 +124,12 @@ const DATATRIP: Table = {
   toggleInlineResults: "",
   // v0.24: Performance insights of the current data source; no default binding (board AC)
   performance: "",
+  // v0.25: Saved queries & quick charts (board AE): save the statement at the cursor; the library drawer
+  saveQuery: "Mod-Alt-S",
+  savedQueries: "Mod-Shift-L",
+  // v0.25: code insight (board AB) — ⌘B stays Toggle sidebar; ⌘/Ctrl-click also goes to the declaration
+  goToDeclaration: "F12",
+  quickFix: "Alt-Enter",
 };
 
 export const PRESETS: Record<KeymapPreset, Table> = {
