@@ -237,6 +237,11 @@ ipc! {
         state: State<'_, AppState>,
         workspace: serde_json::Value,
     ) -> () => (&state, workspace);
+    fn get_saved_queries(state: State<'_, AppState>) -> serde_json::Value => (&state);
+    fn save_saved_queries(
+        state: State<'_, AppState>,
+        library: serde_json::Value,
+    ) -> () => (&state, library);
     fn reconnect_connection(
         state: State<'_, AppState>,
         connection_id: String,

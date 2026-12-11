@@ -62,11 +62,19 @@ export type MenuCommand =
   | "snippets"
   | "showDdl"
   | "showDiagram"
+  | "compareSchemas"
   | "importData"
   | "newTable"
   | "designTable"
   | "copySelectionAs"
-  | "toggleInlineResults";
+  | "toggleInlineResults"
+  | "goToDeclaration"
+  | "quickFix"
+  | "showProblems"
+  | "saveQuery"
+  | "savedQueries"
+  | "importSavedQueries"
+  | "exportSavedQueries";
 
 export interface AppMenuEntry {
   id?: MenuCommand;

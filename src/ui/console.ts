@@ -29,7 +29,6 @@ import type { FedCompletion, FedHooks, FedMark } from "./editor";
 import { shortcutLabel } from "./keymap";
 import { canFormat, formatSql as formatSqlText } from "./sqlFormat";
 import type { WsConsole } from "./workspace";
-import { openExportDialog } from "./exportDialog";
 import { FilterBar } from "./filterBar";
 import type { FilterState } from "./filterBar";
 import { toast } from "./toast";
@@ -44,7 +43,7 @@ import { searchPathSql } from "./sqlTemplates";
 import { confirmWrites, paramBar, paramError, prepareParams, runExplain } from "./consoleOps";
 import type { ParamRun, PreparedRun } from "./consoleOps";
 import { parseRemembered } from "./params";
-import type { RememberedParams } from "./params";
+import type { ParamValue, RememberedParams } from "./params";
 import { closeParamsPopover } from "./paramsPopover";
 import { confirmProdCommands, confirmProdEdits, prodBar } from "./prodUi";
 import { updateSettings } from "./settings";
@@ -53,6 +52,10 @@ import type { ResultsMode } from "./inlineResults";
 import { buildInlineBlock, setInlineRunning } from "./inlineView";
 import type { InlineBlockSpec } from "./inlineView";
 import type { Runnable } from "./editor";
+import type { ChartConfig } from "./chartConfig";
+import type { ChartPane } from "./chartPane";
+import type { InsightHandle } from "./codeInsight";
+import type { OpenConsoleOpts } from "./explorer";
 
 // v0.24: slow query detection loads with the first run (keeps the initial web bundle small)
 const perfConsole = () => import("./perfConsole");
@@ -84,13 +87,19 @@ export interface ConsoleHost {
   reconnect(connId: string): Promise<void>;
   /** v0.24: Sessions & locks of a data source (Still running → blocked by another session). */
   openSessions?(connId: string): void;
+  /** v0.25: Quick charts › Save chart with the saved query / Save query with chart… (savedUi.ts, loaded on use). */
+  saveChart?(req: { savedId: string | null; chart: ChartConfig; sql: string; console: ConsolePane }): Promise<boolean>;
   /** v0.24: the History panel on one entry (the slow chip of a result). */
   showHistoryEntry?(entryId: number): void;
   /** v0.24: brings this console to the front (notice of a long run that ended in the background). */
   focusConsole?(c: ConsolePane): void;
+  /** v0.25 (board AB): go to declaration — opens explorer nodes, selects `want` (false = not in the tree). */
+  revealInExplorer?(keys: string[], want: string): boolean;
+  /** v0.25: hover card › Open data. */
+  openConsole?(connId: string, o: OpenConsoleOpts): void;
 }
 
-interface ResultItem {
+export interface ResultItem {
   tab: HTMLElement;
   view: HTMLElement;
   sql: string;
@@ -121,6 +130,15 @@ interface ResultItem {
   /** v0.21: "Under statements": the editor anchor of this result's block, and the block's element. */
   inlineKey?: number;
   inlineEl?: HTMLElement;
+  /** v0.25: Quick charts: the chart view over the grid, its settings, whether it was showing (a hibernated grid reopens it). */
+  chart?: ChartPane;
+  chartCfg?: ChartConfig | null;
+  chartOpen?: boolean;
+  chartLoading?: boolean;
+  /** v0.25: the saved query this result came from (Save chart with it). */
+  saved?: { id: string; name: string };
+  /** v0.25: when the statement ran (chart subtitle). */
+  ranAt?: number;
 }
 
 /** v0.21: result ids of inline blocks (a new id = a new block DOM). */
@@ -306,6 +324,8 @@ export class ConsolePane implements TabPane {
   private btnExplain: HTMLButtonElement;
   /** v0.16: parameter values of this console (persisted with the workspace when "Remember" is on). */
   private paramMemory: RememberedParams | null = null;
+  /** v0.25: set while a saved query runs (consoleSaved.ts): the values from its run prompt, its chart, its identity. */
+  private sv: { preset: Record<string, ParamValue> | null; chart: ChartConfig | null; ref: { id: string; name: string } } | null = null;
   /** v0.16: chips of the active result's parameter values. */
   private paramBarEl: HTMLElement = h("div", { class: "pr-host", hidden: true });
   /** v0.16: PRODUCTION · <name> bar. */
@@ -462,6 +482,7 @@ export class ConsolePane implements TabPane {
     this.showEmptyResults();
     this.updateSchema();
     this.loadSchema();
+    this.startInsight();
     if (driver === "kafka") void loadOverview(connId);
     this.editorWrap.addEventListener("focusin", () => (this.lastUse = Date.now()));
     this.mode = getSettings().console.showResults;
@@ -507,6 +528,7 @@ export class ConsolePane implements TabPane {
     const g = it.grid;
     if (!g || !g.el.parentNode) return;
     const state = g.viewState();
+    if (it.chart) void import("./consoleSaved").then((m) => m.sleepChart(it)); // the chart lives inside the grid
     const slot = h("div", { class: "r-hib", "aria-hidden": "true" });
     const isView = it.view === g.el;
     if (isView && g.el.classList.contains("hidden")) slot.classList.add("hidden");
@@ -564,6 +586,7 @@ export class ConsolePane implements TabPane {
     if (isView) it.view = grid.el;
     it.hib = undefined;
     if (hib.state && hib.released === null) grid.restoreView(hib.state);
+    if (it.chartOpen) void import("./consoleSaved").then((m) => m.openChart(this, it, it.chartCfg ?? null));
     return grid;
   }
 
@@ -877,6 +900,18 @@ export class ConsolePane implements TabPane {
     if (!e) return;
     const def = this.schema ?? store.defaultSchemaFor(this.connId, this.database) ?? this.session?.defaultSchema ?? null;
     this.editor.setSchema(buildCompletionSchema(this.schemas(), def), e.config.driver);
+    this.insight?.refresh();
+  }
+
+  /** v0.25 (board AB): code insight — completion, inspections, hover, go to (codeInsight.ts, loaded lazily). */
+  insight: InsightHandle | null = null;
+  private startInsight(): void {
+    void import("./codeInsight")
+      .then((m) => {
+        if (!this.alive || this.insight) return;
+        this.insight = m.attachInsight(this.editor, this.host, () => ({ connId: this.connId, database: this.database, schema: this.schema ?? this.session?.defaultSchema ?? null }));
+      })
+      .catch(() => undefined);
   }
 
   /** Makes sure the database's introspection is loaded for completion. */
@@ -1014,6 +1049,8 @@ export class ConsolePane implements TabPane {
     this.ai.dispose();
     this.prod.dispose();
     closeParamsPopover();
+    this.insight?.destroy();
+    this.insight = null;
     this.editor.destroy();
     if (s) {
       if (!this.autoCommit) await api.rollback(s.sessionId).catch(() => undefined);
@@ -1149,6 +1186,11 @@ export class ConsolePane implements TabPane {
       return;
     }
     await this.runList(all, { anchors: stmts });
+  }
+
+  private hookSaved(last: boolean): void {
+    const it = this.items[this.items.length - 1];
+    void import("./consoleSaved").then((m) => m.afterSaved(this, it, last));
   }
 
   private setRunning(on: boolean, text: string): void {
@@ -1299,6 +1341,7 @@ export class ConsolePane implements TabPane {
             if (counted) autoCount = counted;
             this.markSlow(sql);
             this.tagParams(prepared.info[i]);
+            if (this.sv) this.hookSaved(i === stmts.length - 1);
             this.trackTx(sql);
             if (!this.isLineBased && /^\s*(create|alter|drop|rename)\b/i.test(sql)) schemaTouched = true;
             if (this.isKafka && /^\s*(create|delete)\s+topic\b/i.test(sql)) void loadOverview(this.connId, true);
@@ -1644,6 +1687,7 @@ export class ConsolePane implements TabPane {
       },
       onExport: (fromMenu) => this.exportItem(item(), fromMenu === true),
       onHeaderSort: (col, append) => this.headerSort(item(), col, append),
+      onChart: () => void import("./consoleSaved").then((m) => m.openChart(this, item())),
     });
     g.onPage((offset, size) => void this.loadPage(item(), offset, size));
     g.onCountRows(() => void this.countRows(item()));
@@ -1676,6 +1720,7 @@ export class ConsolePane implements TabPane {
     ref = this.addItem(total > 1 ? `Result ${n}` : "Result", sql, grid.el, "rows");
     ref.grid = grid;
     ref.last = res;
+    ref.ranAt = Date.now();
     ref.maxRows = maxRows;
     ref.paging = paging;
     if (paging) grid.setPaging(paging);
@@ -2205,6 +2250,7 @@ export class ConsolePane implements TabPane {
         schemas: this.schemas(),
         defaultSchema: this.currentSchemaName(),
         memory: this.paramMemory,
+        preset: this.sv?.preset,
         setMemory: (m) => {
           this.paramMemory = m;
           this.host.onWorkspace();
@@ -2506,7 +2552,7 @@ export class ConsolePane implements TabPane {
       sql = null;
       reason = "Only a SELECT result can be re-run for all rows";
     }
-    openExportDialog({
+    void import("./exportDialog").then((m) => m.openExportDialog({
       driver,
       columns: snap.columns,
       rows: snap.rows,
@@ -2516,7 +2562,7 @@ export class ConsolePane implements TabPane {
       allDisabledReason: reason,
       getSessionId: async () => (await this.ensureSession()).sessionId,
       preferSelection: fromMenu,
-    });
+    }));
   }
 
   /** Qualified, dialect-quoted table of a simple single-table SELECT, else null. */

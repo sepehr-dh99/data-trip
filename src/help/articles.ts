@@ -829,6 +829,19 @@ On an editable result, **✎ Edit** opens the value in an editor. JSON is checke
     related: ["table-designer"],
   },
   {
+    id: "smart-editor",
+    topic: "console",
+    title: "Code insight: completion, inspections, go to",
+    lead: "SQL consoles complete tables and columns from the loaded schema, check statements as you type and explain names on hover. Settings › Code insight turns each part on or off.",
+    body: `- **JOIN completion**: after \`JOIN\` the tables linked by a foreign key to a table already in FROM come first, with an alias and the ON condition filled in (one suggestion per key path); then every other table. {bind:Enter} inserts, {bind:Tab} inserts and selects the condition. Aliases are initials that never clash with ones in use.
+- **Columns**: after \`alias.\` you get that table's columns with type, PK / FK and nullability (default, FK target and the column comment beside the list). A bare name found in several joined tables is offered qualified (\`p.amount\`, \`r.amount\`). CTEs and subqueries are understood; tables outside the default schema come schema-qualified.
+- **Inspections** run locally on the cached schema (nothing is sent to the server): unknown table or column (with "did you mean" and **Refresh schema**), ambiguous column, UPDATE / DELETE without WHERE, SELECT * on a large table (row estimate from the catalog, from 1M rows — 100k on production data sources), comparison with NULL, column missing from GROUP BY (off for SQLite), unused alias. Errors are red, warnings amber, hints dotted or faded; the chips at the editor's bottom right open the **Problems** list.
+- **Quick fixes**: click an underline (or {key:quickFix} at the caret) for the message and its fixes; {bind:Alt-Shift-Enter} applies the first one. Fixes only edit the text — nothing runs, and running is never blocked: risky statements still ask first.
+- **Hover** a table, column or alias for what the catalog knows (row estimate, size, keys, indexes, comment). {modkey}-click or {key:goToDeclaration} goes to the declaration — the explorer, or its DDL (a setting); {bind:Shift-F6} renames an alias in the statement.`,
+    keywords: "completion autocomplete intellisense join foreign key alias inspection lint problem quick fix hover go to declaration definition f12 rename alias code insight",
+    related: ["show-ddl", "erd-diagram"],
+  },
+  {
     id: "import-data",
     topic: "results",
     title: "Import data from CSV or JSON",
@@ -878,6 +891,40 @@ Rows are written with bound parameters in multi-row INSERTs, kept under each ser
     keywords: "erd diagram entity relationship schema foreign keys relations crow foot model visualize er mermaid dbml plantuml png svg export layout",
     tryIt: { label: "Show diagram", command: "showDiagram" },
     related: ["show-ddl", "table-designer"],
+  },
+  {
+    id: "schema-compare",
+    topic: "results",
+    title: "Schema compare & migration script",
+    lead: "Right-click a schema (MySQL / SQLite: a database) › Compare schema with…, or ⌘K › Compare schemas…: two schemas of the same engine side by side, and the script that makes one like the other.",
+    body: `**Source** is how it should be, **target** is what the script would change: two data sources of the same engine (PostgreSQL, MySQL / MariaDB, SQL Server, SQLite), or two schemas in one. Only catalog queries run — no data is read, nothing changes.
+
+- **Compare** picks what is compared (tables, columns, indexes, constraints, views, functions & procedures, sequences, triggers); **Ignore** whitespace and comments in bodies, collation, column order, or constraint / index names (then they are matched by definition). Owners and grants are never compared. A part that can't be read (a timeout, a permission) shows **Retry** or **Compare without it**.
+- **Differences**: grouped by kind — **+** only in the source (would be created), **−** only in the target (would be dropped), **≠** different. Pick an object for a side-by-side diff of its DDL in a canonical form (one clause per line), with the changed part of a line highlighted; **Next difference** steps through them.
+- **Migration script**: the steps that make the target like the source (or the reverse). Everything that removes or narrows — DROP TABLE / COLUMN, a narrower type, NOT NULL on existing rows — is red and **unticked** until you tick it; steps that need each other tick together. Renamed columns show as drop + add. **Pre-checks** are read-only counts that tell whether a risky step would fail. The order handles dependencies: foreign keys, views and triggers in the way are dropped first and created again after; tables before the keys between them.
+- **Open in console** puts the script in a new console on the target — it never runs by itself. On a production data source it opens under the PRODUCTION bar, where Run asks for confirmation (and the name, for DROP). **Copy** and **Save .sql…** too.
+- PostgreSQL, SQL Server and SQLite scripts run in one transaction; MySQL commits each DDL statement on its own. SQLite can't alter a table in place: it is rebuilt (copy → drop → rename). SQL Server modules (views, functions, triggers) are created with \`CREATE OR ALTER\` through \`sp_executesql\`.
+- When DDL runs on either side the comparison is marked out of date: **Re-compare** shows what was resolved and what you left.
+
+> **Save as comparison profile** keeps the pair (data sources, database, schema) and the options on this computer — never passwords. Profiles show up under Saved comparisons and in ⌘K as “Compare: …”. MySQL trigger / routine bodies with several statements and SQLite triggers are written with DELIMITER / as one statement: run them with **Run SQL file…** (the console splits at every ;).`,
+    keywords: "schema compare diff migration sync stage production drift alter script deploy differences ddl",
+    tryIt: { label: "Compare schemas…", command: "compareSchemas" },
+    related: ["erd-diagram", "show-ddl", "table-designer"],
+  },
+  {
+    id: "saved-queries",
+    topic: "console",
+    title: "Saved queries & quick charts",
+    lead: "{key:saveQuery} saves the statement at the cursor as a named query; {key:savedQueries} opens the library beside the console. Results can be charted.",
+    body: `- **Save**: name, folder, where it may run (this data source, any data source of the same engine, any), description, tags, and the parameters found in the SQL (\`:name\`, \`?\`, \`$1\`) with defaults — a date default can be relative (\`today-30d\`). Saved queries are stored in **your own workspace** (on the web build: private to your account), never in a database, and never run by themselves.
+- **Library** (bookmark button): search over names, tags, descriptions and SQL; Favourites, Recently run, folders. Click a row for details, double-click to run, ⋯ for Edit, Rename, Duplicate, Move, Export, Delete (with Undo). "Runs here" hides queries saved for another engine.
+- **Run** asks only for what it needs: the data source when several could run it, and the parameters, prefilled with the defaults (tick **Make these the query's defaults** to keep new ones). The result opens in a new console tab named after the query and goes through the normal run path: the production confirmation, risky-statement check and slow-query guard all still apply. Values are bound as quoted literals, never pasted into the SQL.
+- **⌘K** finds saved queries: ↵ runs (asking for parameters when the query asks), ⌥↵ opens it in a console, ⌘↵ runs with the defaults.
+- **Import / export**: plain \`.sql\` files whose header is SQL comments (name, folder, runs-on, description, tags, parameters, chart), so they run anywhere and diff well in git. Several queries can share one file. Import tells new, changed and identical queries apart and asks Replace / Keep both / Skip; a file without a header comes in named after the file.
+- **Charts**: the **Chart** button in a result's toolbar picks a chart from the column types (date + number → line, text + number → bars with the top 8 + Others, two numbers → scatter, one value → a big number); change X / Y, series, aggregation, date bucket, sort, top N and NULL handling. **Load all** charts up to 50,000 rows (one read-only SELECT is run again). **Copy ▾** puts the chart on the clipboard as PNG or SVG (dark, light or transparent background) or its data as text. **Save chart with the query** makes it open on the chart next time.`,
+    keywords: "saved queries library favourites bookmark folders import export sql file header git charts chart quick chart bar line pie scatter png svg parameters defaults palette",
+    tryIt: { label: "Open saved queries", command: "savedQueries" },
+    related: ["snippets", "consoles"],
   },
 ];
 

@@ -2,7 +2,7 @@
 // already-loaded metadata) and open tabs. Fuzzy filter, ↑↓ to move, ↵ to run, Esc to close.
 import { clear, h, icon } from "./dom";
 
-export type PaletteGroup = "Actions" | "Data sources" | "Tables" | "Open tabs" | "Recent files" | "Recent diagrams";
+export type PaletteGroup = "Actions" | "Saved queries" | "Data sources" | "Tables" | "Open tabs" | "Recent files" | "Recent diagrams";
 
 export interface PaletteItem {
   group: PaletteGroup;
@@ -17,12 +17,15 @@ export interface PaletteItem {
   keywords?: string;
   disabled?: boolean;
   run: () => void;
+  /** v0.25: ⌥↵ (saved queries: open in a console) and ⌘↵ (run with the defaults); without them ↵ is all there is. */
+  alt?: () => void;
+  mod?: () => void;
 }
 
-const GROUP_ORDER: PaletteGroup[] = ["Actions", "Data sources", "Open tabs", "Recent files", "Recent diagrams", "Tables"];
+const GROUP_ORDER: PaletteGroup[] = ["Actions", "Saved queries", "Data sources", "Open tabs", "Recent files", "Recent diagrams", "Tables"];
 /** Rows per group: without a query tables stay short; with one, enough to scroll. */
-const LIMIT_EMPTY: Record<PaletteGroup, number> = { Actions: 60, "Data sources": 12, "Open tabs": 12, "Recent files": 5, "Recent diagrams": 4, Tables: 8 };
-const LIMIT_QUERY: Record<PaletteGroup, number> = { Actions: 30, "Data sources": 20, "Open tabs": 20, "Recent files": 10, "Recent diagrams": 10, Tables: 60 };
+const LIMIT_EMPTY: Record<PaletteGroup, number> = { Actions: 60, "Saved queries": 5, "Data sources": 12, "Open tabs": 12, "Recent files": 5, "Recent diagrams": 4, Tables: 8 };
+const LIMIT_QUERY: Record<PaletteGroup, number> = { Actions: 30, "Saved queries": 30, "Data sources": 20, "Open tabs": 20, "Recent files": 10, "Recent diagrams": 10, Tables: 60 };
 
 /**
  * Fuzzy score of `text` for query `q` (both lower case): every query character must appear in order. Higher is
@@ -49,17 +52,24 @@ export function fuzzyScore(text: string, q: string): number {
 }
 
 let openEl: HTMLElement | null = null;
+/** v0.25: adds items to the open palette (saved queries load after it opened). */
+let addItems: ((more: PaletteItem[]) => void) | null = null;
+
+export function addPaletteItems(more: PaletteItem[]): void {
+  addItems?.(more);
+}
 
 export function isPaletteOpen(): boolean {
   return openEl !== null;
 }
 
 /** Opens the palette over the app; `items` is read once (call again to refresh). */
-export function openPalette(items: PaletteItem[], placeholder = "Type a command, table or data source…"): void {
+export function openPalette(initial: PaletteItem[], placeholder = "Type a command, table or data source…"): void {
   if (openEl) {
     openEl.querySelector<HTMLInputElement>("input")?.focus();
     return;
   }
+  let items = initial;
   const restoreFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const input = h("input", { class: "pal-input", type: "text", placeholder, spellcheck: false, autocomplete: "off", "aria-label": "Search commands", role: "combobox", "aria-expanded": "true", "aria-controls": "dt-palette-list" });
   const list = h("div", { class: "pal-list", id: "dt-palette-list", role: "listbox", "aria-label": "Commands" });
@@ -71,7 +81,7 @@ export function openPalette(items: PaletteItem[], placeholder = "Type a command,
       { class: "palette", role: "dialog", "aria-modal": "true", "aria-label": "Command palette" },
       h("label", { class: "pal-search" }, icon("search", 16), input),
       list,
-      h("div", { class: "pal-foot" }, h("span", null, "↑↓ move"), h("span", null, "↵ run"), h("span", null, "esc close"), h("span", { class: "spacer" }), h("span", null, "Every action, with its shortcut")),
+      h("div", { class: "pal-foot" }, h("span", null, "↑↓ move"), h("span", null, "↵ run"), h("span", null, "esc close"), h("span", { class: "spacer" }), h("span", null, "Every action, with its shortcut · ⌥↵ / ⌘↵ for saved queries")),
     ),
   );
   let shown: PaletteItem[] = [];
@@ -82,15 +92,17 @@ export function openPalette(items: PaletteItem[], placeholder = "Type a command,
     if (!openEl) return;
     window.removeEventListener("keydown", onKey, true);
     openEl = null;
+    addItems = null;
     overlay.classList.add("leaving");
     window.setTimeout(() => overlay.remove(), 140);
     if (refocus && restoreFocus?.isConnected) restoreFocus.focus();
   };
-  const run = (it: PaletteItem | undefined): void => {
+  const run = (it: PaletteItem | undefined, how: "run" | "alt" | "mod" = "run"): void => {
     if (!it || it.disabled) return;
     close(true);
     // After the overlay is gone, so the action's own dialogs and focus win.
-    window.setTimeout(() => it.run(), 0);
+    const f = (how === "alt" ? it.alt : how === "mod" ? it.mod : undefined) ?? it.run;
+    window.setTimeout(() => f(), 0);
   };
   const paintSel = (): void => {
     rows.forEach((r, i) => {
@@ -165,12 +177,16 @@ export function openPalette(items: PaletteItem[], placeholder = "Type a command,
     } else if (e.key === "Enter") {
       e.preventDefault();
       e.stopPropagation();
-      run(shown[sel]);
+      run(shown[sel], e.altKey ? "alt" : e.metaKey || e.ctrlKey ? "mod" : "run");
     } else if (e.key === "Tab") {
       e.preventDefault();
     }
   };
   input.addEventListener("input", render);
+  addItems = (more) => {
+    items = [...items, ...more];
+    render();
+  };
   overlay.addEventListener("pointerdown", (e) => {
     if (e.target === overlay) close(true);
   });

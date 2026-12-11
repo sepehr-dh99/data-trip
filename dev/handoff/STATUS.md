@@ -14,9 +14,9 @@ Nothing here has been compiled by CI yet.
 | Z | ERD — schema diagram | erd.py | **Implemented** (wave 1, complete; report below) |
 | AC | Performance insights & slow query detection | perf.py (+ paykit.py) | **Implemented** (wave 1, complete) |
 | AD | Kafka Schema Registry | schemareg.py | **Implemented** (wave 1, complete) |
-| AA | Schema compare | schemacompare.py | Not started (wave 2) — reuse ERD's `schema_relations` / relations.rs / erdModel.ts |
-| AB | Smarter SQL editor | smarteditor.py | Not started (wave 2) — uses AC's `table_stats` + src/ui/tableStats.ts |
-| AE | Saved queries & quick charts | savedcharts.py | Not started (wave 2) |
+| AA | Schema compare | schemacompare.py | **Implemented** (wave 2) |
+| AB | Smarter SQL editor | smarteditor.py | **Implemented** (wave 2) |
+| AE | Saved queries & quick charts | savedcharts.py | **Implemented** (wave 2) |
 
 Owner's approved answers to the boards' open questions:
 1. ERD double-click opens data. 2. Diagram layouts saved locally per data source (+ database + scope).

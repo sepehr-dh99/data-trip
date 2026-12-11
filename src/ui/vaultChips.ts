@@ -1,7 +1,7 @@
 // Always-visible Vault token chips (sidebar), the anchored "paste new token" popover and the
 // global "paste a token anywhere" prompt. Replacing an expired token is one paste.
 import { clear, errMsg, h, icon } from "./dom";
-import { openVaultProfilesDialog } from "./vaultDialog";
+import { openVaultProfiles } from "./vaultLazy";
 import { fmtRemaining, isOidcCancel, statusText, statusTone, VAULT_TOKEN_RE, vaults } from "./vault";
 import { toast } from "./toast";
 
@@ -238,7 +238,7 @@ export function openTokenPopover(profileId: string, anchor: HTMLElement): void {
   };
   manage.onclick = () => {
     close();
-    openVaultProfilesDialog({ select: profileId });
+    openVaultProfiles({ select: profileId });
   };
   const signIn = h("button", { class: "btn primary sm oidc-signin", type: "button" }, "Sign in");
   signIn.onclick = async () => {
@@ -332,7 +332,7 @@ export function showTokenPastePrompt(token: string): void {
             type: "button",
             onclick: () => {
               done();
-              openVaultProfilesDialog({ newWithToken: token });
+              openVaultProfiles({ newWithToken: token });
             },
           },
           icon("plus", 13),

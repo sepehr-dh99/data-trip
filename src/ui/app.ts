@@ -11,6 +11,7 @@ import { brandMark, clear, copyText, errMsg, h, icon } from "./dom";
 import { Explorer } from "./explorer";
 import type { OpenConsoleOpts } from "./explorer";
 import { HistoryPanel } from "./history";
+import type { SavedController } from "./savedUi";
 import { GroupPane } from "./kafkaGroup";
 import { SessionsPane } from "./sessionsPane";
 import type { PerfPane } from "./perfPane";
@@ -26,13 +27,13 @@ import { formatBinding, matchAction, shortcutLabel } from "./keymap";
 import { listenNativeMenu, showAppMenu } from "./appMenu";
 import { getPlatform, hasNativeMenu, isDesktop, listen, preferences, setUnsavedFilesCheck } from "../platform";
 import type { AppMenuEntry, AppMenuSection, MenuCommand } from "./appMenu";
-import { isPaletteOpen, openPalette } from "./palette";
+import { addPaletteItems, isPaletteOpen, openPalette } from "./palette";
 import type { PaletteItem } from "./palette";
 import { pickCrossSources } from "./crossSource";
 import { FED_DRIVERS } from "./federation";
 import { closeMenu } from "./menu";
 import { openTableSql } from "./sqlTemplates";
-import { openVaultProfilesDialog } from "./vaultDialog";
+import { openVaultProfiles } from "./vaultLazy";
 import { openSshProfilesDialog } from "./sshDialog";
 import { Navigator } from "./navigator";
 import { openScopePicker } from "./scopePicker";
@@ -51,6 +52,7 @@ import { checkForUpdates, initUpdates, setBeforeRestart } from "./updates";
 import { initDataTools } from "./dataTools";
 import { importData, openDesigner, showDdl } from "./dataActions";
 import { diagramPaletteItems, openDiagramFromContext } from "./erdOpen";
+import { openCompare } from "./explorer";
 import type { Workspace, WsSessions, WsTab } from "./workspace";
 import { DdlPane } from "./ddlPane";
 import { visibleGrid } from "./grid";
@@ -105,6 +107,10 @@ export class App {
   private selectedConn: string | null = null;
   private prevStatus = new Map<string, string>();
   private btnHistory!: HTMLButtonElement;
+  /** v0.25: Saved queries & quick charts load on first use (savedUi.ts). */
+  private btnSaved!: HTMLButtonElement;
+  private saved: SavedController | null = null;
+  private savedLoading: Promise<SavedController> | null = null;
   private shell!: HTMLElement;
   private capsule!: HTMLElement;
   private sheetEl!: HTMLElement;
@@ -436,7 +442,7 @@ export class App {
       else if (t instanceof DdlPane) tabs.push({ kind: "ddl", key, name, connId: t.connId, title: t.title, database: t.target.database, ddl: t.snapshot() });
     }
     // Every open tab but table designers (v0.17: not restored) has an entry, so indexes match.
-    const savedTabs = this.tabs.filter((t) => t.kind !== "design" && t.kind !== "diagram" && t.kind !== "performance" && t.kind !== "subject");
+    const savedTabs = this.tabs.filter((t) => t.kind !== "design" && t.kind !== "diagram" && t.kind !== "performance" && t.kind !== "subject" && t.kind !== "compare");
     const active = this.active && tabs.length === savedTabs.length ? savedTabs.indexOf(this.active) : -1;
     return { version: 1, tabs, active };
   }
@@ -551,6 +557,11 @@ export class App {
       { class: "cap-icon", type: "button", title: `Query history (${MOD}Shift+H)`, "aria-label": "Query history", "aria-pressed": "false", onclick: () => this.toggleHistory() },
       icon("clock", 16),
     );
+    this.btnSaved = h(
+      "button",
+      { class: "cap-icon", type: "button", title: `Saved queries (${shortcutLabel("savedQueries")})`, "aria-label": "Saved queries", "aria-pressed": "false", onclick: () => this.savedCmd("savedQueries") },
+      icon("bookmark", 16),
+    );
     const capsule = h(
       "div",
       { class: "capsule", role: "toolbar", "aria-label": "Console" },
@@ -561,6 +572,7 @@ export class App {
       this.capSep2,
       this.capActions,
       this.btnHistory,
+      this.btnSaved,
     );
     this.capsule = capsule;
 
@@ -659,7 +671,42 @@ export class App {
     return btn;
   }
 
+  /** v0.25: the saved-queries code (drawer, dialogs, run, files) loads the first time something needs it. */
+  private savedCtl(): Promise<SavedController> {
+    return (this.savedLoading ??= import("./savedUi").then((m) => {
+      const ctl = m.createSaved({
+        currentConnId: () => this.active?.connId ?? this.selectedConn,
+        activeConsole: () => this.activeConsole(),
+        openConsole: (id, o) => this.openConsole(id, o),
+        drawerClosed: () => this.syncSaved(),
+      });
+      this.sheetEl.append(ctl.drawerEl);
+      return (this.saved = ctl);
+    }));
+  }
+
+  private syncSaved(): void {
+    const on = this.saved?.isOpen() ?? false;
+    this.btnSaved.classList.toggle("on", on);
+    this.btnSaved.setAttribute("aria-pressed", String(on));
+  }
+
+  /** Saved queries menu / palette / key commands (savedUi.ts has the dispatcher). */
+  private savedCmd(id: string): void {
+    void this.savedCtl()
+      .then((ctl) => {
+        if (id === "savedQueries" && !ctl.isOpen() && this.history.isOpen()) this.toggleHistory();
+        ctl.command(id);
+        this.syncSaved();
+      })
+      .catch((err) => toast(errMsg(err), "error"));
+  }
+
   private toggleHistory(): void {
+    if (!this.history.isOpen() && this.saved?.isOpen()) {
+      this.saved.command("savedQueries");
+      this.syncSaved();
+    }
     const open = this.history.toggle();
     this.btnHistory.classList.toggle("on", open);
     this.btnHistory.setAttribute("aria-pressed", String(open));
@@ -694,12 +741,20 @@ export class App {
     focusConsole: (c) => {
       if (this.tabs.includes(c)) this.activate(c);
     },
+    // v0.25 (board AB): go to declaration / Open data from the SQL editor's hover cards
+    revealInExplorer: (keys, want) => {
+      if (this.sidebarHidden) this.toggleSidebar();
+      return this.explorer.revealKey(keys, want);
+    },
+    openConsole: (id, o) => void this.openConsole(id, o),
     onDatabase: () => {
       this.renderTabs();
       this.syncHistoryConn();
+      this.saved?.connectionChanged();
       this.saveWorkspaceSoon();
     },
     onWorkspace: () => this.saveWorkspaceSoon(),
+    saveChart: (req) => this.savedCtl().then((ctl) => ctl.saveChart(req)),
     reconnect: (id) => this.explorer.reconnect(id),
     ensureConnected: async (id) => {
       await waitWhileConnecting(id);
@@ -969,7 +1024,7 @@ export class App {
 
   private rememberClosed(t: TabPane): void {
     // DDL / designer tabs (v0.16) are reopened from the explorer, not by "Reopen closed tab".
-    if (t.kind === "ddl" || t.kind === "design" || t.kind === "diagram" || t.kind === "subject") return;
+    if (t.kind === "ddl" || t.kind === "design" || t.kind === "diagram" || t.kind === "subject" || t.kind === "compare") return;
     const c = t instanceof ConsolePane ? t : null;
     this.closed.push({
       kind: t.kind,
@@ -1145,7 +1200,7 @@ export class App {
         this.importDataGrip();
         return;
       case "vaultProfiles":
-        openVaultProfilesDialog();
+        openVaultProfiles();
         return;
       case "sshProfiles":
         openSshProfilesDialog();
@@ -1182,6 +1237,12 @@ export class App {
       case "queryHistory":
         this.toggleHistory();
         return;
+      case "savedQueries":
+      case "saveQuery":
+      case "importSavedQueries":
+      case "exportSavedQueries":
+        this.savedCmd(id);
+        return;
       case "commandPalette":
       case "helpPalette":
         this.openCommandPalette();
@@ -1210,6 +1271,9 @@ export class App {
         return;
       case "showDiagram":
         openDiagramFromContext();
+        return;
+      case "compareSchemas":
+        openCompare();
         return;
       case "importData":
         importData();
@@ -1254,6 +1318,12 @@ export class App {
         return;
       case "toggleInlineResults":
         if (needConsole()) c?.toggleResultsMode();
+        return;
+      case "goToDeclaration":
+      case "quickFix":
+      case "showProblems":
+        // v0.25 (board AB): code insight at the caret of the active SQL console
+        if (needConsole()) c?.insight?.command(id);
         return;
       case "sessions": {
         const cid = this.active?.connId ?? this.selectedConn;
@@ -1330,7 +1400,7 @@ export class App {
   private onKeyCapture(e: KeyboardEvent): void {
     if (e.defaultPrevented || e.isComposing) return;
     const a = matchAction(e);
-    if (a !== "commandPalette" && a !== "askAi") return;
+    if (a !== "commandPalette" && a !== "askAi" && a !== "savedQueries") return;
     // Dialogs (the keymap recorder in Settings among them) keep their keys.
     if (document.querySelector(".overlay:not(.leaving)")) return;
     e.preventDefault();
@@ -1392,6 +1462,11 @@ export class App {
     if (isPaletteOpen()) return;
     closeMenu();
     openPalette(this.paletteItems());
+    // v0.25: saved queries join the list once their (lazy) code and the library are loaded
+    void this.savedCtl()
+      .then((ctl) => ctl.paletteItems())
+      .then(addPaletteItems)
+      .catch(() => undefined);
   }
 
   private paletteItems(): PaletteItem[] {
@@ -1418,6 +1493,9 @@ export class App {
     act("explain", "Explain plan", "layers", k("explain"), "explain analyze query plan performance index slow", !c || c.isLineBased);
     act("toggleInlineResults", "Toggle results under statements", "table", k("toggleInlineResults"), "inline results under statements below each statement panel toggle", !c);
     act("sessions", curName ? `Sessions & locks of ${curName}` : "Sessions & locks", "server", "", "processlist activity blocking kill cancel running queries locks", !cur);
+    act("goToDeclaration", "Go to declaration", "search", k("goToDeclaration"), "definition", !c || c.isLineBased);
+    act("quickFix", "Show quick fixes", "sparkle", k("quickFix"), "inspection", !c || c.isLineBased);
+    act("showProblems", "Problems in this console", "alert", "", "inspections code insight", !c || c.isLineBased);
     act("performance", curName ? `Performance insights of ${curName}` : "Performance insights…", "clock", k("performance"), "perf slow top queries pg_stat_statements performance_schema query store unused indexes vacuum cache", !cur);
     act("schemaRegistry", "Kafka schema registry (subjects)…", "braces", "", "kafka avro protobuf json schema subjects registry confluent apicurio decode", !cur || store.conns.get(cur)?.config.driver !== "kafka");
     act("slowQueries", "My slow queries", "clock", "", "perf slow history regression median", !cur);
@@ -1451,6 +1529,12 @@ export class App {
     {
       const a = this.active;
       out.push(...diagramPaletteItems(a && a.connId ? { connId: a.connId, database: a.effectiveDatabase } : cur ? { connId: cur, database: null } : null));
+    }
+    act("compareSchemas", "Compare schemas…", "layers", "", "schema compare diff migration sync stage production");
+    try {
+      for (const p of JSON.parse(preferences.getItem("dt.compare.profiles") ?? "[]")) if (p.palette) out.push({ group: "Actions", label: "Compare: " + p.name, icon: "layers", run: () => openCompare({ profile: p.id }) });
+    } catch {
+      // no saved comparisons
     }
     act("importData", "Import data (CSV / JSON) into a table…", "download", "", "csv tsv json ndjson load upload file wizard");
     act("newTable", "New table…", "plus", "", "create table designer schema");
@@ -1528,11 +1612,13 @@ export class App {
           { id: "saveFile", label: "Save", hint: k("saveFile"), disabled: !c },
           { id: "saveFileAs", label: "Save as…", hint: k("saveFileAs"), disabled: !c },
           { id: "exportSelection", label: "Export selection as .sql…", disabled: !c },
+          { id: "saveQuery", label: "Save query…", hint: k("saveQuery"), disabled: !c || c.isLineBased },
           { id: "runSqlFile", label: "Run SQL file on a data source…" },
           { id: "importData", label: "Import data…" },
           { id: "newTable", label: "New table…" },
           { id: "showDdl", label: "Show DDL", hint: k("showDdl") },
           { id: "showDiagram", label: "Show diagram", hint: k("showDiagram") },
+          { id: "compareSchemas", label: "Compare schemas…" },
           sep,
           { id: "importDataGrip", label: "Import from DataGrip…" },
           { id: "vaultProfiles", label: "Vault profiles…" },
@@ -1565,6 +1651,7 @@ export class App {
           { id: "compactExplorer", label: "Compact explorer", checked: this.explorer.compact },
           sep,
           { id: "queryHistory", label: "Query history", hint: formatBinding("Mod-Shift-H") },
+          { id: "savedQueries", label: "Saved queries", hint: k("savedQueries") },
           { id: "commandPalette", label: "Command palette…", hint: k("commandPalette") },
         ],
       },
@@ -1578,6 +1665,9 @@ export class App {
           { id: "formatSql", label: "Format SQL", hint: k("formatSql"), disabled: !c || c.isLineBased },
           { id: "askAi", label: "Ask AI…", hint: k("askAi") },
           { id: "explain", label: "Explain plan", hint: k("explain"), disabled: !c || c.isLineBased },
+          { id: "goToDeclaration", label: "Go to declaration", hint: k("goToDeclaration"), disabled: !c || c.isLineBased },
+          { id: "quickFix", label: "Show quick fixes", hint: k("quickFix"), disabled: !c || c.isLineBased },
+          { id: "showProblems", label: "Problems", disabled: !c || c.isLineBased },
           sep,
           { id: "attachSource", label: "Attach source…", disabled: !c || c.isLineBased },
           sep,
@@ -1720,6 +1810,12 @@ export class App {
       case "toggleSidebar":
         e.preventDefault();
         this.toggleSidebar();
+        return;
+      case "saveQuery":
+      case "savedQueries":
+        // v0.25: in the editor too (the cursor / selection decides what is saved)
+        e.preventDefault();
+        this.savedCmd(a);
         return;
       case "saveFile":
       case "saveFileAs": {

@@ -328,6 +328,8 @@ operations! {
     save_settings(_rt, s, settings: Value) { Ok::<_, WebError>(core::save_settings(&s.core, settings).await?) }
     get_workspace(_rt, s) { Ok::<_, WebError>(core::get_workspace(&s.core).await?) }
     save_workspace(_rt, s, workspace: Value) { Ok::<_, WebError>(core::save_workspace(&s.core, workspace).await?) }
+    get_saved_queries(_rt, s) { Ok::<_, WebError>(core::get_saved_queries(&s.core).await?) }
+    save_saved_queries(_rt, s, library: Value) { Ok::<_, WebError>(core::save_saved_queries(&s.core, library).await?) }
     get_explorer_layout(_rt, s) { Ok::<_, WebError>(core::get_explorer_layout(&s.core).await?) }
     save_explorer_layout(_rt, s, layout: ExplorerLayout) { Ok::<_, WebError>(core::save_explorer_layout(&s.core, layout).await?) }
     list_connections(_rt, s) { Ok::<_, WebError>(core::list_connections(&s.core).await?) }
@@ -558,6 +560,17 @@ operations! {
     }
     slow_history(_rt, s, connection_id: Option<String>, search: Option<String>, min_elapsed_ms: i64, limit: u32) {
         Ok::<_, WebError>(datatrip_core::perf::slow_history(&s.core, connection_id, search, min_elapsed_ms, limit.min(500)).await?)
+    }
+    schema_snapshot(_rt, s, session_id: String, schema: String, parts: Option<Vec<String>>) {
+        if schema.len() > 1024 || parts.as_ref().is_some_and(|p| p.len() > 8) { return Err(invalid_arguments()); }
+        run_on_session(&s, &session_id, datatrip_core::schema_snapshot::schema_snapshot(&s.core, session_id.clone(), schema, parts)).await
+    }
+    schema_compare(_rt, s, source: Vec<datatrip_core::schema_model::SchemaSnapshot>, target: Vec<datatrip_core::schema_model::SchemaSnapshot>, options: datatrip_core::schema_diff::CompareOptions, script: datatrip_core::schema_migrate::ScriptOptions, labels: datatrip_core::schema_migrate::Labels) {
+        Ok::<_, WebError>(datatrip_core::schema_compare::schema_compare(source, target, options, script, labels)?)
+    }
+    schema_migration(_rt, s, source: Vec<datatrip_core::schema_model::SchemaSnapshot>, target: Vec<datatrip_core::schema_model::SchemaSnapshot>, options: datatrip_core::schema_diff::CompareOptions, script: datatrip_core::schema_migrate::ScriptOptions, labels: datatrip_core::schema_migrate::Labels, selected: Vec<String>) {
+        if selected.len() > 100_000 { return Err(invalid_arguments()); }
+        Ok::<_, WebError>(datatrip_core::schema_compare::schema_migration(source, target, options, script, labels, selected)?)
     }
     schema_relations(_rt, s, session_id: String, parts: Option<Vec<String>>) {
         if parts.as_ref().is_some_and(|p| p.len() > 8) { return Err(invalid_arguments()); }

@@ -21,7 +21,7 @@ import { INLINE_ROW_CHOICES } from "./inlineResults";
 import type { ResultsMode } from "./inlineResults";
 import { checkForUpdates, onUpdateState, updateState } from "./updates";
 
-export type SettingsSection = "editor" | "appearance" | "results" | "console" | "tabs" | "keymap" | "data" | "ai" | "updates" | "snippets" | "performance";
+export type SettingsSection = "editor" | "appearance" | "results" | "console" | "tabs" | "keymap" | "data" | "ai" | "updates" | "snippets" | "performance" | "insight";
 
 interface SectionDef {
   id: SettingsSection;
@@ -33,6 +33,7 @@ interface SectionDef {
 
 const SECTIONS: SectionDef[] = [
   { id: "editor", label: "Editor", short: "Ed", color: "#ff3b5c", sub: "Font, size and color theme for SQL consoles" },
+  { id: "insight", label: "Code insight", short: "Ci", color: "#30d158", sub: "Completion and inspections in SQL consoles" },
   { id: "appearance", label: "Appearance", short: "Ap", color: "#5e5ce6", sub: "Accent, glass and density" },
   { id: "results", label: "Results grid", short: "Rs", color: "#0a84ff", sub: "Paging, borders and value display" },
   { id: "console", label: "Console", short: "Cn", color: "#ff6b3d", sub: "Where results show" },
@@ -144,6 +145,19 @@ class SettingsWindow {
       seg: (l, o, g, st) => this.seg(l, o, g, st),
       onSync: (f) => this.syncs.push(f),
     }));
+    // v0.25 (board AB): Code insight comes with the editor's code-insight chunk
+    const insight = h("div", { class: "st-col" });
+    this.section("insight", [{ el: insight, text: "code insight completion join foreign key alias go to declaration inspections unknown ambiguous where select null group by unused severity threshold" }]);
+    void import("./codeInsight").then((m) => {
+      const items = m.buildInsightSettings({
+        row: (t, d, c, x) => this.row(t, d, c, x),
+        toggle: (l, g, st) => this.toggle(l, g, st),
+        seg: (l, o, g, st) => this.seg(l, o, g, st),
+        onSync: (f) => this.syncs.push(f),
+      });
+      insight.append(...items.map((i) => i.el));
+      this.sync();
+    });
     this.section("snippets", buildSnippetSettings({
       row: (t, d, c, x) => this.row(t, d, c, x),
       toggle: (l, g, st) => this.toggle(l, g, st),
@@ -245,6 +259,7 @@ class SettingsWindow {
       else if (id === "updates") s.updates = d.updates;
       else if (id === "snippets") s.snippets = d.snippets;
       else if (id === "performance") s.performance = d.performance;
+      else if (id === "insight") s.insight = d.insight;
       else if (id === "console") s.console = d.console;
       else {
         s.tabs.placement = d.tabs.placement;

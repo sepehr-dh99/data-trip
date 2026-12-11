@@ -718,6 +718,9 @@ export class SqlEditor {
   private parent: HTMLElement;
   private onCursorCb: (() => void) | undefined;
   private lang = new Compartment();
+  /** v0.25 (board AB): code insight (codeInsight.ts, loaded lazily); while set it owns schema completion. */
+  private insight = new Compartment();
+  private schemaOwned = false;
   private driver: Driver;
   private schema: Record<string, string[]> = {};
   private kafkaNames: () => { topics: string[]; groups: string[] };
@@ -745,6 +748,7 @@ export class SqlEditor {
       aiEditorExtension(),
       fedExtensions(this.fedHolder),
       errorMarkExtension(),
+      this.insight.of([]),
       // v0.16: parameter highlighting + snippets
       opsEditorExtension({ driver: () => this.driver, tables: () => this.tableNames(), columns: (st, pos) => this.columnsAt(st, pos) }),
       highlightActiveLineGutter(),
@@ -837,7 +841,7 @@ export class SqlEditor {
     return [
       sql({
         dialect: DIALECTS[this.driver],
-        schema: this.schema,
+        schema: this.schemaOwned ? {} : this.schema,
         upperCaseKeywords: true,
       }),
       autocompletion({ icons: false }),
@@ -1212,6 +1216,17 @@ export class SqlEditor {
       for (const c of cols ?? []) out.add(c);
     }
     return [...out];
+  }
+
+  /** v0.25 (board AB): plugs in (or, with null, removes) the code insight extension. */
+  setInsight(ext: Extension | null): void {
+    this.schemaOwned = ext !== null;
+    this.dispatch({ effects: [this.insight.reconfigure(ext ?? []), this.lang.reconfigure(this.langExtension())] });
+  }
+
+  /** v0.25: the statements of the run gutter (SQL consoles), kept up to date incrementally. */
+  get sqlStatements(): readonly Statement[] {
+    return this.state.field(this.runField).raw;
   }
 
   setSchema(schema: Record<string, string[]>, driver: Driver): void {

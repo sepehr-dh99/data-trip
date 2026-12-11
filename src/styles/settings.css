@@ -826,3 +826,15 @@ html.grid-types .g-row.del .g-cell {
   color: var(--accent-text);
   box-shadow: inset 0 0 0 1px var(--accent);
 }
+
+/* v0.25 Settings › Code insight (board AB) */
+.ins-st-ctl {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.ins-st-note {
+  text-transform: none;
+  letter-spacing: 0;
+  font-weight: 400;
+}

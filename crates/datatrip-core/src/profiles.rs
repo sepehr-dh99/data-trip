@@ -127,6 +127,7 @@ pub struct Profiles {
     layout_path: PathBuf,
     settings_path: PathBuf,
     workspace_path: PathBuf,
+    saved_queries_path: PathBuf,
     file_lock: tokio::sync::Mutex<()>,
     vault_tokens: SecretStore,
     ssh_secrets: SecretStore,
@@ -141,6 +142,7 @@ impl Profiles {
             layout_path: config_dir.join("explorer_layout.json"),
             settings_path: config_dir.join("settings.json"),
             workspace_path: config_dir.join("workspace.json"),
+            saved_queries_path: config_dir.join("saved_queries.json"),
             file_lock: tokio::sync::Mutex::new(()),
             vault_tokens: SecretStore::new(VAULT_PROFILE_SERVICE),
             ssh_secrets: SecretStore::new(SSH_SERVICE),
@@ -212,6 +214,26 @@ impl Profiles {
         }
         let _g = self.file_lock.lock().await;
         write_json_atomic(&self.workspace_path, workspace)
+    }
+
+    // ----- Saved queries (v0.25): the user's library, shape owned by the frontend -----
+
+    /// `<config>/saved_queries.json` as raw JSON; `{}` when missing, unreadable or not an object.
+    pub async fn get_saved_queries(&self) -> serde_json::Value {
+        let _g = self.file_lock.lock().await;
+        let parsed = std::fs::read_to_string(&self.saved_queries_path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+        match parsed {
+            Some(v) if v.is_object() => v,
+            _ => serde_json::Value::Object(serde_json::Map::new()),
+        }
+    }
+
+    pub async fn save_saved_queries(&self, library: &serde_json::Value) -> AppResult<()> {
+        crate::saved_queries::validate(library)?;
+        let _g = self.file_lock.lock().await;
+        write_json_atomic(&self.saved_queries_path, library)
     }
 
     // ----- Vault profiles -----

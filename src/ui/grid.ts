@@ -56,6 +56,8 @@ export interface GridCallbacks {
    * its own client-side sort. `append` is true for shift-click.
    */
   onHeaderSort?(column: string, append: boolean): boolean;
+  /** v0.25: the "Chart" button of the result pill (Quick charts; the console loads the chart view lazily). */
+  onChart?(): void;
 }
 
 /** Presentation tweaks for read-only uses of the grid (Redis key viewer / console). */
@@ -316,7 +318,7 @@ export class ResultGrid {
       this.btnLoadMore,
       this.roChip,
       this.filterWrap,
-      h("div", { class: "pill-group" }, this.copyChip, btnExport, this.btnAdd),
+      h("div", { class: "pill-group" }, this.copyChip, btn("Chart", () => this.cb.onChart?.()), btnExport, this.btnAdd),
       this.pendGroup,
     );
     this.cornerEl = h("div", { class: "g-corner" });

@@ -2053,3 +2053,206 @@ CA file reference is resolved like the Kafka CA.
   `value=<Avro, schema id 1043, 64 B>`.
 - Tests: Rust unit tests in `sr_*_tests.rs` and `kafka_registry_tests.rs` (fake transport + an in-process HTTP stub on
   127.0.0.1); `scripts/test-registry.mjs` for `registryView.ts`.
+
+## v0.25 — saved queries & quick charts (board AE)
+
+Owner-approved: saved queries live in the user's workspace (private per user on the hosted build); "Load all" in a
+chart is capped at 50,000 rows; a saved query that has a chart opens on the chart.
+
+### Storage and commands
+- `get_saved_queries` / `save_saved_queries { library }`: `<config>/saved_queries.json` next to `workspace.json`
+  (`profiles.rs`, written atomically). Hosted: `Profiles` is created per owner under `<data>/workspaces/<hash>/`, so a
+  user's library is never visible to another user; guests get an ephemeral one. Desktop and web are shared
+  operations (`src-tauri` + `src-web/src/operations.rs`, `api.ts`).
+- Backend only refuses what can't be a library (`saved_queries.rs::validate`: a JSON object, `queries` a list of at most
+  5,000 objects, at most 8 MiB serialized). The shape is owned by `src/ui/savedModel.ts`:
+  `{ v: 1, queries: SavedQuery[], folders: string[] }`; `SavedQuery` = id, name, folder (`A/B`), scope
+  (`source` | `engine` | `any`), description, tags, sql, params (`key`, `kind`, `default`, `defaultNull`), ask, star,
+  chart, createdAt / updatedAt, lastRun. Reading is tolerant (bad entries dropped, never thrown).
+- Every change (`savedStore.ts mutateLibrary`) re-reads the stored document, applies the change on top and writes it,
+  one change at a time, so two windows of one user don't overwrite each other's additions.
+
+### Safety
+- Saved queries never run by themselves. Run opens a console tab named after the query and calls the console's own
+  `runAll` (`consoleSaved.ts runSaved`): production confirmation, risky-statement check, parameter binding and the
+  pre-run guard all apply. The run prompt's values reach the console as `preset` for `prepareParams`; they become SQL
+  only through `substituteParams` (quoted per dialect, validated). Relative date defaults (`today`, `today-30d`,
+  `today+2w`) are resolved to `YYYY-MM-DD` before that.
+- `savedRules.ts` (gated, 100 % line + branch): scope → candidate data sources and the preselected one (console's own,
+  else last-run, else first), parameter scan numbered like a console run, defaults, the run plan (asks when the query is
+  saved with "Ask for values on every run" and has parameters, when a value is invalid, when no source is
+  preselected), and `canReloadForChart` (= `isPageable`: "Load all" runs the statement again only when it is one
+  read-only SELECT).
+- `savedQueryFile.ts` (gated): the `.sql` format. Header lines are single `--` comment lines: control characters and
+  line / paragraph separators in a name, folder, tag, description or default become spaces, so no value can end its
+  comment and put SQL on the next line (checked with the reference lexer on 4 dialects; real-database fixture
+  `ts-saved.jsonl`: the hostile header runs and a guard table survives). The SQL body is written byte for byte
+  (LF line ends, no leading blank lines / trailing whitespace); a body containing a line that looks like a header
+  (`-- @datatrip …`) is refused on export. Header-less files import as one query named after the file.
+
+### File format
+```
+-- @datatrip saved-query 1
+-- name: …            -- folder: A/B          -- runs-on: postgresql|mysql|sqlite|mssql|any
+-- description: …     -- tags: a, b           -- favourite: yes   -- ask: no
+-- param :from_date date default=today-30d    -- param :status text default='refunded'
+-- chart: {"type":"bar","x":"reason","y":"refunds"}
+-- @end
+SELECT …
+```
+Several queries may share one file (a folder / "all" export): each starts with its own header and its body ends at the
+next valid header. Unknown keys and future versions are read leniently with a note. A source-scoped query exports as
+its engine (a file doesn't know your data sources). **Deviation from the board:** import reads one file at a time (the
+platform file picker has no multi-select / folder mode) and export writes one file with several headers instead of
+a folder of files.
+
+### UI (all loaded on first use; initial web bundle +≈0.8 kB gzip: button, commands, hooks)
+- Library drawer (`savedDrawer.ts`, bookmark button, ⇧⌘L): search, scope chip All sources / Runs here, Favourites,
+  Recently run, folders (collapsed state kept in preferences), details card, ⋯ menu, Delete with Undo (9 s).
+- Save query (`savedDialog.ts`, ⌥⌘S): statement at cursor | whole console, name, folder, runs on, description, tags,
+  parameters with kind (inferred from the compared column) and default, Replace / Use "Name (2)" on a name clash.
+- Run prompt (`savedRun.ts`): data source (when several), kind / value / NULL per parameter, validation, "Make these the
+  query's defaults". Palette (`savedPalette.ts`): ↵ run, ⌥↵ open in console, ⌘↵ run with defaults.
+- Import / export dialogs (`savedFiles.ts`): preview of the file, new / identical / changed, Replace / Keep both / Skip.
+- Charts: `chartConfig.ts` (saved settings), `chartModel.ts` (column kinds, suggestion, aggregation: top N + Others,
+  NULL as "(null)", date buckets auto day / week / month; geometry for bar, line, area, pie, scatter, number),
+  `chartSvg.ts` (hand-written SVG, all data text escaped), `chartPane.ts` (settings panel, hover tips, toolbar),
+  `chartExport.ts` (Copy PNG / SVG at 2×, Save image; desktop via `write_binary_file`, web downloads).
+  The grid's **Chart** button opens the view over the grid (`consoleSaved.ts openChart`); a hibernated grid rebuilds it.
+- Keymap: `saveQuery` (⌥⌘S), `savedQueries` (⇧⌘L; also wins inside the editor over CodeMirror's select-matches).
+  Menus (macOS native `app_menu.rs` + ☰): Save query…, Saved queries; import / export in ⌘K and the drawer.
+- Tests: `scripts/test-saved.mjs` (library model, file format incl. random round trips and hostile content, rules,
+  chart model / SVG); coverage gate for `savedQueryFile.ts` and `savedRules.ts`; Rust `saved_queries.rs` unit tests.
+
+## v0.25 — schema compare & migration script (board AA)
+
+Approved design: `dev/design-gen/schemacompare.py`. A tab (`TabPane.kind = "compare"`, `src/ui/comparePane.ts`, loaded
+on first use; styles `src/styles/compare.css`; pure UI helpers `src/ui/compareDiff.ts`, wire types
+`src/ui/compareTypes.ts`). Not restored on launch, not in "Reopen closed tab".
+
+### Commands
+
+| command | args | returns |
+|---|---|---|
+| schema_snapshot | sessionId, schema, parts: ComparePart[] \| null | SchemaSnapshot |
+| schema_compare | source: SchemaSnapshot[], target: SchemaSnapshot[], options: CompareOptions, script: ScriptOptions, labels | CompareResult |
+| schema_migration | source, target, options, script, labels, selected: string[] | MigrationScript |
+
+```ts
+ComparePart = "tables" | "constraints" | "indexes" | "views" | "routines" | "sequences" | "triggers"
+CompareOptions { tables, columns, indexes, constraints, views, routines, sequences, triggers, ignoreWhitespace,
+  ignoreCollation, ignoreOrder, ignoreNames: boolean }        // defaults: all on, whitespace + order ignored
+ScriptOptions { transaction, online, prechecks: boolean }   // defaults: true, false, true
+Labels { source, target, sourceName, targetName, generatedAt }  // header / notes only
+CompareResult { comparison: { objects: DiffObject[], notCompared: string[] }, changes: MigrationChange[], selection: string[] }
+DiffObject { id, kind, name, table, status: "source"|"target"|"different"|"equal", source: string[], target: string[],
+  details: { glyph: "+"|"-"|"~", label, detail }[] }
+MigrationChange { id, object, glyph, label, risk: 0|1|2, note, requires: string[], unsupported: string | null }
+MigrationScript { text, lines: { text, kind }[], statements: string[], statementCount, precheckCount, selected, total,
+  risky, skipped: string[], included: string[] }
+```
+
+- `schema_snapshot` (Rust `schema_snapshot.rs`; SQL in the coverage-gated `schema_sql.rs`): one part of one schema
+  (MySQL: the database; SQLite: `main` or an attached one), 1–3 catalog SELECTs per part, each through
+  `Session::execute` (read-only guard, no history; ≤ 500 000 rows else the part fails). A part that fails is in
+  `errors`; Redis / Kafka sessions are refused. PostgreSQL < 10 has no sequences part (error). The UI reads each part
+  of both sides in parallel (progress per part) and sends the parts back; the backend merges them.
+- `schema_compare` / `schema_migration` are pure (desktop and web; web ≤ 32 parts per side, ≤ 10 MiB body):
+  canonical DDL (`schema_canon.rs`), comparison (`schema_diff.rs`), plan + script (`schema_migrate.rs`), all three
+  coverage-gated. Same engine family on both sides (MySQL ↔ MariaDB allowed), else an error.
+- Matching: tables / views / sequences by name, routines by kind + name + identity arguments, triggers by table + name,
+  columns by name (a renamed column = drop + add), constraints / indexes by name — by definition with Ignore names
+  or when the engine named them (SQL Server `is_system_named`). The own schema's qualifiers are dropped from
+  expressions and bodies before comparing (also PostgreSQL `'schema.seq'::regclass`); bodies compare without
+  comments / whitespace / keyword case unless that option is off. PostgreSQL serial columns are `serial` / `bigserial`
+  / `smallserial`; their own sequences, identity and extension objects are not listed.
+- Plan: changes in phases — drop triggers, views, foreign keys, indexes, keys; drop tables; sequences; (PostgreSQL)
+  routines; create tables (no FKs); alter tables; add keys; create indexes; add FKs; routines; views (dependency
+  order); triggers; drop routines; drop sequences; then (PostgreSQL online) CONCURRENTLY index builds after the
+  transaction. Objects in the way are dropped and re-created inside the change that needs it (FKs on a column whose
+  type changes; SQL Server indexes / keys / checks / defaults of an altered column; PostgreSQL views reading a
+  changed / dropped column or table, transitively; SQLite views and triggers naming a rebuilt table). A changed
+  object that is in the way is listed in `requires` instead; the script leaves out a change whose requirements
+  aren't ticked (`skipped`).
+- Risk: 2 = drop table / column, narrower type (string length, numeric digits, integer range), other type
+  conversions, NOT NULL on an existing column, SQLite rebuild that drops columns or adds NOT NULL; 1 = drops of views,
+  routines, triggers, indexes, constraints, sequences, PostgreSQL view rebuilds (grants lost), table option changes,
+  SQL Server sequence type changes; 0 = the rest. `selection` = risk 0 and supported. Pre-checks (read-only
+  `SELECT count(*) …`) for NOT NULL and narrowing. Unsupported (listed with the reason, never in the script):
+  PostgreSQL partitioning changes, serial ↔ other types, a column becoming / stopping being generated; SQL Server
+  IDENTITY changes.
+- Dialects: PostgreSQL `SET search_path TO <target>, public` (+ `check_function_bodies = false` when routines are
+  created), `BEGIN` / `COMMIT`, names qualified with the target schema; MySQL `USE`, no transaction, `MODIFY COLUMN`
+  with the full definition (the target's column comment kept), `AFTER` for added columns, bodies with `;` between
+  `DELIMITER $$` lines in the text (`statements` without them); SQL Server `BEGIN TRANSACTION`, modules with
+  `EXEC sp_executesql N'CREATE OR ALTER …'` (target schema), `DEFAULT … FOR`; SQLite `PRAGMA foreign_keys = OFF`
+  around the transaction, table rebuild (create `<t>_new` from the source text → copy common columns → drop →
+  rename → indexes and triggers of the table), `PRAGMA foreign_key_check` after.
+- The script only opens in a console on the target (`openConsole` with `title: "migration.sql"`); the console's
+  production confirmation applies when the user runs it.
+
+### UI
+
+- Open: explorer schema row (MySQL / SQLite database row) › Compare schema with… (that schema as the source); ⌘K and
+  File menu (macOS native too) › Compare schemas… (the explorer selection as the source); ⌘K "Compare: <profile>".
+- Setup: source / target cards (data source, database, schema; other engines marked, same engine required, the
+  target ring is red on production), swap, Compare / Ignore options (n/a ones disabled), engine note, saved
+  comparisons (right-click removes one), Save as comparison profile (+ name), Compare; progress per side and part,
+  a failed part → Retry / Compare without it.
+- Differences: pair header (Re-compare, Migration script →), filters All / Only in source / Only in target /
+  Different (counts), Show equal, filter text; tree by kind; detail with status, breakdown chips, Next difference and
+  the side-by-side DDL (LCS line diff, changed middle of a line highlighted). "The schemas match" when nothing differs.
+- Migration script: direction (make target like source / the reverse), changes (Changes + "Needs review · unticked by
+  default"; ticking ticks what a change needs, unticking unticks what needs it), One transaction / Online index builds
+  / Pre-checks, script with risk-colored lines, Copy, Save .sql…, Open in console.
+- After DDL on either side (explorer refresh) the result is marked out of date (Re-compare now); after a re-compare,
+  "n resolved, m left".
+- Profiles: local preferences `dt.compare.profiles` (pair, options, palette flag, last run) — never passwords.
+- Tests: Rust unit tests `schema_sql_tests.rs` (every statement × hostile schema names × versions passes the guard),
+  `schema_canon_tests.rs`, `schema_diff_tests.rs`, `schema_migrate_tests.rs` (fixture `schema_fixture_tests.rs`:
+  goldens per dialect), `schema_snapshot_tests.rs`; real databases `tests/sql_schema_compare.rs`; UI
+  `scripts/test-compare.mjs`.
+
+## v0.25 — smarter SQL editor (board AB)
+
+Frontend only: no new backend command and no new SQL. Schema data comes from what is already loaded: the explorer's
+introspection of the console's database (columns with types / nullability / defaults, primary keys, foreign keys,
+indexes, table comments), wave 1's `table_stats` through `src/ui/tableStats.ts` (`getTableStats` asked once per data
+source + database, `peekTableStats` everywhere else; contract unchanged), and column comments through the existing
+`table_extras` — only when a hover card / completion detail shows a column, cached per table until the schema is
+refreshed (`store.onSchema`).
+
+### Modules
+- `src/ui/sqlScope.ts` (pure, coverage-gated): tolerant tokenizer (on `maskCode`) and scope resolver for one statement —
+  CTEs, FROM / JOIN / UPDATE / DELETE / INSERT table references with aliases and column aliases, derived tables and
+  subqueries as nested scopes, set-operation parts, select / GROUP BY items, column references, clauses, and the
+  completion context at a position (`table`, `join`, `member`, `column`, `insertCols`, `none`). Never throws.
+- `src/ui/insightCore.ts` (pure, coverage-gated): catalog (`buildCatalog`; names resolve like the server: PostgreSQL
+  folds unquoted names, the default schema first, else a unique table of that name; qualified names in an unknown
+  schema / 3+ parts are "can't tell" and never flagged), completions, the inspections with their quick fixes (text
+  edits; "Add LIMIT 500" reuses `perfGuard.addLimit`), symbols, hover cards, rename alias.
+- `src/ui/insightSettings.ts` (pure, coverage-gated): Settings › Code insight (`settings.json` `insight`, stored as
+  written; merged by `readInsight` in the lazy modules).
+- `src/ui/codeInsight.ts` + `insightSettingsUi.ts`: the CodeMirror side and the settings section, one lazy chunk
+  (`console.ts` / `settingsDialog.ts` load it with `import()`). Hooks: `SqlEditor.setInsight` (a compartment; while
+  set, lang-sql's own schema completion is off so items aren't duplicated) and `SqlEditor.sqlStatements` (the run
+  gutter's incremental statement list); `ConsoleHost.revealInExplorer(keys, want)` / `openConsole`;
+  `Explorer.revealKey`.
+
+### Behaviour
+- Completion: after JOIN, tables linked by an FK to a table in FROM (both directions, one item per key path) with alias
+  and ON (`Tab` inserts and selects the condition), then the others by name; alias.→ columns with type / PK / FK /
+  nullability and an info panel; ambiguous bare names offered qualified; tables outside the default schema inserted
+  qualified; schemas re-open completion. Without typing, the popup opens only after JOIN / FROM / `.`.
+- Inspections (ids: `unknown` error, `ambiguous` error, `nowhere` warn, `star` hint, `nulleq` warn, `groupby` error —
+  PostgreSQL / MySQL allow columns of a grouped primary key, off for SQLite —, `unused` hint, shown faded): unknown
+  columns are checked for qualified references only; `star` = top-level SELECT * without LIMIT / TOP / WHERE / GROUP
+  BY on a table whose estimate ≥ the threshold (1M default; production data sources at most 100k). Linting is
+  debounced (400 ms) and cached per statement text; documents over 400k characters are not inspected.
+- Quick fixes only edit the text (one undo step); "Refresh schema of <db>" re-introspects (`store.refreshDb`). Nothing
+  ever runs SQL; running is never blocked (risk / production confirmations apply as before).
+- Problem chips at the editor's bottom right → Problems list (Configure… → Settings › Code insight); scrollbar ticks.
+- Go to declaration: ⌘/Ctrl-click, F12 (`goToDeclaration`), palette, Console menu (macOS native menu too). Setting
+  `goTo`: explorer (default) or DDL; ⌘B stays Toggle sidebar. Keys: `quickFix` ⌥↵ (keymap), fixed ⌥⇧↵ (apply first fix)
+  and ⇧F6 (rename alias); ⌥⌘D on a name in the editor shows that table's DDL.
+- Initial web bundle: ≈560 bytes gzip of hooks; everything else is in the lazy chunk.

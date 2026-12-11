@@ -98,6 +98,7 @@ function kindLabel(t: TabPane): string {
   if (t.kind === "design") return "Table designer";
   if (t.kind === "subject") return "Schema subject";
   if (t.kind === "diagram") return "Diagrams";
+  if (t.kind === "compare") return "Schema compare";
   return "Consumer groups";
 }
 

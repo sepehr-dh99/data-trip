@@ -9,6 +9,7 @@ pub mod exit;
 pub mod import;
 pub mod perf;
 pub mod registry;
+pub mod schema_compare;
 pub mod sqlfile;
 pub mod updater;
 
@@ -105,6 +106,8 @@ pub fn run() {
             commands::save_settings,
             commands::get_workspace,
             commands::save_workspace,
+            commands::get_saved_queries,
+            commands::save_saved_queries,
             commands::reconnect_connection,
             commands::federated_execute,
             commands::vault_oidc_login,
@@ -130,6 +133,9 @@ pub fn run() {
             ddl::table_extras,
             erd::schema_relations,
             erd::write_binary_file,
+            schema_compare::schema_snapshot,
+            schema_compare::schema_compare,
+            schema_compare::schema_migration,
             import::import_preview,
             import::import_run,
             import::import_cancel,

@@ -33,7 +33,7 @@ import { openSshProfilesDialog } from "./sshDialog";
 import { vaults } from "./vault";
 import { assignVaultProfile } from "./vaultAssign";
 import { VaultChips } from "./vaultChips";
-import { openVaultProfilesDialog } from "./vaultDialog";
+import { openVaultProfiles } from "./vaultLazy";
 import { getSettings, onSettingsChange, updateSettings } from "./settings";
 import { openSettings } from "./dialogs";
 import { formatBinding, shortcutLabel } from "./keymap";
@@ -45,6 +45,10 @@ import { importData, openDesigner, showDdl } from "./dataActions";
 import { openDiagram } from "./erdOpen";
 import type { TableRef } from "./erdOpen";
 import type { DbTarget } from "./dataTools";
+
+/** Board AA: schema compare, loaded on first use (`source`: the schema it was opened from). */
+export const openCompare = (r?: import("./comparePane").CompareRequest): void =>
+  void import("./comparePane").then((m) => m.openCompare(r)).catch((e) => toast(`Couldn’t open schema compare: ${errMsg(e)}`, "error"));
 
 const OVERSCAN = 8;
 const GEAR_PATH =
@@ -380,6 +384,18 @@ export class Explorer {
 
   /** Opens the connection, its default database, that database's default schema and its tables. */
   /** v0.24: opens the Kafka data source's Schemas node and (re)loads its subjects. */
+  /** v0.25 (board AB): go to declaration — opens `keys`, selects `want` and scrolls to it; false = not in the tree. */
+  revealKey(keys: string[], want: string): boolean {
+    for (const k of keys) this.expanded.add(k);
+    this.render();
+    const i = this.flat.findIndex((x) => x.spec.key === want);
+    if (i < 0) return false;
+    this.selected = want;
+    this.tree.scrollTop = Math.max(0, i * this.rowH - this.tree.clientHeight / 2);
+    this.render();
+    return true;
+  }
+
   revealSchemas(id: string): void {
     this.expanded.add("c:" + id);
     this.expanded.add(`kf:s:${id}`);
@@ -629,6 +645,7 @@ export class Explorer {
     const schema = e.dbs.get(db)?.schemas[0]?.name ?? (e.config.driver === "sqlite" ? "main" : db);
     const t: DbTarget = { connId: e.config.id, database: db, schema, kind: "schema" };
     return [
+      { label: "Compare schema with…", icon: "layers", onClick: () => openCompare({ source: { connId: t.connId, database: db, schema } }) },
       { label: "New table…", icon: "plus", onClick: () => openDesigner(t, true) },
       { label: "Import data…", icon: "download", onClick: () => importData(t) },
     ];
@@ -663,7 +680,10 @@ export class Explorer {
         showMenu(ev.clientX, ev.clientY, [
           { label: "New console", icon: "terminal", onClick: () => this.host.openConsole(id, { database: consoleDb, schema: s.name }) },
           ...(FED_DRIVERS.has(e.config.driver)
-            ? [{ label: "Show diagram", icon: "diagram", hint: shortcutLabel("showDiagram"), onClick: () => openDiagram({ connId: id, database: db, scope: { kind: "schema", schema: s.name } }) }]
+            ? [
+                { label: "Show diagram", icon: "diagram", hint: shortcutLabel("showDiagram"), onClick: () => openDiagram({ connId: id, database: db, scope: { kind: "schema", schema: s.name } }) },
+                { label: "Compare schema with…", icon: "layers", onClick: () => openCompare({ source: { connId: id, database: db, schema: s.name } }) },
+              ]
             : []),
           { label: "New table…", icon: "plus", onClick: () => openDesigner({ connId: id, database: db, schema: s.name, kind: "schema" }, true) },
           { label: "Import data…", icon: "download", onClick: () => importData({ connId: id, database: db, schema: s.name, kind: "schema" }) },
@@ -1694,7 +1714,7 @@ export class Explorer {
     const gear = h("span", { class: "ico", style: "width:17px;height:17px", "aria-hidden": "true" });
     gear.innerHTML = `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="${GEAR_PATH}"/></svg>`;
     bSettings.replaceChildren(gear);
-    const bVault = btn("key", "Vault profiles", () => openVaultProfilesDialog());
+    const bVault = btn("key", "Vault profiles", () => openVaultProfiles());
     const bSsh = btn("server", "SSH configurations", () => openSshProfilesDialog());
     const bHistory = btn("clock", "Query history", () => this.host.toggleHistory());
     const bImport = btn("download", "Import from DataGrip", () => this.host.importDataGrip());
@@ -1956,7 +1976,7 @@ export class Explorer {
       ...(items.length ? items : [{ label: "No Vault profiles yet", disabled: true }]),
       { sep: true },
       { label: "None", icon: "x", onClick: () => void apply(null) },
-      { label: "Manage profiles…", icon: "key", onClick: () => openVaultProfilesDialog() },
+      { label: "Manage profiles…", icon: "key", onClick: () => openVaultProfiles() },
     ], { minWidth: 200 });
   }
 
