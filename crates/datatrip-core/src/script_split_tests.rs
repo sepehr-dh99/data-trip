@@ -506,6 +506,23 @@ fn compound_bodies_keep_their_semicolons() {
             "SELECT $1"
         ]
     );
+    // SQL Server: a module without BEGIN … END keeps its `;` up to the next GO line (or the end)
+    assert_eq!(
+        texts(
+            ms(),
+            "CREATE PROCEDURE p AS UPDATE t SET a=1; DELETE FROM t2;\nGO\nEXEC p;\nALTER TRIGGER g ON t AFTER INSERT AS SELECT 1; SELECT 2;"
+        ),
+        vec![
+            "CREATE PROCEDURE p AS UPDATE t SET a=1; DELETE FROM t2;",
+            "EXEC p",
+            "ALTER TRIGGER g ON t AFTER INSERT AS SELECT 1; SELECT 2;"
+        ]
+    );
+    // a view is no module: `;` ends it as before
+    assert_eq!(
+        texts(ms(), "CREATE VIEW v AS SELECT 1; SELECT 2;"),
+        vec!["CREATE VIEW v AS SELECT 1", "SELECT 2"]
+    );
     // SQL Server: GO still ends everything, open block or not
     assert_eq!(
         texts(ms(), "BEGIN\n  SELECT 1;\nGO\nSELECT 2;"),

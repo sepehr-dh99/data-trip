@@ -351,9 +351,10 @@ fn mssql_script_golden_parts() {
         "CREATE NONCLUSTERED INDEX [ix_types_s] ON [prod].[types] ([narrow_s]);",
         "ALTER TABLE [prod].[types] DROP CONSTRAINT [uq_types_i];",
         "ALTER TABLE [prod].[types] DROP CONSTRAINT [DF_n];",
-        "EXEC sp_executesql N'CREATE OR ALTER FUNCTION [prod].[f_total](@p int) RETURNS int AS BEGIN SELECT p * 2 END';",
-        "EXEC sp_executesql N'CREATE OR ALTER VIEW [prod].[v_pay] AS SELECT id, amount, status FROM [prod].payments';",
-        "EXEC sp_executesql N'CREATE OR ALTER TRIGGER [prod].[trg_change] ON [prod].merchants AFTER INSERT AS SELECT ''trg_fn''';",
+        // 0.7.0: every module is alone in its batch (GO before and after, as SSMS scripts them)
+        "\nGO\nCREATE OR ALTER FUNCTION [prod].[f_total](@p int) RETURNS int AS BEGIN SELECT p * 2 END\nGO\n",
+        "\nGO\nCREATE OR ALTER VIEW [prod].[v_pay] AS SELECT id, amount, status FROM [prod].payments\nGO\n",
+        "\nGO\nCREATE OR ALTER TRIGGER [prod].[trg_change] ON [prod].merchants AFTER INSERT AS SELECT 'trg_fn'\nGO\n",
         "DROP PROCEDURE [prod].[p_old];",
         "DROP SEQUENCE [prod].[seq_retype];",
         "ALTER SEQUENCE [prod].[seq_restart] INCREMENT BY 1 MINVALUE 1 MAXVALUE 1000 RESTART WITH 100 NO CACHE NO CYCLE;",
@@ -369,6 +370,19 @@ fn mssql_script_golden_parts() {
     assert!(find(&p, "Change generated expression of types.gen")
         .unsupported
         .is_some());
+    // the statements list has the modules without GO lines; no other statement shares a module's batch
+    assert!(sc.statements.contains(
+        &"CREATE OR ALTER VIEW [prod].[v_pay] AS SELECT id, amount, status FROM [prod].payments"
+            .to_string()
+    ));
+    assert!(!text.contains("sp_executesql"));
+    let lines: Vec<&str> = text.lines().collect();
+    for (i, l) in lines.iter().enumerate() {
+        if l.starts_with("CREATE OR ALTER ") {
+            assert_eq!(lines[i - 1], "GO", "{}", l);
+            assert_eq!(lines[i + 1], "GO", "{}", l);
+        }
+    }
     assert_eq!(find(&p, "Alter sequence seq_restart").risk, 2);
     assert_eq!(find(&p, "Alter sequence seq_retype").risk, 1);
     let on = ScriptOptions { online: true, ..so };

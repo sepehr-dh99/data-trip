@@ -300,10 +300,8 @@ const NO_SPLIT = {
     "ALTER TABLE t DROP COLUMN\n\nIF EXISTS c",
     "DROP INDEX\n\nIF EXISTS i ON t",
     "BEGIN\n\nTRAN",
-    // GO lines: kept inside the statement exactly as before (the console doesn't split batches on GO)
-    "SELECT 1\nGO\n\nSELECT 2",
-    "SELECT 1\nGO 2\n\nSELECT 2",
-    "SELECT 1\n\nGO\n\nSELECT 2",
+    // 0.7.0: a module runs to the next GO line (or the end): blank lines and `;` don't end it
+    "CREATE PROCEDURE p AS\nUPDATE t SET a = 1;\n\nDELETE FROM t2;\n\nSELECT 1",
   ],
 };
 
@@ -409,9 +407,9 @@ test("generic dialect: BEGIN is a block unless it starts a transaction", () => {
 // ---------------------------------------------------------------- 0.7.0: compound statements and DELIMITER
 
 test("a ; inside an open BEGIN … END block never ends the statement (procedures, triggers, BEGIN ATOMIC, T-SQL blocks)", () => {
-  const ms = "CREATE PROCEDURE p AS\nBEGIN\n  SELECT 1;\n\n  UPDATE t SET a = 1\n\n  DELETE FROM t WHERE id = 2;\nEND;\n\nSELECT 3\n\nSELECT 4";
+  const ms = "CREATE PROCEDURE p AS\nBEGIN\n  SELECT 1;\n\n  UPDATE t SET a = 1\n\n  DELETE FROM t WHERE id = 2;\nEND;\nGO\n\nSELECT 3\n\nSELECT 4";
   assert.deepEqual(texts(ms, OPT.mssql), [
-    "CREATE PROCEDURE p AS\nBEGIN\n  SELECT 1;\n\n  UPDATE t SET a = 1\n\n  DELETE FROM t WHERE id = 2;\nEND",
+    "CREATE PROCEDURE p AS\nBEGIN\n  SELECT 1;\n\n  UPDATE t SET a = 1\n\n  DELETE FROM t WHERE id = 2;\nEND;",
     "SELECT 3",
     "SELECT 4",
   ]);
@@ -443,6 +441,35 @@ test("a ; inside an open BEGIN … END block never ends the statement (procedure
   ].join("\n");
   assert.deepEqual(texts(`${my}\nSELECT 2;\n\nDELETE FROM t`, OPT.mysql), [`${my.slice(0, -1)}`, "SELECT 2", "DELETE FROM t"]);
   assert.deepEqual(texts(`${my}\nSELECT 2;`, { ...OPT.mysql, blankLines: false }), [my.slice(0, -1), "SELECT 2"]);
+});
+
+test("SQL Server: GO lines end batches; a module (CREATE / ALTER PROC, FUNCTION, TRIGGER) runs to the next GO or the end", () => {
+  // the reported case: a body without BEGIN … END — the DELETE stays in the procedure, nothing runs on its own
+  assert.deepEqual(texts("CREATE PROCEDURE p AS UPDATE t SET a=1; DELETE FROM t2;", OPT.mssql), ["CREATE PROCEDURE p AS UPDATE t SET a=1; DELETE FROM t2;"]);
+  assert.deepEqual(texts("CREATE OR ALTER PROC p AS UPDATE t SET a=1; DELETE FROM t2;\nGO\nEXEC p;\nSELECT 1;", OPT.mssql), ["CREATE OR ALTER PROC p AS UPDATE t SET a=1; DELETE FROM t2;", "EXEC p", "SELECT 1"]);
+  for (const head of ["ALTER PROCEDURE p AS", "CREATE FUNCTION dbo.f() RETURNS int AS", "CREATE TRIGGER g ON t AFTER INSERT AS", "ALTER TRIGGER g ON t AFTER INSERT AS"]) {
+    assert.deepEqual(texts(`${head} SELECT 1; SELECT 2;\r\n  go 2 \r\nSELECT 3`, OPT.mssql), [`${head} SELECT 1; SELECT 2;`, "SELECT 3"], head);
+  }
+  // views, tables, … end at `;` as before; GO alone, GO n, case-insensitive; not GO in names / strings / with more text
+  assert.deepEqual(texts("CREATE VIEW v AS SELECT 1; SELECT 2;\ngo\nSELECT 3\nGO 5\nSELECT 4", OPT.mssql), ["CREATE VIEW v AS SELECT 1", "SELECT 2", "SELECT 3", "SELECT 4"]);
+  assert.deepEqual(texts("SELECT 1\nGO;\nSELECT 2\nGO x\nSELECT [\nGO\n] FROM t\n  GO\t\n-- c\nGO", OPT.mssql), ["SELECT 1\nGO", "SELECT 2\nGO x\nSELECT [\nGO\n] FROM t"]);
+  assert.deepEqual(texts("SELECT 1 GO\nSELECT 2", OPT.mssql), ["SELECT 1 GO\nSELECT 2"]);
+  // GO ends an open block too; other dialects: GO is a word
+  assert.deepEqual(texts("BEGIN\n  SELECT 1;\nGO\nSELECT 2;", OPT.mssql), ["BEGIN\n  SELECT 1;", "SELECT 2"]);
+  assert.deepEqual(texts("SELECT 1\nGO\nSELECT 2", OPT.postgres), ["SELECT 1\nGO\nSELECT 2"]);
+  // the GO line is the statement's terminator (run at the cursor on it runs the batch above)
+  const st = S.splitStatements("SELECT 1\nGO\nSELECT 2", OPT.mssql);
+  assert.deepEqual(st.map((x) => [x.text, x.terminated, x.endWithTerminator]), [["SELECT 1", true, 11], ["SELECT 2", false, 20]]);
+  // incremental re-split across GO lines equals a full split
+  let text = "CREATE PROC p AS SELECT 1;\nGO\nSELECT 2;\nGO\nSELECT 3";
+  let prev = S.splitStatements(text, OPT.mssql);
+  for (const [at, ins] of [[text.indexOf("SELECT 2"), "x"], [text.indexOf("GO"), "-- "], [3, "\nGO\n"]]) {
+    const e = edit(text, at, at, ins);
+    const next = S.resplitStatements(prev, e.text, e.ch, OPT.mssql);
+    assert.deepEqual(next, S.splitStatements(e.text, OPT.mssql));
+    text = e.text;
+    prev = next;
+  }
 });
 
 test("compound rules don't touch transactions, END as a name, CASE expressions, strings and comments", () => {

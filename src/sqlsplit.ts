@@ -1,7 +1,8 @@
 // SQL statement splitter: splits on `;` while respecting quotes, comments and dollar-quoted bodies.
 // 0.7.0: with a dialect, compound bodies stay whole (a `;` inside an open BEGIN … END block never ends a statement:
 // MySQL / MariaDB routines, triggers and events, SQLite triggers, PostgreSQL BEGIN ATOMIC, T-SQL blocks) and the MySQL
-// client command `DELIMITER x` is honoured (CONTRACT.md "0.7.0 — compound statements"; the same rules as
+// client command `DELIMITER x` is honoured; SQL Server: a `GO` line ends the statement, and a module (CREATE / ALTER
+// PROCEDURE, FUNCTION, TRIGGER) runs to the next GO line or the end (CONTRACT.md "0.7.0 — compound statements"; the same rules as
 // crates/datatrip-core/src/script_split.rs, shared corpus scripts/fixtures/split-corpus.txt).
 // v0.22: with `blankLines` (the console's options, `splitOptionsFor`), a run of blank lines also separates two
 // statements when the text after it clearly starts a new statement and the text before it is complete (CONTRACT.md
@@ -132,6 +133,8 @@ const TXN_WORDS = words("TRANSACTION TRAN WORK DEFERRED IMMEDIATE EXCLUSIVE ISOL
 const END_NOT_CLOSER = words("IF LOOP WHILE REPEAT FOR CONVERSATION");
 /** MySQL: a word after END that is not a label (END BEGIN / END END / END CASE …). */
 const NOT_LABEL = words("BEGIN END CASE");
+/** SQL Server modules: their body runs to the end of the batch (the next GO line). */
+const MS_MODULES = words("PROC PROCEDURE FUNCTION TRIGGER");
 /** Block stack entries: an open BEGIN … END block / an open CASE … END. */
 const B = 1;
 const C = 0;
@@ -200,7 +203,7 @@ function scan(
   let beginColon = false; // that BEGIN followed a `label:`
   let endPend = false; // an END waiting for the next token (END IF / LOOP … don't close)
   let labelPend = false; // MySQL: `END label` — closes the block when the statement ends right after the label
-  let goLine = -1; // SQL Server: a `GO` alone at the start of its line (still the last thing on it)
+  let msModule = false; // SQL Server: CREATE / ALTER PROCEDURE … — `;` never ends it (only GO or the end)
   let cand = -1; // a blank-line run after content: where it starts …
   let candB = -1; // … and the first non-whitespace after it
 
@@ -222,7 +225,7 @@ function scan(
     openTop = false;
     beginPend = false;
     endPend = false;
-    goLine = -1;
+    msModule = false;
     cand = -1;
   };
 
@@ -464,6 +467,7 @@ function scan(
         if (head === "ALTER" && words === 2 && w === "DEFAULT") noSplit = true; // ALTER DEFAULT PRIVILEGES … GRANT
         if (ROUTINE_KINDS.has(w)) {
           routine = true;
+          msModule = dialect === "mssql" && MS_MODULES.has(w);
           noSplit = true;
           kind = 3;
         } else if (w === "TABLE") {
@@ -499,7 +503,6 @@ function scan(
       } else if (t.up === ")") {
         if (paren > 0) paren--;
       }
-      goLine = -1;
       if (first) head = "?";
     } else if (kd === "w") {
       const w = t.up;
@@ -515,10 +518,7 @@ function scan(
       } else if (paren === 1 && openTop && pend && (head === "INSERT" || head === "REPLACE") && PAREN_BODY.has(w)) {
         pend = false; // INSERT INTO t (SELECT …)
       }
-      goLine = dialect === "mssql" && w === "GO" && atLineStart(p) ? p : -1;
     } else {
-      // `GO 5`: the count keeps the GO line
-      if (!(goLine >= 0 && kd === "num" && sql.lastIndexOf("\n", p) < goLine)) goLine = -1;
       if (first) head = "?";
     }
     openTop = opened;
@@ -637,14 +637,14 @@ function scan(
       }
     } else if (ch === ";") {
       if (track) resolve(null);
-      if (blocks === 0) {
+      if (blocks === 0 && !msModule) {
         if (i + 1 > look) look = i + 1;
         push(i, i + 1, true, Math.max(i + 1, look), i + 1);
         if (track) reset();
         i++;
         continue;
       }
-      // inside a BEGIN … END block: the `;` is part of the statement (a token below)
+      // inside a BEGIN … END block / a SQL Server module: the `;` is part of the statement (a token below)
     }
     if (isSpace(ch)) {
       let j = i;
@@ -673,10 +673,24 @@ function scan(
       continue;
     }
     const t = readToken(i);
+    if (dialect === "mssql" && t.kind === "w" && t.up === "GO" && atLineStart(i)) {
+      // SQL Server `GO` / `GO n` alone on its line: ends the statement (batch), part of none
+      let eol = sql.indexOf("\n", t.end);
+      if (eol < 0) eol = n;
+      const rest = sql.slice(t.end, eol);
+      if (eol + 1 > look) look = eol + 1;
+      if (rest === "" || (isSpace(rest[0]) && /^[0-9]*$/.test(rest.trim()))) {
+        resolve(null);
+        push(i, eol, true, look, eol);
+        reset();
+        i = eol;
+        continue;
+      }
+    }
     if (track) {
       resolve(t);
       if (cand >= 0) {
-        const split = paren === 0 && stack.length === 0 && delimiter === ";" && !noSplit && !pend && goLine < 0 && !continues() && startsStatement(t, i);
+        const split = paren === 0 && stack.length === 0 && delimiter === ";" && !noSplit && !pend && !continues() && startsStatement(t, i);
         if (split) {
           push(cand, cand, false, look, candB);
           if (stop) break;

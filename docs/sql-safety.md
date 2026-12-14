@@ -141,7 +141,7 @@ whitespace; `]]` escapes `]` only on SQL Server. Unterminated text is emitted as
 per dialect + 12 000-script fuzz: splitting the join of generated statements gives them back exactly);
 I `sql_script_file.rs` (each statement runs once; a one-transaction run that fails changes nothing);
 golden corpus shared with the console splitter (`scripts/fixtures/split-corpus.txt`); I `sql_compound_migration.rs`
-(schema-compare migrations with compound bodies on MySQL / MariaDB / SQLite / PostgreSQL: split into exactly the
+(schema-compare migrations with compound bodies on MySQL / MariaDB / SQLite / PostgreSQL / SQL Server: split into exactly the
 script's statements, run once each, objects work, no row changed).
 
 ### App history database (`store_sql.rs`)
@@ -184,6 +184,9 @@ is_write_command`) was aligned with the frontend classifier (see below).
    MySQL procedure / trigger or a SQLite trigger failed part-way (MySQL: half-applied), body fragments could run
    alone, and the console sent `DELIMITER` lines to the server. Now one CREATE PROCEDURE / FUNCTION / TRIGGER /
    EVENT (and BEGIN ATOMIC, T-SQL BEGIN … END) is one statement; unclosed blocks keep the rest together.
+   SQL Server: a module without BEGIN … END (`CREATE PROCEDURE p AS UPDATE …; DELETE …;`) kept only its first
+   statement and the DELETE ran at once; now a module runs to the next GO line (console too), and schema compare
+   writes each module in its own GO batch.
 
 ## Known limits (found, not changed)
 

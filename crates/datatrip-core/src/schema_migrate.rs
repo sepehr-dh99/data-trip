@@ -11,8 +11,8 @@
 //! sides but in the way (a foreign key on a column whose type changes) are dropped and re-created around it.
 
 use crate::schema_canon::{
-    collapse, ident, lex, ms_module, qname, sqlite_rename_create, string_lit, strip_semicolon,
-    terminated, Canon, Kind,
+    collapse, ident, lex, ms_module, ms_module_head, qname, sqlite_rename_create, string_lit,
+    strip_semicolon, terminated, Canon, Kind,
 };
 use crate::schema_diff::{
     canons, compare, compared, diff_table, only, pair, routine_id, CompareOptions, Comparison,
@@ -526,23 +526,20 @@ impl<'a> Planner<'a> {
         )
     }
 
-    /// A routine / trigger / view body that has `;` inside: MySQL needs a client DELIMITER around it.
+    /// A routine / trigger / view body that has `;` inside: MySQL needs a client DELIMITER around it; SQL Server
+    /// (0.7.0) a batch of its own (`GO` lines around it in the script, as SSMS scripts modules: a module's body runs
+    /// to the end of its batch).
     fn module(&self, w: &Canon, def: &str, name: &str) -> String {
         match self.d {
-            Dialect::Mssql => format!(
-                "EXEC sp_executesql {};",
-                string_lit(
-                    Dialect::Mssql,
-                    strip_semicolon(&ms_module(
-                        def,
-                        "CREATE OR ALTER",
-                        w.qualify,
-                        name,
-                        w.schema,
-                        Some(&self.tgt.schema),
-                    ))
-                )
-            ),
+            Dialect::Mssql => strip_semicolon(&ms_module(
+                def,
+                "CREATE OR ALTER",
+                w.qualify,
+                name,
+                w.schema,
+                Some(&self.tgt.schema),
+            ))
+            .to_string(),
             Dialect::Sqlite => terminated(def),
             _ => terminated(&w.local(def)),
         }
@@ -2730,6 +2727,13 @@ pub fn script(p: &Plan, selected: &[String], so: &ScriptOptions, labels: &Labels
             out.push(&format!("{}$$", strip_semicolon(&s.sql)), &kind);
             out.push("DELIMITER ;", &kind);
             out.statements.push(strip_semicolon(&s.sql).to_string());
+        } else if d == Dialect::Mssql && ms_module_head(&s.sql).is_some() {
+            // a module is alone in its batch: GO before and after it (its body runs to the end of the batch)
+            if out.lines.last().is_none_or(|l| l.text != "GO") {
+                out.push("GO", &kind);
+            }
+            out.run(&s.sql, &kind);
+            out.push("GO", &kind);
         } else {
             out.run(&s.sql, &kind);
         }

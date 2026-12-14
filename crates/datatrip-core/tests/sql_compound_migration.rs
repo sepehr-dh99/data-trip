@@ -1,8 +1,10 @@
 //! 0.7.0 — compound statements in schema-compare migrations, on real databases. The source namespace holds
 //! routines / triggers whose bodies have several statements (MySQL / MariaDB: a procedure with nested blocks,
 //! labels, IF / WHILE / CASE … END CASE and a multi-statement trigger; SQLite: a trigger with a BEGIN … END body
-//! and a CASE expression; PostgreSQL: a `BEGIN ATOMIC` function and a plpgsql trigger). The generated migration
-//! (`script.text`, with MySQL `DELIMITER $$` lines and SQLite / PostgreSQL `BEGIN;` … `COMMIT;`) runs through Run
+//! and a CASE expression; PostgreSQL: a `BEGIN ATOMIC` function and a plpgsql trigger; SQL Server: a procedure and
+//! a trigger whose bodies have two statements without BEGIN … END — the second one, a DELETE / INSERT, must stay in
+//! the module and never run while the migration creates it). The generated migration
+//! (`script.text`, with MySQL `DELIMITER $$` lines, SQL Server `GO` batches and `BEGIN;` … `COMMIT;`) runs through Run
 //! SQL file (`sqlfile::run_sql_file`, the `script_split` splitter): the splitter must give back exactly the
 //! script's statements, every one runs once, the objects exist and work, re-comparing finds nothing, and no
 //! table's rows changed. The console splitter runs the same kind of script in the TS fixtures (`compound/*`,
@@ -100,7 +102,20 @@ fn ddl(e: Engine, src: bool) -> Vec<String> {
                     .to_string(),
             );
         }
-        Engine::Mssql => {}
+        Engine::Mssql => {
+            out.push(
+                "CREATE PROCEDURE dbo.bump @n int AS\n\
+                 UPDATE acct SET bal = bal + @n WHERE id = 1;\n\
+                 DELETE FROM keep_rows WHERE id = 2;"
+                    .to_string(),
+            );
+            out.push(
+                "CREATE TRIGGER dbo.acct_au ON dbo.acct AFTER UPDATE AS\n\
+                 SET NOCOUNT ON;\n\
+                 INSERT INTO audit (id, msg) SELECT i.id, 'trg;' FROM inserted i;"
+                    .to_string(),
+            );
+        }
     }
     out
 }
@@ -207,10 +222,12 @@ async fn scenario(t: &Target) {
     match e {
         Engine::Mysql | Engine::Mariadb => assert!(script.text.contains("DELIMITER $$")),
         Engine::Sqlite => assert!(script.text.contains("BEGIN;")),
+        Engine::Mssql => assert!(script.text.contains("\nGO\nCREATE OR ALTER PROCEDURE")),
         _ => assert!(script.text.contains("BEGIN ATOMIC")),
     }
 
-    // The Run SQL file splitter gives back exactly the script's statements (DELIMITER lines are no statements).
+    // The Run SQL file splitter gives back exactly the script's statements (DELIMITER / GO lines are no statements;
+    // a script with GO lines then runs batch by batch).
     let mut sp = Splitter::new(SplitConfig::for_driver(e.driver()));
     for (i, line) in script.text.split_inclusive('\n').enumerate() {
         sp.feed_line(line, i as u64 + 1);
@@ -240,7 +257,12 @@ async fn scenario(t: &Target) {
     )
     .await
     .expect("run sql file");
-    let n = want.len() as u64;
+    let n = if e == Engine::Mssql {
+        // GO batches: BEGIN TRANSACTION, each module, COMMIT TRANSACTION
+        script.text.lines().filter(|l| *l == "GO").count() as u64 / 2 + 2
+    } else {
+        want.len() as u64
+    };
     assert_eq!(
         (p.total, p.ok, p.failed),
         (Some(n), n, 0),
@@ -314,6 +336,29 @@ async fn scenario(t: &Target) {
                 label
             );
         }
+        Engine::Mssql => {
+            exec(&mut c, "EXEC dbo.bump 3").await;
+            assert_eq!(
+                one(&mut c, "SELECT CONCAT(id, ':', msg) FROM audit ORDER BY id").await,
+                vec![Some("1:trg;".into())],
+                "[{}]",
+                label
+            );
+            assert_eq!(
+                one(&mut c, "SELECT bal FROM acct ORDER BY id").await,
+                vec![Some("3".into()), Some("0".into())],
+                "[{}]",
+                label
+            );
+            // the procedure's second statement ran now, not while the migration created it
+            assert_eq!(
+                one(&mut c, "SELECT v FROM keep_rows ORDER BY id").await,
+                vec![Some("a;b".into())],
+                "[{}]",
+                label
+            );
+            exec(&mut c, "INSERT INTO keep_rows VALUES (2, 'END')").await;
+        }
         _ => {
             assert_eq!(
                 one(&mut c, "SELECT bump_sql(3)").await,
@@ -358,6 +403,7 @@ async fn compound_migrations_run_through_run_sql_file() {
         Engine::Mariadb,
         Engine::Sqlite,
         Engine::Postgres,
+        Engine::Mssql,
     ]) {
         scenario(&t).await;
     }
@@ -428,6 +474,26 @@ fn golden_sides(d: Dialect) -> (SchemaSnapshot, SchemaSnapshot) {
                 .into(),
             }],
         ),
+        Dialect::Mssql => (
+            vec![Routine {
+                name: "bump".into(),
+                kind: "procedure".into(),
+                signature: "(@n int)".into(),
+                definition: "CREATE PROCEDURE dbo.bump @n int AS\n\
+                    UPDATE acct SET bal = bal + @n WHERE id = 1;\n\
+                    DELETE FROM keep_rows WHERE id = 2;"
+                    .into(),
+                result: String::new(),
+            }],
+            vec![Trigger {
+                name: "acct_au".into(),
+                table: "acct".into(),
+                definition: "CREATE TRIGGER dbo.acct_au ON dbo.acct AFTER UPDATE AS\n\
+                    SET NOCOUNT ON;\n\
+                    INSERT INTO audit (id, msg) SELECT i.id, 'trg;' FROM inserted i;"
+                    .into(),
+            }],
+        ),
         _ => (
             vec![Routine {
                 name: "bump_sql".into(),
@@ -455,8 +521,12 @@ fn golden_sides(d: Dialect) -> (SchemaSnapshot, SchemaSnapshot) {
         triggers: if src { triggers.clone() } else { Vec::new() },
         errors: Vec::new(),
     };
-    let src_schema = if d == Dialect::Sqlite { "main" } else { "src" };
-    let tgt_schema = if d == Dialect::Sqlite { "main" } else { NS };
+    let (src_schema, tgt_schema) = match d {
+        Dialect::Sqlite => ("main", "main"),
+        // SQL Server namespaces are databases, their objects in dbo
+        Dialect::Mssql => ("dbo", "dbo"),
+        _ => ("src", NS),
+    };
     (side(src_schema, true), side(tgt_schema, false))
 }
 
@@ -477,6 +547,7 @@ fn golden_compound_migrations_are_current() {
         (Dialect::Mysql, "mysql"),
         (Dialect::Sqlite, "sqlite"),
         (Dialect::Postgres, "postgres"),
+        (Dialect::Mssql, "mssql"),
     ] {
         let (s, t) = golden_sides(d);
         let p = schema_migrate::plan(&s, &t, &CompareOptions::default(), &so, &labels);
@@ -499,6 +570,7 @@ fn golden_compound_migrations_are_current() {
         let mut sp = Splitter::new(SplitConfig::for_driver(match d {
             Dialect::Mysql => datatrip_core::model::Driver::Mysql,
             Dialect::Sqlite => datatrip_core::model::Driver::Sqlite,
+            Dialect::Mssql => datatrip_core::model::Driver::Mssql,
             _ => datatrip_core::model::Driver::Postgres,
         }));
         for (i, line) in text.split_inclusive('\n').enumerate() {

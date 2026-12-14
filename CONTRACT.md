@@ -1662,8 +1662,7 @@ unchanged. Pure logic with node tests (`node scripts/test-sqlsplit.mjs`): `src/s
      ELSIF ELSEIF WHILE RETURN RETURNS DIV MOD TEMP TEMPORARY MATERIALIZED VIEW FETCH FILTER WITHIN OUTPUT
      DISTINCTROW; also `DUPLICATE KEY` / `NO KEY` (→ UPDATE), `END TRY` (→ BEGIN CATCH). Not: `DEFAULT VALUES`, and ON
      after `=` or in a SET / PRAGMA statement (`SET NOCOUNT ON`). A word after `.` is a name, never a keyword;
-  5. not a SQL Server `GO` line: a statement whose last line is `GO` / `GO n` (alone at its line start) never splits
-     there — GO lines stay inside the statement text as before (the console doesn't split batches on GO);
+  5. (0.7.0: SQL Server `GO` / `GO n` lines end the statement themselves — "0.7.0 — compound statements");
   6. the first token after the blank lines (comments skipped) starts a statement in the dialect:
      - all: SELECT WITH INSERT UPDATE DELETE CREATE ALTER DROP VALUES BEGIN COMMIT ROLLBACK SAVEPOINT RELEASE EXPLAIN;
      - PostgreSQL also MERGE TRUNCATE GRANT REVOKE COMMENT ANALYZE VACUUM SET SHOW START CALL EXECUTE PREPARE
@@ -2184,7 +2183,8 @@ MigrationScript { text, lines: { text, kind }[], statements: string[], statement
   with the full definition (the target's column comment kept), `AFTER` for added columns, bodies with `;` between
   `DELIMITER $$` lines in the text (`statements` without them; 0.7.0: both the console's Run all and Run SQL file split
   the text into exactly `statements`); SQL Server `BEGIN TRANSACTION`, modules with
-  `EXEC sp_executesql N'CREATE OR ALTER …'` (target schema), `DEFAULT … FOR`; SQLite `PRAGMA foreign_keys = OFF`
+  `CREATE OR ALTER …` (target schema) each in its own batch — a `GO` line before and after, as SSMS scripts them (0.7.0;
+  before: `EXEC sp_executesql N'…'`), `DEFAULT … FOR`; SQLite `PRAGMA foreign_keys = OFF`
   around the transaction, table rebuild (create `<t>_new` from the source text → copy common columns → drop →
   rename → indexes and triggers of the table), `PRAGMA foreign_key_check` after.
 - The script only opens in a console on the target (`openConsole` with `title: "migration.sql"`); the console's
@@ -2277,6 +2277,13 @@ gutter, selections — whenever `SplitOptions.dialect` is set, i.e. `splitOption
   `BEGIN IMMEDIATE`, `BEGIN TRAN` …); PostgreSQL: only `BEGIN ATOMIC`; MySQL / MariaDB: in a routine head, an open
   block, after `label:`, or `BEGIN NOT ATOMIC`; SQLite: in a trigger (routine head) or an open block; SQL Server:
   always (IF … BEGIN … END, BEGIN TRY … END TRY are blocks).
+- **SQL Server batches**: a line holding only `GO` / `GO n` (any case, outside strings / comments / `[names]`) ends the
+  statement — open block or not — and belongs to none (console too; before 0.7.0 the console kept GO lines in the
+  text). A **module** — the routine head is PROC / PROCEDURE / FUNCTION / TRIGGER (CREATE, CREATE OR ALTER, ALTER) —
+  is never ended by `;`: it runs to the next GO line or the end, as T-SQL compiles a module's body to the end of its
+  batch (`CREATE PROCEDURE p AS UPDATE t SET a = 1; DELETE FROM t2;` is one statement: the DELETE is part of p, never
+  run on its own). Views / other statements end at `;` as before. Run SQL file then sends a file that has GO lines
+  batch by batch (unchanged).
 - **CASE** opens a CASE (not `END CASE`). **END** is decided by the next token: END CASE closes a CASE; END IF / LOOP /
   WHILE / REPEAT / FOR / CONVERSATION close nothing; otherwise END closes the innermost CASE, or the innermost block —
   PostgreSQL, SQL Server: always (END is reserved); SQLite: only right before the terminator (`END;`, the end);
@@ -2293,15 +2300,16 @@ gutter, selections — whenever `SplitOptions.dialect` is set, i.e. `splitOption
   GO line) in that one statement — the server rejects it as a whole and no body fragment runs on its own; extra ENDs
   close nothing. Known limits: an END used as a plain name right before `;` inside a MySQL / SQLite body (`SELECT a, end;`)
   closes the block early — quote it; a BEGIN used as a name inside a body opens a block (the rest stays together);
-  T-SQL routines without BEGIN … END still end at their first `;` (use GO / BEGIN … END); PostgreSQL CREATE RULE with
-  several parenthesized actions isn't recognised; GO lines are not separators in the console (as before).
-- **Tests**: shared golden corpus `scripts/fixtures/split-corpus.txt` (12 cases × dialects) run by both
+  a T-SQL module without a GO after it swallows the statements below it (as in T-SQL: they'd be part of its body —
+  the console shows one ▶ for all of it); PostgreSQL CREATE RULE with several parenthesized actions isn't recognised.
+- **Tests**: shared golden corpus `scripts/fixtures/split-corpus.txt` (13 cases × dialects) run by both
   `scripts/test-sqlsplit.mjs` (with and without blank-line rules) and `script_split_tests.rs` (fed line by line);
   per-splitter unit tests; incremental re-split through DELIMITER blocks. Real databases:
-  `crates/datatrip-core/tests/sql_compound_migration.rs` builds the objects on MySQL / MariaDB / SQLite / PostgreSQL,
+  `crates/datatrip-core/tests/sql_compound_migration.rs` builds the objects on MySQL / MariaDB / SQLite / PostgreSQL /
+  SQL Server (a procedure and a trigger with two-statement bodies, no BEGIN … END),
   generates the schema-compare migration, checks the Run SQL file splitter yields exactly `script.statements`, runs it
   with `run_sql_file`, then: no failures, rows unchanged, re-compare empty, objects work (CALL / trigger / function).
-  The same test keeps the golden migrations `scripts/fixtures/migration-compound-{mysql,sqlite,postgres}.sql` current
+  The same test keeps the golden migrations `scripts/fixtures/migration-compound-{mysql,sqlite,postgres,mssql}.sql` current
   (`DATATRIP_BLESS=1`); `scripts/emit-sql-fixtures.mjs` splits them with the console splitter (`ts-compound.jsonl`:
   objects created, no row changed; objects work) — `__datatrip_ns__` in fixture statements is the test namespace.
 - **UI**: schema compare's footer and help no longer send MySQL / SQLite users to Run SQL file.

@@ -2,7 +2,8 @@
 //! scanner that knows quotes, comments, PostgreSQL dollar quotes / `E'…'` strings, MySQL `DELIMITER` and
 //! `#` / `-- ` comments, and SQL Server `GO` lines. `sqlfile` feeds it and maps drivers to [`SplitConfig`].
 //! 0.7.0: compound statements stay whole — a `;` inside an open `BEGIN … END` block never ends a statement
-//! (MySQL / MariaDB routines, triggers, events; SQLite triggers; PostgreSQL `BEGIN ATOMIC`; T-SQL blocks). The
+//! (MySQL / MariaDB routines, triggers, events; SQLite triggers; PostgreSQL `BEGIN ATOMIC`; T-SQL blocks), and a
+//! SQL Server module (CREATE / ALTER PROCEDURE, FUNCTION, TRIGGER) runs to the next `GO` line or the end. The
 //! rules are the console's (`src/sqlsplit.ts`); both run the shared corpus `scripts/fixtures/split-corpus.txt`.
 //! Std only: `rustc --edition 2021 --test src/script_split.rs`.
 
@@ -40,7 +41,8 @@ pub enum Blocks {
     Mysql,
     /// In a trigger or an open block (else BEGIN starts a transaction); END is not reserved.
     Sqlite,
-    /// Any BEGIN but `BEGIN TRAN` / `TRANSACTION` / …; END is reserved.
+    /// Any BEGIN but `BEGIN TRAN` / `TRANSACTION` / …; END is reserved. A module (CREATE / ALTER PROC,
+    /// PROCEDURE, FUNCTION, TRIGGER) is never ended by `;`: its body runs to the end of the batch (GO / the end).
     Mssql,
 }
 
@@ -137,6 +139,8 @@ struct Tracker {
     /// The statement starts with CREATE / ALTER and its object kind isn't settled yet.
     head: bool,
     routine: bool,
+    /// SQL Server module: `;` doesn't end it.
+    module: bool,
     paren: u32,
     last: Last,
     /// Open blocks (true) and CASEs (false), innermost last.
@@ -155,6 +159,7 @@ impl Tracker {
             tokens: 0,
             head: false,
             routine: false,
+            module: false,
             paren: 0,
             last: Last::None,
             stack: Vec::new(),
@@ -274,6 +279,8 @@ impl Tracker {
                     self.head = false;
                 } else if ROUTINE_KINDS.contains(&up) {
                     self.routine = true;
+                    self.module = self.rules == Blocks::Mssql
+                        && matches!(up, "PROC" | "PROCEDURE" | "FUNCTION" | "TRIGGER");
                     self.head = false;
                 } else if OBJECT_KINDS.contains(&up) {
                     self.head = false;
@@ -309,10 +316,10 @@ impl Tracker {
         };
     }
 
-    /// At a `;`: true when it ends the statement (no open block).
+    /// At a `;`: true when it ends the statement (no open block, not a SQL Server module).
     fn semicolon_ends(&mut self) -> bool {
         self.resolve(Next::Term);
-        self.blocks == 0
+        self.blocks == 0 && !self.module
     }
 }
 

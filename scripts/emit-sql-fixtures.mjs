@@ -642,12 +642,12 @@ function perf(d) {
  * schema_migrate and kept current by crates/datatrip-core/tests/sql_compound_migration.rs), split exactly as the
  * console's Run all does (`splitStatements(text, splitOptionsFor(driver))`, editor.ts): MySQL `DELIMITER $$` blocks
  * with a procedure (nested blocks, labels, IF / WHILE / CASE … END CASE) and a trigger, a SQLite trigger with a
- * BEGIN … END body, a PostgreSQL BEGIN ATOMIC function. `__datatrip_ns__` is the test case's namespace (the
+ * BEGIN … END body, a PostgreSQL BEGIN ATOMIC function, SQL Server GO batches with a procedure and a trigger whose
+ * bodies have two statements without BEGIN … END (the procedure's DELETE must not run while it is created). `__datatrip_ns__` is the test case's namespace (the
  * executor substitutes it). Line 1: the migration creates exactly those objects and changes no row; line 2: they work.
  */
 function compound(d) {
   const dd = drv(d);
-  if (dd === "mssql") return;
   const text = readFileSync(join(root, `scripts/fixtures/migration-compound-${dd}.sql`), "utf8");
   const sql = SPL.splitStatements(text, U.splitOptionsFor(dd)).map((s) => s.text);
   const it = () => (dd === "postgres" ? "integer" : "INT");
@@ -666,6 +666,7 @@ function compound(d) {
     ],
     sqlite: [{ sql: "SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY 1", rows: [["acct_au"]] }],
     postgres: [{ sql: "SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = current_schema() ORDER BY 1", rows: [["bump_sql"]] }],
+    mssql: [{ sql: "SELECT name FROM sys.objects WHERE type IN ('P', 'TR') ORDER BY name", rows: [["acct_au"], ["bump"]] }],
   }[dd];
   emit("compound", { id: `compound/migration/${d}`, dialect: d, fixture: "none", setup, sql, expect: "ok", verify: objects, unchanged: "*" });
   const keep = { sql: "SELECT id, v FROM keep_rows ORDER BY id", rows: [["1", "a;b"], ["2", "END"]] };
@@ -674,6 +675,9 @@ function compound(d) {
     emit("compound", { id: `compound/works/${d}`, dialect: d, fixture: "none", setup, sql: [...sql, "CALL bump(3)", "CALL bump(0)", "CALL bump(1)"], expect: "ok", verify: [{ sql: "SELECT id, bal, note FROM acct ORDER BY id", rows: [["1", "4", "big"], ["2", "0", null]] }, audit, keep] });
   } else if (dd === "sqlite") {
     emit("compound", { id: `compound/works/${d}`, dialect: d, fixture: "none", setup, sql: [...sql, "UPDATE acct SET bal = 5 WHERE id = 1", "UPDATE acct SET bal = 1 WHERE id = 2"], expect: "ok", verify: [{ sql: "SELECT id, bal, note FROM acct ORDER BY id", rows: [["1", "5", "seen"], ["2", "1", "seen"]] }, audit, keep] });
+  } else if (dd === "mssql") {
+    // both statements of each body ran — now, when called / fired: the DELETE removed keep_rows 2, the trigger logged
+    emit("compound", { id: `compound/works/${d}`, dialect: d, fixture: "none", setup, sql: [...sql, "EXEC dbo.bump 3"], expect: "ok", verify: [{ sql: "SELECT id, bal FROM acct ORDER BY id", rows: [["1", "3"], ["2", "0"]] }, { sql: "SELECT id, msg FROM audit ORDER BY id", rows: [["1", "trg;"]] }, { sql: keep.sql, rows: [["1", "a;b"]] }] });
   } else {
     emit("compound", { id: `compound/works/${d}`, dialect: d, fixture: "none", setup, sql, expect: "ok", verify: [{ sql: "SELECT bump_sql(3), bump_sql(1)", rows: [["30", "1"]] }, keep] });
   }
