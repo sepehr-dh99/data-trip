@@ -133,11 +133,16 @@ the app's own splitter, into identical rows on every engine; the export changes 
 ### Run SQL file (`script_split.rs`, `sqlfile.rs`)
 
 The splitter cuts a script at `;` (or a MySQL `DELIMITER`, or SQL Server `GO` lines) outside quotes,
-identifiers, comments and PostgreSQL dollar quotes / `E'…'` strings. Dialect rules match the console splitter
+identifiers, comments and PostgreSQL dollar quotes / `E'…'` strings — 0.7.0: never at a `;` inside an open
+`BEGIN … END` block (MySQL / MariaDB routines, triggers, events; SQLite triggers; PostgreSQL `BEGIN ATOMIC`; T-SQL
+blocks), rules in CONTRACT.md "0.7.0 — compound statements". Dialect rules match the console splitter
 (`src/sqlsplit.ts`): block comments nest only on PostgreSQL / SQL Server; MySQL `--` is a comment only before
 whitespace; `]]` escapes `]` only on SQL Server. Unterminated text is emitted as the last statement. U (corpus
 per dialect + 12 000-script fuzz: splitting the join of generated statements gives them back exactly);
-I `sql_script_file.rs` (each statement runs once; a one-transaction run that fails changes nothing).
+I `sql_script_file.rs` (each statement runs once; a one-transaction run that fails changes nothing);
+golden corpus shared with the console splitter (`scripts/fixtures/split-corpus.txt`); I `sql_compound_migration.rs`
+(schema-compare migrations with compound bodies on MySQL / MariaDB / SQLite / PostgreSQL: split into exactly the
+script's statements, run once each, objects work, no row changed).
 
 ### App history database (`store_sql.rs`)
 
@@ -175,6 +180,10 @@ is_write_command`) was aligned with the frontend classifier (see below).
    MySQL / SQLite (hiding statements), SQLite `]]` was taken for an escape.
 8. **Redis read-only list** missed writes (GEORADIUS … STORE, XREADGROUP, PUBLISH, CLIENT KILL, CLUSTER /
    MODULE / MEMORY subcommands, module commands such as FT.CREATE / TS.ADD); aligned with the frontend.
+9. **Compound statements were cut at every `;`** (0.7.0, both splitters): a schema-compare migration with a
+   MySQL procedure / trigger or a SQLite trigger failed part-way (MySQL: half-applied), body fragments could run
+   alone, and the console sent `DELIMITER` lines to the server. Now one CREATE PROCEDURE / FUNCTION / TRIGGER /
+   EVENT (and BEGIN ATOMIC, T-SQL BEGIN … END) is one statement; unclosed blocks keep the rest together.
 
 ## Known limits (found, not changed)
 
@@ -195,7 +204,7 @@ is_write_command`) was aligned with the frontend classifier (see below).
 | Area | Unit tests | Integration tests (every engine) |
 |---|---:|---|
 | Read-only guard / SQLite authorizer | 9 (incl. fuzz) | `sql_read_only.rs` (2), `sql_local.rs` |
-| Splitter | 13 (incl. fuzz) | `sql_script_file.rs` |
+| Splitter | 17 (incl. fuzz, shared corpus) | `sql_script_file.rs`, `sql_compound_migration.rs` (2) |
 | Edits, transactions, routing (`sqlgen`) | 18 | `sql_edits.rs` (2), `sql_sessions.rs` (3) |
 | Catalog queries | 3 | `sql_catalog_ddl.rs` |
 | Show DDL queries / text | 8 + 14 | `sql_catalog_ddl.rs` |
@@ -279,6 +288,8 @@ directory passes with a note. Each line:
   `true` / `false`; use ORDER BY).
 - `unchanged`: those tables (`"*"`: every table of the namespace, read before `sql`) have the same rows (sorted)
   afterwards. `rollback: true`: `sql` runs between `BEGIN` and `ROLLBACK` and every table must be unchanged.
+- `__datatrip_ns__` anywhere in `setup` / `sql` / `verify` is replaced with the namespace's name (PostgreSQL schema,
+  MySQL database; SQLite `main`, SQL Server `dbo`) — for scripts that name their target (0.7.0, `ts-compound.jsonl`).
 - All failures are reported together with `id [server] (file:line)`.
 
 ## Coverage gate

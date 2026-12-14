@@ -1068,8 +1068,8 @@ test("splitter: blank-line rules never merge or cut a statement in ways that run
   assert.equal(split("SELECT * FROM t FOR NO KEY\n\nUPDATE", "postgres").length, 1);
   assert.equal(split("INSERT INTO t (SELECT 1)\n\nSELECT 2", "postgres").length, 2);
   assert.equal(split("WITH x AS WITH y AS (SELECT 1) SELECT 1", "postgres").length, 1);
-  // CASE … END CASE inside a MySQL routine body: one statement
-  assert.equal(split("CREATE PROCEDURE p() BEGIN CASE x WHEN 1 THEN SELECT 1; END CASE; END", "mysql").length, 3);
+  // CASE … END CASE inside a MySQL routine body: one statement (0.7.0: the whole procedure, `;`s included)
+  assert.equal(split("CREATE PROCEDURE p() BEGIN CASE x WHEN 1 THEN SELECT 1; END CASE; END", "mysql").length, 1);
   assert.equal(split("SELECT CASE WHEN a THEN 1 END CASE\n\nSELECT 2", "mysql").length, 1);
   // names with ]] and non-ASCII spaces
   assert.deepEqual(split("SELECT [a]];b] FROM t; SELECT 2", "mssql"), ["SELECT [a]];b] FROM t", "SELECT 2"]);

@@ -906,7 +906,7 @@ Rows are written with bound parameters in multi-row INSERTs, kept under each ser
 - PostgreSQL, SQL Server and SQLite scripts run in one transaction; MySQL commits each DDL statement on its own. SQLite can't alter a table in place: it is rebuilt (copy → drop → rename). SQL Server modules (views, functions, triggers) are created with \`CREATE OR ALTER\` through \`sp_executesql\`.
 - When DDL runs on either side the comparison is marked out of date: **Re-compare** shows what was resolved and what you left.
 
-> **Save as comparison profile** keeps the pair (data sources, database, schema) and the options on this computer — never passwords. Profiles show up under Saved comparisons and in ⌘K as “Compare: …”. MySQL trigger / routine bodies with several statements and SQLite triggers are written with DELIMITER / as one statement: run them with **Run SQL file…** (the console splits at every ;).`,
+> **Save as comparison profile** keeps the pair (data sources, database, schema) and the options on this computer — never passwords. Profiles show up under Saved comparisons and in ⌘K as “Compare: …”. Routine and trigger bodies with several statements (MySQL \`DELIMITER $$\` blocks, SQLite triggers, PostgreSQL \`BEGIN ATOMIC\`) run as one statement both from the console (Run all) and with **Run SQL file…**.`,
     keywords: "schema compare diff migration sync stage production drift alter script deploy differences ddl",
     tryIt: { label: "Compare schemas…", command: "compareSchemas" },
     related: ["erd-diagram", "show-ddl", "table-designer"],

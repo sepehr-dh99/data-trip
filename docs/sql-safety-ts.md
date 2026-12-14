@@ -33,7 +33,7 @@ line + branch). Modules marked *new* were split out of DOM code without changing
 | `src/ui/sqlTemplates.ts` (gate, *new*, from `navigator.ts`, `explorer.ts`, `app.ts`, `aiContext.ts`, `crossSource.ts`, `importWizard.ts`, `console.ts`) | Open table (`SELECT * FROM …`, run at once), routine / sequence skeletons (inserted), AI sample rows (run at once), PostgreSQL `search_path`, example cross-source query, import plan preview | Run-at-once statements are reads; names quoted; catalog text inside comments can't end the comment. |
 | `src/ui/erdSql.ts` (gate, v0.24) | Copy JOIN on an ERD relation: the JOIN clause following a foreign key, put on the clipboard (never run by the app) | Identifiers quoted when needed per dialect (hostile names stay one clause, checked with the reference lexer); parent qualified across schemas; alias for self-references. Tests `scripts/test-erd.mjs`; real-DB fixtures `ts-erd.jsonl` (hostile names, self-reference, two-column key, qualified parent on SQL Server / SQLite: the joined row counts). |
 | `src/ui/federation.ts` (gate) | Routing: native vs cross-source vs error for each console statement | Covered with the routing tests; the cross-source rewrite per source is done by the backend (`crates/datatrip-core/src/fedsql.rs`, Rust side). |
-| `src/sqlsplit.ts`, `src/ui/runGutter.ts` (gate; owned by the splitter work) | What "run statement at cursor / selection / run all" sends | Covered by `scripts/test-sqlsplit.mjs`, `test-grid-editor.mjs` and the splitter section of `test-sql-builders.mjs`. |
+| `src/sqlsplit.ts`, `src/ui/runGutter.ts` (gate; owned by the splitter work) | What "run statement at cursor / selection / run all" sends | Covered by `scripts/test-sqlsplit.mjs`, `test-grid-editor.mjs` and the splitter section of `test-sql-builders.mjs`. 0.7.0: compound bodies (BEGIN … END, MySQL `DELIMITER`) are one statement — golden corpus shared with Run SQL file (`scripts/fixtures/split-corpus.txt`), real-DB fixtures `ts-compound.jsonl` (schema-compare migrations split as Run all does). |
 | `src/ui/consoleOps.ts`, `src/ui/console.ts` | The run path: split → parameters → confirmations (production / risky) → route → page or run; Explain; filter; reconnect | DOM / IPC glue; every decision it takes calls the gated modules above (`classifyStatement`, `riskOf`, `isReadOnlyStatement`, `txEffect`, `pagedSql`, `countSql`, `filterProblem`, `explainSteps`, `prepareParams`, `routeStatement`). |
 | `src/ui/aiContext.ts`, `src/ui/aiCross.ts`, `src/ui/crossSource.ts` | Prompt text (CREATE TABLE descriptions, never run); cross-source check of AI SQL | Not executed; the one statement that runs (`sampleSql`) moved to `sqlTemplates.ts`. Tests: `test-ai-context.mjs`. |
 | `src/ui/explainPlan.ts` | Plan parsing only (re-exports `explainSql.ts`) | — |
@@ -111,8 +111,8 @@ Current numbers (all 100 %): prodSafety 568 lines / 432 branches, params 527 / 3
 
 ## Fixtures for the real-database harness
 
-`scripts/emit-sql-fixtures.mjs` writes `target/sql-fixtures/ts-<area>.jsonl` (areas: designer, extractors, params,
-paging, explain, estimates, sessions, snippets, templates, standard — 915 lines: postgres 190, mysql 195, mariadb 194,
+`scripts/emit-sql-fixtures.mjs` writes `target/sql-fixtures/ts-<area>.jsonl` (areas: compound (0.7.0), designer,
+extractors, params, paging, explain, estimates, sessions, snippets, templates, standard — 915 lines: postgres 190, mysql 195, mariadb 194,
 mssql 171, sqlite 165) for postgres, mysql, mariadb, mssql and sqlite, in the
 line contract `{id, dialect, fixture, setup?, sql, expect, verify?, unchanged?, rollback?}`. It is deterministic
 (byte-identical output) and validates every line against the contract — plus that each statement is one statement with

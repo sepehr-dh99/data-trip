@@ -999,7 +999,7 @@ export class ComparePane implements TabPane {
           ),
           skipped,
           lines,
-          h("div", { class: "cmp-sfoot" }, `Nothing runs from this tab. Open in console puts the script in a new console on ${sideName(tgt)}${prod ? " — under the PRODUCTION bar, where Run asks for confirmation." : "."}${d === "mysql" || d === "sqlite" ? " Trigger and routine bodies with several statements: run the saved .sql with Run SQL file… (the console splits at every ;)." : ""}`),
+          h("div", { class: "cmp-sfoot" }, `Nothing runs from this tab. Open in console puts the script in a new console on ${sideName(tgt)}${prod ? " — under the PRODUCTION bar, where Run asks for confirmation." : "."}`),
         ),
       ),
     );

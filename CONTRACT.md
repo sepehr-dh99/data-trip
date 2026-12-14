@@ -685,7 +685,8 @@ Backend `src-tauri/src/sqlfile.rs` (commands registered as `sqlfile::…`, state
 - **run_sql_file**: SQL drivers only. A blocking thread reads the file line by line (never whole), splits it
   (`sqlfile::Splitter`: '…' / "…" / `…` / [..] quotes, -- and nested /* */ comments, PostgreSQL `$tag$` bodies and
   E'…', MySQL backslash escapes, `#` comments, `/*! … */` kept as content, client `DELIMITER x`; SQL Server lines
-  `GO` / `GO n` end a batch, and a file containing GO is split on GO only), counts the statements in a first pass,
+  `GO` / `GO n` end a batch, and a file containing GO is split on GO only; 0.7.0: a `;` inside an open BEGIN … END
+  block is part of the statement — see "0.7.0 — compound statements"), counts the statements in a first pass,
   then streams them through a channel. Each statement runs with `Session::execute(sql, 1)` (no history). Options
   `SqlRunOptions { stopOnError, batchTx: number|null (statements per transaction; null/0 = auto-commit), singleTx }`:
   DataTrip sends `begin_sql` / `commit_sql` around batches (or the whole file); a failure inside a transaction rolls
@@ -1632,7 +1633,8 @@ unchanged. Pure logic with node tests (`node scripts/test-sqlsplit.mjs`): `src/s
   check (one SELECT). Redis / Kafka consoles keep one ▶ per command line. Callers without options (SQL file
   statement counts, `console.ts` drag and drop) split on `;` only, as before.
 - **`;` is unchanged**: a `;` (outside strings, quoted names, comments, `$tag$` bodies, `[…]`) always ends a statement
-  exactly as before; blank lines only split *inside* what `;` leaves together.
+  exactly as before (0.7.0: except inside a BEGIN … END block / under a MySQL `DELIMITER`); blank lines only split
+  *inside* what `;` leaves together.
 - **A blank-line split** happens at a run of whitespace containing ≥ 2 line breaks (at least one whitespace-only
   line; comments around it are fine, blank lines inside a comment / string don't count) after the statement has
   content, only when **all** of these hold:
@@ -1685,13 +1687,8 @@ unchanged. Pure logic with node tests (`node scripts/test-sqlsplit.mjs`): `src/s
      after an object kind / COLUMN / CONSTRAINT (`DROP TABLE ↵ IF EXISTS`); MySQL: SELECT / WITH / VALUES / TABLE /
      REPLACE never split from a CREATE TABLE that has no query / LIKE yet (`CREATE TABLE t (…) SELECT …`). TABLE and
      DESC are not statement starts (ORDER BY x ↵ DESC).
-- **Blocks**: BEGIN opens a block — PostgreSQL only `BEGIN ATOMIC`; MySQL only inside a routine / an open block /
-  after a `label:`; SQLite only in a trigger / open block; SQL Server and generic unless followed by TRANSACTION, TRAN,
-  WORK, DEFERRED, IMMEDIATE, EXCLUSIVE, ISOLATION, READ, DISTRIBUTED, DIALOG, CONVERSATION (or `;`). Open BEGIN blocks
-  carry past `;` (a procedure body with `;`s keeps its blank lines together until its END); CASE counts within its
-  statement. END closes the innermost CASE, else BEGIN; END CASE closes a CASE; END IF / LOOP / WHILE / REPEAT / FOR /
-  CONVERSATION close nothing counted. A MySQL `DELIMITER x` line (x ≠ `;`, at a line start) turns blank-line splitting
-  off until `DELIMITER ;` (the text is still split on `;` exactly as before).
+- **Blocks** (0.7.0: they also keep `;` inside the statement — "0.7.0 — compound statements"): no blank-line split
+  inside an open BEGIN … END block or CASE … END, nor while a MySQL client `DELIMITER` other than `;` is active.
 - **The split**: the first statement ends at its last token / trailing comment before the blank run (`terminated:
   false`, `endWithTerminator = end`); the next starts at the first non-whitespace after it (a comment there is its
   leading comment), its ▶ on its first non-comment line (`contentStart`, v0.20). Run at the cursor on the blank lines
@@ -1699,7 +1696,8 @@ unchanged. Pure logic with node tests (`node scripts/test-sqlsplit.mjs`): `src/s
   the gutter highlights no statement there (`activeRunStmt`).
 - **Incremental**: `Statement` gains `decidedBy` (the text before it decided the statement and its following boundary;
   `endWithTerminator` for a `;`, past the next statement's first token(s) for blank lines, length + 1 for the last) and
-  `carry` (open BEGIN blocks × 2 + 1 for an active DELIMITER, after the `;`). `resplitStatements` keeps the statements
+  `carry` (0.7.0: the active MySQL client delimiter after the terminator when it isn't `;`, else ""; blocks never
+  cross a boundary). `resplitStatements` keeps the statements
   with `decidedBy ≤ change.fromA`, resumes at the boundary after them (after the `;` with its carry, or at the next
   statement's start with neutral state) and stops at the first boundary after the change that was an old boundary with
   the same state. Equal to a full split (randomized edit tests per dialect); a plain full split costs about the same
@@ -2184,7 +2182,8 @@ MigrationScript { text, lines: { text, kind }[], statements: string[], statement
 - Dialects: PostgreSQL `SET search_path TO <target>, public` (+ `check_function_bodies = false` when routines are
   created), `BEGIN` / `COMMIT`, names qualified with the target schema; MySQL `USE`, no transaction, `MODIFY COLUMN`
   with the full definition (the target's column comment kept), `AFTER` for added columns, bodies with `;` between
-  `DELIMITER $$` lines in the text (`statements` without them); SQL Server `BEGIN TRANSACTION`, modules with
+  `DELIMITER $$` lines in the text (`statements` without them; 0.7.0: both the console's Run all and Run SQL file split
+  the text into exactly `statements`); SQL Server `BEGIN TRANSACTION`, modules with
   `EXEC sp_executesql N'CREATE OR ALTER …'` (target schema), `DEFAULT … FOR`; SQLite `PRAGMA foreign_keys = OFF`
   around the transaction, table rebuild (create `<t>_new` from the source text → copy common columns → drop →
   rename → indexes and triggers of the table), `PRAGMA foreign_key_check` after.
@@ -2256,3 +2255,54 @@ refreshed (`store.onSchema`).
   `goTo`: explorer (default) or DDL; ⌘B stays Toggle sidebar. Keys: `quickFix` ⌥↵ (keymap), fixed ⌥⇧↵ (apply first fix)
   and ⇧F6 (rename alias); ⌥⌘D on a name in the editor shows that table's DDL.
 - Initial web bundle: ≈560 bytes gzip of hooks; everything else is in the lazy chunk.
+
+## 0.7.0 — compound statements (splitters)
+
+Bug (release blocker): both statement splitters cut at every `;` outside strings / comments, so a routine or trigger
+body with several statements (schema-compare migrations: MySQL / MariaDB procedures, functions, triggers, events;
+SQLite triggers; PostgreSQL `BEGIN ATOMIC`) was sent in fragments — the script failed part-way (MySQL: half-applied,
+DDL commits on its own) and fragments of the body could run on their own. The console also sent `DELIMITER $$` lines
+to the server. Fixed in both splitters with the same rules: `src/sqlsplit.ts` (console: Run all, run at cursor, the
+gutter, selections — whenever `SplitOptions.dialect` is set, i.e. `splitOptionsFor`) and
+`crates/datatrip-core/src/script_split.rs` (Run SQL file; `SplitConfig.blocks: Blocks`, set by
+`SplitConfig::for_driver`). Callers without a dialect (SQL file statement counts, drag and drop) still split on `;` only.
+
+- **Tokens**: words, quoted names / strings / dollar bodies (opaque), punctuation; comments and whitespace skipped. A
+  word right after `.` is a name, never a keyword. Digit- / `$`-led words are numbers.
+- **Routine head**: the statement starts with CREATE / ALTER and, at parenthesis depth 0 and before an object kind
+  (TABLE, VIEW, INDEX, …) settles it, has TRIGGER / FUNCTION / PROCEDURE / PROC / EVENT / RULE / PACKAGE (DEFINER = …,
+  OR REPLACE, TEMP … may come before). `… AS WITH` before that ends the head.
+- **BEGIN** opens a block, decided by the next token: never before the terminator or TRANSACTION, TRAN, WORK, DEFERRED,
+  IMMEDIATE, EXCLUSIVE, ISOLATION, READ, DISTRIBUTED, DIALOG, CONVERSATION (transactions: `BEGIN;`, `BEGIN WORK`,
+  `BEGIN IMMEDIATE`, `BEGIN TRAN` …); PostgreSQL: only `BEGIN ATOMIC`; MySQL / MariaDB: in a routine head, an open
+  block, after `label:`, or `BEGIN NOT ATOMIC`; SQLite: in a trigger (routine head) or an open block; SQL Server:
+  always (IF … BEGIN … END, BEGIN TRY … END TRY are blocks).
+- **CASE** opens a CASE (not `END CASE`). **END** is decided by the next token: END CASE closes a CASE; END IF / LOOP /
+  WHILE / REPEAT / FOR / CONVERSATION close nothing; otherwise END closes the innermost CASE, or the innermost block —
+  PostgreSQL, SQL Server: always (END is reserved); SQLite: only right before the terminator (`END;`, the end);
+  MySQL / MariaDB: right before the terminator or `END label` + terminator (END is not reserved there:
+  `SELECT start, end FROM t` inside a body stays a name).
+- **`;`** ends the statement only when no block is open (open CASEs alone don't hold it; they are reset at the
+  boundary). Blocks never cross a boundary.
+- **MySQL `DELIMITER x`** (client command): a line whose first word is DELIMITER, followed by blanks and an argument,
+  when no statement has started (comments before it belong to no statement; console: blank lines before it end the
+  statement above). x = the first whitespace-separated token (the rest of the line is ignored); the line is never
+  sent. While x ≠ `;`, x (outside quotes / comments; a word ends where x starts: `END$$`) always ends the statement —
+  open block or not, exactly as the mysql client — and `;` is ordinary text. `DELIMITER ;` restores `;`.
+- **Unbalanced / malformed** (conservative): an unclosed block keeps the rest of the text (up to a client delimiter or
+  GO line) in that one statement — the server rejects it as a whole and no body fragment runs on its own; extra ENDs
+  close nothing. Known limits: an END used as a plain name right before `;` inside a MySQL / SQLite body (`SELECT a, end;`)
+  closes the block early — quote it; a BEGIN used as a name inside a body opens a block (the rest stays together);
+  T-SQL routines without BEGIN … END still end at their first `;` (use GO / BEGIN … END); PostgreSQL CREATE RULE with
+  several parenthesized actions isn't recognised; GO lines are not separators in the console (as before).
+- **Tests**: shared golden corpus `scripts/fixtures/split-corpus.txt` (12 cases × dialects) run by both
+  `scripts/test-sqlsplit.mjs` (with and without blank-line rules) and `script_split_tests.rs` (fed line by line);
+  per-splitter unit tests; incremental re-split through DELIMITER blocks. Real databases:
+  `crates/datatrip-core/tests/sql_compound_migration.rs` builds the objects on MySQL / MariaDB / SQLite / PostgreSQL,
+  generates the schema-compare migration, checks the Run SQL file splitter yields exactly `script.statements`, runs it
+  with `run_sql_file`, then: no failures, rows unchanged, re-compare empty, objects work (CALL / trigger / function).
+  The same test keeps the golden migrations `scripts/fixtures/migration-compound-{mysql,sqlite,postgres}.sql` current
+  (`DATATRIP_BLESS=1`); `scripts/emit-sql-fixtures.mjs` splits them with the console splitter (`ts-compound.jsonl`:
+  objects created, no row changed; objects work) — `__datatrip_ns__` in fixture statements is the test namespace.
+- **UI**: schema compare's footer and help no longer send MySQL / SQLite users to Run SQL file.
+

@@ -3,6 +3,7 @@
 // gutter ▶ (src/ui/runGutter.ts).
 // Run: node scripts/test-sqlsplit.mjs   (Node ≥ 22.18; older Node 22: node --experimental-strip-types …)
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { register } from "node:module";
 
 // The frontend imports siblings without an extension (Vite style): let node try "<specifier>.ts".
@@ -405,83 +406,166 @@ test("generic dialect: BEGIN is a block unless it starts a transaction", () => {
   assert.deepEqual(texts("BEGIN\n\nUPDATE t SET a = 1", OPT.postgres), ["BEGIN", "UPDATE t SET a = 1"]);
 });
 
-// ---------------------------------------------------------------- blocks and DELIMITER across `;`
+// ---------------------------------------------------------------- 0.7.0: compound statements and DELIMITER
 
-test("an open BEGIN … END block carries past `;`: blank lines inside it don't split", () => {
+test("a ; inside an open BEGIN … END block never ends the statement (procedures, triggers, BEGIN ATOMIC, T-SQL blocks)", () => {
   const ms = "CREATE PROCEDURE p AS\nBEGIN\n  SELECT 1;\n\n  UPDATE t SET a = 1\n\n  DELETE FROM t WHERE id = 2;\nEND;\n\nSELECT 3\n\nSELECT 4";
   assert.deepEqual(texts(ms, OPT.mssql), [
-    "CREATE PROCEDURE p AS\nBEGIN\n  SELECT 1",
-    "UPDATE t SET a = 1\n\n  DELETE FROM t WHERE id = 2",
-    "END",
+    "CREATE PROCEDURE p AS\nBEGIN\n  SELECT 1;\n\n  UPDATE t SET a = 1\n\n  DELETE FROM t WHERE id = 2;\nEND",
     "SELECT 3",
     "SELECT 4",
   ]);
-  const st = S.splitStatements(ms, OPT.mssql);
-  assert.equal(st[0].carry, 2, "one open block (× 2)");
-  assert.equal(st[1].carry, 2);
-  assert.equal(st[2].carry, 0);
+  for (const s of S.splitStatements(ms, OPT.mssql)) assert.equal(s.carry, "");
   const tsql = "BEGIN TRY\n  BEGIN TRAN;\n\n  UPDATE a SET b = b - 1 WHERE id = 1\n\n  UPDATE a SET b = b + 1 WHERE id = 2;\n  COMMIT;\nEND TRY\nBEGIN CATCH\n  ROLLBACK;\nEND CATCH";
-  assert.ok(texts(tsql, OPT.mssql).includes("UPDATE a SET b = b - 1 WHERE id = 1\n\n  UPDATE a SET b = b + 1 WHERE id = 2"));
+  assert.deepEqual(texts(tsql, OPT.mssql), [tsql]);
+  // T-SQL IF … BEGIN … END: the DELETE never runs on its own
+  assert.deepEqual(texts("IF @x = 1 BEGIN PRINT 'a'; DELETE FROM t; END; SELECT 1;", OPT.mssql), ["IF @x = 1 BEGIN PRINT 'a'; DELETE FROM t; END", "SELECT 1"]);
   const lite = "CREATE TRIGGER trg AFTER INSERT ON t\nBEGIN\n  UPDATE c SET n = n + 1;\n\n  DELETE FROM d\n\n  ;\nEND;\n\nSELECT 1\n\nSELECT 2";
-  assert.deepEqual(texts(lite, OPT.sqlite).slice(-2), ["SELECT 1", "SELECT 2"]);
-  assert.ok(texts(lite, OPT.sqlite).includes("DELETE FROM d"));
-  // PostgreSQL BEGIN ATOMIC
-  const pg = "CREATE FUNCTION f() RETURNS int LANGUAGE sql\nBEGIN ATOMIC\n  SELECT 1;\n\n  SELECT 2\n\n  SELECT 3;\nEND;\n\nSELECT 4\n\nSELECT 5";
-  assert.deepEqual(texts(pg, OPT.postgres), ["CREATE FUNCTION f() RETURNS int LANGUAGE sql\nBEGIN ATOMIC\n  SELECT 1", "SELECT 2\n\n  SELECT 3", "END", "SELECT 4", "SELECT 5"]);
-  // END IF / END LOOP don't close the counted BEGIN (MySQL routine)
-  const my = "CREATE PROCEDURE p()\nBEGIN\n  IF a THEN\n    SELECT 1;\n  END IF;\n\n  UPDATE t SET a = 1\n\n  DELETE FROM t;\nEND;\n\nSELECT 2\n\nSELECT 3";
-  const mt = texts(my, OPT.mysql);
-  assert.ok(mt.includes("UPDATE t SET a = 1\n\n  DELETE FROM t"), JSON.stringify(mt));
-  assert.deepEqual(mt.slice(-2), ["SELECT 2", "SELECT 3"]);
+  assert.deepEqual(texts(lite, OPT.sqlite), ["CREATE TRIGGER trg AFTER INSERT ON t\nBEGIN\n  UPDATE c SET n = n + 1;\n\n  DELETE FROM d\n\n  ;\nEND", "SELECT 1", "SELECT 2"]);
+  const pg = "CREATE FUNCTION f() RETURNS int LANGUAGE sql\nBEGIN ATOMIC\n  SELECT CASE WHEN true THEN 1 END;\n\n  SELECT 2\n\n  SELECT 3;\nEND;\n\nSELECT 4\n\nSELECT 5";
+  assert.deepEqual(texts(pg, OPT.postgres), ["CREATE FUNCTION f() RETURNS int LANGUAGE sql\nBEGIN ATOMIC\n  SELECT CASE WHEN true THEN 1 END;\n\n  SELECT 2\n\n  SELECT 3;\nEND", "SELECT 4", "SELECT 5"]);
+  // END IF / END LOOP / END WHILE / END REPEAT don't close the BEGIN; labels; nested blocks (MySQL routine)
+  const my = [
+    "CREATE DEFINER=`root`@`%` PROCEDURE p(IN n INT)",
+    "outer_blk: BEGIN",
+    "  DECLARE i INT DEFAULT 0;",
+    "  DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; RESIGNAL; END;",
+    "  IF n > 0 THEN",
+    "    SELECT 1;",
+    "  ELSEIF n < 0 THEN SELECT 2;",
+    "  END IF;",
+    "  w: WHILE i < n DO SET i = i + 1; END WHILE w;",
+    "  REPEAT SET i = i - 1; UNTIL i <= 0 END REPEAT;",
+    "  l: LOOP LEAVE l; END LOOP l;",
+    "  CASE n WHEN 1 THEN SELECT 1; ELSE BEGIN SELECT CASE WHEN n > 2 THEN 'x' END; END; END CASE;",
+    "  inner_blk: BEGIN UPDATE t SET a = 1; END inner_blk;",
+    "END outer_blk;",
+  ].join("\n");
+  assert.deepEqual(texts(`${my}\nSELECT 2;\n\nDELETE FROM t`, OPT.mysql), [`${my.slice(0, -1)}`, "SELECT 2", "DELETE FROM t"]);
+  assert.deepEqual(texts(`${my}\nSELECT 2;`, { ...OPT.mysql, blankLines: false }), [my.slice(0, -1), "SELECT 2"]);
 });
 
-test("CASE … END counts within its statement only; END CASE closes a CASE, not the BEGIN around it", () => {
-  // an unfinished CASE before a ; (typing) doesn't keep later statements together
-  assert.deepEqual(texts("SELECT CASE WHEN a THEN 1;\n\nSELECT 2\n\nSELECT 3", OPT.postgres), ["SELECT CASE WHEN a THEN 1", "SELECT 2", "SELECT 3"]);
-  const my = "CREATE PROCEDURE p()\nBEGIN\n  CASE x WHEN 1 THEN SELECT 1;\n\n  WHEN 2 THEN SELECT 2;\n  END CASE;\n\n  UPDATE t SET a = 1\n\n  DELETE FROM t;\nEND;\n\nSELECT 2\n\nSELECT 3";
-  const mt = texts(my, OPT.mysql);
-  assert.ok(mt.includes("UPDATE t SET a = 1\n\n  DELETE FROM t"), JSON.stringify(mt));
-  assert.deepEqual(mt.slice(-2), ["SELECT 2", "SELECT 3"]);
+test("compound rules don't touch transactions, END as a name, CASE expressions, strings and comments", () => {
+  assert.deepEqual(texts("BEGIN;\nUPDATE t SET a = 1;\nCOMMIT;", OPT.postgres), ["BEGIN", "UPDATE t SET a = 1", "COMMIT"]);
+  assert.deepEqual(texts("BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT 1; END;", OPT.postgres), ["BEGIN ISOLATION LEVEL SERIALIZABLE", "SELECT 1", "END"]);
+  assert.deepEqual(texts("BEGIN; START TRANSACTION; BEGIN WORK; SELECT 1;", OPT.mysql), ["BEGIN", "START TRANSACTION", "BEGIN WORK", "SELECT 1"]);
+  assert.deepEqual(texts("BEGIN IMMEDIATE; BEGIN TRANSACTION; END; BEGIN;", OPT.sqlite), ["BEGIN IMMEDIATE", "BEGIN TRANSACTION", "END", "BEGIN"]);
+  assert.deepEqual(texts("BEGIN TRAN; BEGIN TRANSACTION; COMMIT;", OPT.mssql), ["BEGIN TRAN", "BEGIN TRANSACTION", "COMMIT"]);
+  for (const d of ["postgres", "mysql", "sqlite"]) {
+    assert.deepEqual(texts("SELECT begin, end FROM t; UPDATE t SET end = 1;", OPT[d]), ["SELECT begin, end FROM t", "UPDATE t SET end = 1"], d);
+  }
+  for (const d of DIALECTS) {
+    assert.deepEqual(texts("SELECT CASE WHEN a THEN 1 ELSE 2 END AS x FROM t; SELECT 2;", OPT[d]), ["SELECT CASE WHEN a THEN 1 ELSE 2 END AS x FROM t", "SELECT 2"], d);
+    assert.deepEqual(texts("SELECT 'BEGIN', \"begin\" /* BEGIN */ -- BEGIN\n; SELECT 2;", OPT[d]), ["SELECT 'BEGIN', \"begin\" /* BEGIN */ -- BEGIN", "SELECT 2"], d);
+    // an unfinished CASE before a ; (typing) doesn't keep later statements together
+    assert.deepEqual(texts("SELECT CASE WHEN a THEN 1;\n\nSELECT 2", OPT[d]), ["SELECT CASE WHEN a THEN 1", "SELECT 2"], d);
+  }
+  // a name after `.` is never a keyword; PostgreSQL bodies in dollar quotes are one token
+  assert.deepEqual(texts("CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT t.end; END; SELECT 1;", OPT.sqlite), ["CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT t.end; END", "SELECT 1"]);
+  assert.deepEqual(texts("DO $$ BEGIN PERFORM 1; END $$; SELECT 1;", OPT.postgres), ["DO $$ BEGIN PERFORM 1; END $$", "SELECT 1"]);
+  // MySQL: END closes a block only before the terminator or `END label;` (END is not reserved there)
+  assert.deepEqual(texts("CREATE PROCEDURE p() BEGIN SELECT a, end FROM t; SELECT 1; END; SELECT 2;", OPT.mysql), ["CREATE PROCEDURE p() BEGIN SELECT a, end FROM t; SELECT 1; END", "SELECT 2"]);
+  // generic rules (no dialect, no blank lines: `;` only, as before)
+  assert.deepEqual(texts("CREATE TRIGGER g BEGIN SELECT 1; END;"), ["CREATE TRIGGER g BEGIN SELECT 1", "END"]);
 });
 
-test("MySQL DELIMITER blocks: split on ; as before, never on blank lines while the delimiter isn't ;", () => {
+test("unbalanced blocks keep the rest of the text in one statement (the server rejects it; no fragment runs alone)", () => {
+  assert.deepEqual(texts("CREATE PROCEDURE p() BEGIN SELECT 1;\nDELETE FROM t;\nSELECT 2;", OPT.mysql), ["CREATE PROCEDURE p() BEGIN SELECT 1;\nDELETE FROM t;\nSELECT 2;"]);
+  assert.deepEqual(texts("CREATE TRIGGER g AFTER INSERT ON t BEGIN DELETE FROM t;", OPT.sqlite), ["CREATE TRIGGER g AFTER INSERT ON t BEGIN DELETE FROM t;"]);
+  // more ENDs than BEGINs change nothing
+  assert.deepEqual(texts("END; END; SELECT 1;", OPT.sqlite), ["END", "END", "SELECT 1"]);
+  // the client delimiter always ends the statement, open block or not
+  assert.deepEqual(texts("DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1;$$\nDELIMITER ;\nSELECT 2;", OPT.mysql), ["CREATE PROCEDURE p() BEGIN SELECT 1;", "SELECT 2"]);
+});
+
+test("MySQL DELIMITER: a client command (not sent), its delimiter ends statements, ; is ordinary text meanwhile", () => {
   const sql = [
-    "SELECT 1",
-    "",
+    "SELECT 1;",
+    "-- about p",
     "DELIMITER $$",
     "CREATE PROCEDURE p()",
     "BEGIN",
     "  SELECT 1;",
     "",
-    "  UPDATE t SET a = 1",
-    "",
-    "  SELECT 2;",
+    "  UPDATE t SET a = 1;",
     "END$$",
     "",
-    "CREATE PROCEDURE q()",
-    "BEGIN",
-    "  SELECT 3",
-    "END$$",
+    "CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW BEGIN SET NEW.a = 1; END $$",
     "DELIMITER ;",
     "",
     "SELECT 4",
     "",
     "SELECT 5",
   ].join("\n");
-  const plain = S.splitStatements(sql, { ...OPT.mysql, blankLines: false }).map((s) => s.text);
-  const smart = texts(sql, OPT.mysql);
-  // the ;-split pieces are the same as without blank-line splitting, except the very end (after DELIMITER ;)
-  assert.deepEqual(smart.slice(0, plain.length - 1), plain.slice(0, -1));
-  assert.deepEqual(smart.slice(-2), ["SELECT 4", "SELECT 5"]);
-  // the text inside the DELIMITER block never splits on blank lines
-  assert.ok(smart.some((t) => t.includes("UPDATE t SET a = 1\n\n  SELECT 2")));
-  assert.ok(smart.some((t) => t.includes("END$$\n\nCREATE PROCEDURE q()")));
+  const st = S.splitStatements(sql, OPT.mysql);
+  assert.deepEqual(st.map((s) => s.text), [
+    "SELECT 1",
+    "CREATE PROCEDURE p()\nBEGIN\n  SELECT 1;\n\n  UPDATE t SET a = 1;\nEND",
+    "CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW BEGIN SET NEW.a = 1; END",
+    "SELECT 4",
+    "SELECT 5",
+  ]);
+  assert.deepEqual(st.map((s) => s.carry), ["", "$$", "$$", "", ""]);
+  assert.equal(sql.slice(st[1].end, st[1].endWithTerminator), "$$");
   // ddl.rs's SHOW CREATE output (DELIMITER ;;)
-  const ddl = "DELIMITER ;;\nCREATE PROCEDURE p() BEGIN SELECT 1;\n\nSELECT 2\n\nSELECT 3; END\n;;\nDELIMITER ;\n\nSELECT 4\n\nSELECT 5";
-  const dt = texts(ddl, OPT.mysql);
-  assert.deepEqual(dt.slice(-2), ["SELECT 4", "SELECT 5"]);
-  assert.ok(dt.includes("SELECT 2\n\nSELECT 3"), JSON.stringify(dt));
-  assert.equal(S.splitStatements(ddl, OPT.mysql)[0].carry, 1, "DELIMITER ;; is active after its own statement");
+  const ddl = "DELIMITER ;;\nCREATE PROCEDURE p() BEGIN SELECT 1;\n\nSELECT 2; END\n;;\nDELIMITER ;\n\nSELECT 4\n\nSELECT 5";
+  assert.deepEqual(texts(ddl, OPT.mysql), ["CREATE PROCEDURE p() BEGIN SELECT 1;\n\nSELECT 2; END", "SELECT 4", "SELECT 5"]);
+  // blank lines before a DELIMITER line end the statement before it
+  assert.deepEqual(texts("SELECT 1\n\nDELIMITER //\nSELECT 2//\nDELIMITER ;\nSELECT 3", OPT.mysql), ["SELECT 1", "SELECT 2", "SELECT 3"]);
+  // not a command: without an argument, not first on its line, inside a statement, other dialects
+  assert.deepEqual(texts("DELIMITER\nSELECT 1;\nSELECT 2\nDELIMITER //\n;", OPT.mysql), ["DELIMITER\nSELECT 1", "SELECT 2\nDELIMITER //"]);
+  assert.deepEqual(texts("SELECT 1; DELIMITER //\nSELECT 2;", OPT.mysql), ["SELECT 1", "DELIMITER //\nSELECT 2"]);
+  assert.deepEqual(texts("DELIMITER;\nSELECT 2;", OPT.mysql), ["DELIMITER", "SELECT 2"]);
+  assert.deepEqual(texts("DELIMITER //\nSELECT 2;", OPT.postgres), ["DELIMITER //\nSELECT 2"]);
+  // the rest of its line is ignored; a delimiter inside strings / comments / names doesn't count
+  assert.deepEqual(texts("DELIMITER // ignored\nSELECT '//', `a//b` /* // */ FROM t//\nSELECT 3//", OPT.mysql), ["SELECT '//', `a//b` /* // */ FROM t", "SELECT 3"]);
+  // a word ends at the delimiter
+  assert.deepEqual(texts("DELIMITER $$\nSELECT abc$$SELECT 2$$", OPT.mysql), ["SELECT abc", "SELECT 2"]);
+  // incremental re-split through a DELIMITER block equals a full split
+  let text = sql;
+  let prev = S.splitStatements(text, OPT.mysql);
+  for (const [at, ins] of [[sql.indexOf("FOR EACH ROW"), "x "], [sql.indexOf("$$"), "//"], [sql.indexOf("DELIMITER ;"), "\n"], [5, "\n\n"], [sql.length, ";"]]) {
+    const e = edit(text, at, at, ins);
+    const next = S.resplitStatements(prev, e.text, e.ch, OPT.mysql);
+    assert.deepEqual(next, S.splitStatements(e.text, OPT.mysql));
+    text = e.text;
+    prev = next;
+  }
+});
+
+/** scripts/fixtures/split-corpus.txt: the golden corpus shared with Run SQL file (crates/datatrip-core/src/script_split_tests.rs). */
+function sharedCorpus() {
+  const text = readFileSync(new URL("./fixtures/split-corpus.txt", import.meta.url), "utf8");
+  const cases = [];
+  let cur = null;
+  let part = null;
+  for (const line of text.split("\n")) {
+    const m = /^@@ case (.*) \| (.*)$/.exec(line);
+    if (m) {
+      cur = { name: m[1], dialects: m[2].trim().split(/\s+/), sql: [], stmts: [] };
+      part = cur.sql;
+    } else if (cur && line === "@@ stmt") {
+      part = [];
+      cur.stmts.push(part);
+    } else if (cur && line === "@@ end") {
+      cases.push({ name: cur.name, dialects: cur.dialects, sql: cur.sql.join("\n"), stmts: cur.stmts.map((l) => l.join("\n")) });
+      cur = null;
+    } else if (cur) part.push(line);
+  }
+  return cases;
+}
+
+test("shared golden corpus (the same statements as Run SQL file), with and without blank-line rules", () => {
+  const cases = sharedCorpus();
+  assert.ok(cases.length >= 10);
+  for (const c of cases) {
+    for (const d of c.dialects) {
+      assert.ok(DIALECTS.includes(d), c.name);
+      for (const blank of [false, true]) {
+        assert.deepEqual(texts(c.sql, { ...OPT[d], blankLines: blank }), c.stmts, `${c.name} (${d}, blankLines=${blank})`);
+      }
+    }
+  }
 });
 
 // ---------------------------------------------------------------- dialect comments and quoted names

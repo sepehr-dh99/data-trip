@@ -1,4 +1,8 @@
 // SQL statement splitter: splits on `;` while respecting quotes, comments and dollar-quoted bodies.
+// 0.7.0: with a dialect, compound bodies stay whole (a `;` inside an open BEGIN … END block never ends a statement:
+// MySQL / MariaDB routines, triggers and events, SQLite triggers, PostgreSQL BEGIN ATOMIC, T-SQL blocks) and the MySQL
+// client command `DELIMITER x` is honoured (CONTRACT.md "0.7.0 — compound statements"; the same rules as
+// crates/datatrip-core/src/script_split.rs, shared corpus scripts/fixtures/split-corpus.txt).
 // v0.22: with `blankLines` (the console's options, `splitOptionsFor`), a run of blank lines also separates two
 // statements when the text after it clearly starts a new statement and the text before it is complete (CONTRACT.md
 // "v0.22 — blank lines separate statements"). The rules only ever decline to split when in doubt.
@@ -23,10 +27,11 @@ export interface Statement {
    */
   decidedBy: number;
   /**
-   * v0.22 (for `resplitStatements`): scanner state carried past this statement's `;` — open BEGIN … END blocks
-   * (× 2) and an active MySQL client `DELIMITER` (+ 1). 0 = neutral (always for blank-line boundaries).
+   * (for `resplitStatements`): scanner state carried past this statement's terminator — 0.7.0: the active MySQL
+   * client `DELIMITER` when it isn't `;` ("" = neutral; always for blank-line boundaries). Open BEGIN … END blocks
+   * never cross a boundary: a `;` inside one doesn't end the statement.
    */
-  carry: number;
+  carry: string;
 }
 
 /** v0.22: dialect of the blank-line rules (statement keywords, BEGIN blocks, GO, DELIMITER). */
@@ -76,7 +81,7 @@ const START: Record<SplitDialect | "generic", Set<string>> = {
   ),
   mysql: words(
     `${COMMON_START} REPLACE TRUNCATE GRANT REVOKE DESCRIBE ANALYZE OPTIMIZE SET SHOW USE START CALL EXECUTE PREPARE
-     DEALLOCATE DECLARE LOCK UNLOCK`,
+     DEALLOCATE DECLARE LOCK UNLOCK DELIMITER`,
   ),
   sqlite: words(`${COMMON_START} REPLACE ANALYZE VACUUM PRAGMA ATTACH DETACH REINDEX`),
   mssql: words(
@@ -125,6 +130,11 @@ const MYSQL_CTAS = words("SELECT WITH VALUES TABLE REPLACE");
 const TXN_WORDS = words("TRANSACTION TRAN WORK DEFERRED IMMEDIATE EXCLUSIVE ISOLATION READ DISTRIBUTED DIALOG CONVERSATION");
 /** END followed by these does not close a BEGIN / CASE we counted. */
 const END_NOT_CLOSER = words("IF LOOP WHILE REPEAT FOR CONVERSATION");
+/** MySQL: a word after END that is not a label (END BEGIN / END END / END CASE …). */
+const NOT_LABEL = words("BEGIN END CASE");
+/** Block stack entries: an open BEGIN … END block / an open CASE … END. */
+const B = 1;
+const C = 0;
 /** `WITH <x> AS`: x is not a CTE name. */
 const WITH_NOT_NAME = words("ORDINALITY TIME NO CHECK GRANT ROLLUP TIES CUBE LOCAL CASCADED HOLD DATA");
 
@@ -145,7 +155,7 @@ interface Tok {
 function scan(
   sql: string,
   from: number,
-  carryIn: number,
+  carryIn: string,
   opts: SplitOptions,
   emit: (s: Statement, next: number) => boolean,
 ): void {
@@ -158,6 +168,8 @@ function scan(
   const nested = opts.nestedComments !== false;
   const smart = opts.blankLines === true;
   const dialect = opts.dialect;
+  /** 0.7.0: token analysis (blocks, DELIMITER) — with a dialect or the blank-line rules. */
+  const track = smart || dialect !== undefined;
   const startSet = START[dialect ?? "generic"];
   const n = sql.length;
   let i = from;
@@ -167,10 +179,11 @@ function scan(
   /** Furthest char examined + 1 (n + 1: the end of the text was). */
   let look = from;
 
-  // ---- blank-line state (smart only). Carried past a `;`: open BEGIN blocks and an active MySQL DELIMITER.
-  let block = carryIn >> 1;
-  let delim = (carryIn & 1) === 1;
-  let cases = 0; // open CASE … END in this statement
+  // ---- token state (track only). Carried past a boundary: an active MySQL client DELIMITER (≠ `;`).
+  let delimiter = carryIn === "" ? ";" : carryIn;
+  /** Open BEGIN … END blocks (B) and CASE … END (C) of this statement, innermost last. */
+  const stack: number[] = [];
+  let blocks = 0; // B entries in `stack`: a `;` inside one is part of the statement
   let paren = 0;
   let head = ""; // first keyword of the statement ("?" when it starts otherwise; the explained / main one later)
   let pend = false; // the head is incomplete (WITH before its main query, INSERT before its body, …)
@@ -186,13 +199,16 @@ function scan(
   let beginPend = false; // a BEGIN waiting for the next token (block or transaction?)
   let beginColon = false; // that BEGIN followed a `label:`
   let endPend = false; // an END waiting for the next token (END IF / LOOP … don't close)
+  let labelPend = false; // MySQL: `END label` — closes the block when the statement ends right after the label
   let goLine = -1; // SQL Server: a `GO` alone at the start of its line (still the last thing on it)
   let cand = -1; // a blank-line run after content: where it starts …
   let candB = -1; // … and the first non-whitespace after it
 
   const reset = (): void => {
     paren = 0;
-    cases = 0;
+    stack.length = 0;
+    blocks = 0;
+    labelPend = false;
     head = "";
     pend = false;
     noSplit = false;
@@ -214,7 +230,7 @@ function scan(
     if (start >= 0 && content >= 0) {
       let e = endExclusive;
       while (e > start && isSpace(sql[e - 1])) e--;
-      const carry = terminated ? block * 2 + (delim ? 1 : 0) : 0;
+      const carry = terminated && delimiter !== ";" ? delimiter : "";
       const s: Statement = { text: sql.slice(start, e), start, end: e, endWithTerminator: endWithTerm, contentStart: content, terminated, decidedBy, carry };
       if (!emit(s, next)) stop = true;
     }
@@ -284,17 +300,23 @@ function scan(
       } else if (isIdentChar(ch)) {
         // a word, a number (digits, letters, dots: 1.5e3, 0x1F) or a `$1` parameter
         const num = isDigit(ch) || ch === "$";
+        const d0 = delimiter === ";" ? -1 : delimiter.charCodeAt(0);
         let j = p + 1;
         while (j < n) {
           const c = sql.charCodeAt(j);
           if (!(isWordCode(c) || (num && c === 46))) break;
+          if (c === d0) {
+            // a word ends where the MySQL client delimiter starts (`END$$`)
+            if (j + delimiter.length > look) look = j + delimiter.length;
+            if (sql.startsWith(delimiter, j)) break;
+          }
           j++;
         }
         end = j;
         if (num) kd = "num";
         else {
           kd = "w";
-          if (smart) up = sql.slice(p, j).toUpperCase();
+          if (track) up = sql.slice(p, j).toUpperCase();
         }
       } else up = ch;
     }
@@ -364,27 +386,52 @@ function scan(
     return j < 0 || sql[j] === "\n";
   };
 
-  /** A pending BEGIN / END decided by the token that follows it (null: a `;` or the end of the text). */
+  const popTo = (kind: number): void => {
+    stack.pop();
+    if (kind === B) blocks--;
+  };
+
+  /**
+   * A pending BEGIN / END (and MySQL `END label`) decided by the token that follows it (null: the statement's
+   * terminator — `;`, the client delimiter — or the end of the text).
+   */
   const resolve = (t: Tok | null): void => {
     const w = t && t.kind === "w" ? t.up : "";
+    const top = stack.length > 0 ? stack[stack.length - 1] : -1;
+    if (labelPend) {
+      labelPend = false;
+      if (t === null && top === B) popTo(B);
+    }
     if (beginPend) {
       beginPend = false;
       const txn = t === null || TXN_WORDS.has(w);
       let isBlock: boolean;
       if (dialect === "postgres") isBlock = w === "ATOMIC";
-      else if (dialect === "mysql") isBlock = !txn && (routine || block > 0 || beginColon);
-      else if (dialect === "sqlite") isBlock = !txn && (routine || block > 0);
+      else if (dialect === "mysql") isBlock = !txn && (routine || blocks > 0 || beginColon || w === "NOT");
+      else if (dialect === "sqlite") isBlock = !txn && (routine || blocks > 0);
       else isBlock = !txn;
-      if (isBlock) block++;
+      if (isBlock) {
+        stack.push(B);
+        blocks++;
+      }
     }
     if (endPend) {
       endPend = false;
       // END CASE closes a CASE; END IF / LOOP / … close nothing we counted; END closes the innermost CASE or BEGIN
       if (w === "CASE") {
-        if (cases > 0) cases--;
-      } else if (!END_NOT_CLOSER.has(w)) {
-        if (cases > 0) cases--;
-        else if (block > 0) block--;
+        if (top === C) popTo(C);
+      } else if (END_NOT_CLOSER.has(w)) {
+        // nothing
+      } else if (top === C) popTo(C);
+      else if (top === B) {
+        // END is not reserved in MySQL / SQLite (`SELECT start, end FROM t`): there it closes a block only right
+        // before the terminator (MySQL: or `END label` + terminator); unclosed blocks keep the text together
+        if (dialect === "sqlite") {
+          if (t === null) popTo(B);
+        } else if (dialect === "mysql") {
+          if (t === null) popTo(B);
+          else if ((t.kind === "w" && !NOT_LABEL.has(w)) || t.kind === "name") labelPend = true;
+        } else popTo(B);
       }
     }
   };
@@ -460,7 +507,7 @@ function scan(
         beginPend = true;
         beginColon = lastKind === "p" && lastUp === ":";
       } else if (w === "END") endPend = true;
-      else if (w === "CASE" && !(lastKind === "w" && lastUp === "END")) cases++;
+      else if (w === "CASE" && !(lastKind === "w" && lastUp === "END")) stack.push(C);
       if (top) {
         words++;
         if (first) initHead(w);
@@ -469,16 +516,6 @@ function scan(
         pend = false; // INSERT INTO t (SELECT …)
       }
       goLine = dialect === "mssql" && w === "GO" && atLineStart(p) ? p : -1;
-      if (dialect === "mysql" && w === "DELIMITER" && atLineStart(p)) {
-        // the client command `DELIMITER x`: blank lines don't split while x is not `;` (nothing else changes; the
-        // `;` of `DELIMITER ;;` still ends statements as before, so the carry may look past this statement's `;`)
-        let j = t.end;
-        while (j < n && (sql[j] === " " || sql[j] === "\t")) j++;
-        let k = j;
-        while (k < n && !isSpace(sql[k])) k++;
-        if (k + 1 > look) look = k + 1;
-        if (k > j) delim = sql.slice(j, k) !== ";";
-      }
     } else {
       // `GO 5`: the count keeps the GO line
       if (!(goLine >= 0 && kd === "num" && sql.lastIndexOf("\n", p) < goLine)) goLine = -1;
@@ -505,10 +542,25 @@ function scan(
     return CONT_WORDS.has(lastUp);
   };
 
-  /** `t` (at the start of the text after blank lines) clearly starts a new statement. */
-  const startsStatement = (t: Tok): boolean => {
+  /**
+   * MySQL: the word at `p` (`t`) is the client command `DELIMITER x` — first on its line, with an argument on that
+   * line. Returns the end of the argument x (its first whitespace-separated token), or -1.
+   */
+  const delimiterCommand = (t: Tok, p: number): number => {
+    if (dialect !== "mysql" || t.kind !== "w" || t.up !== "DELIMITER" || !atLineStart(p)) return -1;
+    let j = t.end;
+    while (j < n && (sql[j] === " " || sql[j] === "\t")) j++;
+    let k = j;
+    while (k < n && !isSpace(sql[k])) k++;
+    if (k + 1 > look) look = k + 1;
+    return k > j && j > t.end ? k : -1;
+  };
+
+  /** `t` (at `p`, the start of the text after blank lines) clearly starts a new statement. */
+  const startsStatement = (t: Tok, p: number): boolean => {
     if (t.kind !== "w" || !startSet.has(t.up)) return false;
     const w = t.up;
+    if (w === "DELIMITER") return delimiterCommand(t, p) >= 0;
     if (dialect === "mysql" && head === "CREATE" && kind === 1 && MYSQL_CTAS.has(w)) return false;
     switch (w) {
       case "WITH": {
@@ -572,13 +624,27 @@ function scan(
     const ch = sql[i];
     const next = i + 1 < n ? sql[i + 1] : "";
 
-    if (ch === ";") {
-      if (smart) resolve(null);
-      if (i + 1 > look) look = i + 1;
-      push(i, i + 1, true, Math.max(i + 1, look), i + 1);
-      if (smart) reset();
-      i++;
-      continue;
+    if (delimiter !== ";") {
+      // MySQL client delimiter (`DELIMITER $$`): it always ends the statement, `;` is ordinary text
+      if (i + delimiter.length > look) look = i + delimiter.length;
+      if (sql.startsWith(delimiter, i)) {
+        resolve(null);
+        const e = i + delimiter.length;
+        push(i, e, true, look, e);
+        reset();
+        i = e;
+        continue;
+      }
+    } else if (ch === ";") {
+      if (track) resolve(null);
+      if (blocks === 0) {
+        if (i + 1 > look) look = i + 1;
+        push(i, i + 1, true, Math.max(i + 1, look), i + 1);
+        if (track) reset();
+        i++;
+        continue;
+      }
+      // inside a BEGIN … END block: the `;` is part of the statement (a token below)
     }
     if (isSpace(ch)) {
       let j = i;
@@ -607,10 +673,10 @@ function scan(
       continue;
     }
     const t = readToken(i);
-    if (smart) {
+    if (track) {
       resolve(t);
       if (cand >= 0) {
-        const split = paren === 0 && block === 0 && cases === 0 && !delim && !noSplit && !pend && goLine < 0 && !continues() && startsStatement(t);
+        const split = paren === 0 && stack.length === 0 && delimiter === ";" && !noSplit && !pend && goLine < 0 && !continues() && startsStatement(t, i);
         if (split) {
           push(cand, cand, false, look, candB);
           if (stop) break;
@@ -618,6 +684,22 @@ function scan(
           start = candB;
         }
         cand = -1;
+      }
+      if (content < 0) {
+        const k = delimiterCommand(t, i);
+        if (k >= 0) {
+          // `DELIMITER x`: a client command, part of no statement (nor are the comments before it); the rest of
+          // its line is ignored
+          let j = t.end;
+          while (sql[j] === " " || sql[j] === "\t") j++;
+          delimiter = sql.slice(j, k);
+          let e = k;
+          while (e < n && sql[e] !== "\n") e++;
+          if (e + 1 > look) look = e + 1;
+          start = -1;
+          i = e;
+          continue;
+        }
       }
       mark(i, true);
       apply(t, i);
@@ -632,7 +714,7 @@ function scan(
 
 export function splitStatements(sql: string, opts: SplitOptions = {}): Statement[] {
   const out: Statement[] = [];
-  scan(sql, 0, 0, opts, (s) => {
+  scan(sql, 0, "", opts, (s) => {
     out.push(s);
     return true;
   });
@@ -658,7 +740,7 @@ export function resplitStatements(prev: Statement[], sql: string, ch: SplitChang
   const delta = ch.toB - ch.toA;
   /** Where the scan after prev[k] begins (-1: none — the last statement without a `;`). */
   const boundary = (k: number): number => (prev[k].terminated ? prev[k].endWithTerminator : k + 1 < prev.length ? prev[k + 1].start : -1);
-  const stateAfter = (k: number): number => (prev[k].terminated ? prev[k].carry : 0);
+  const stateAfter = (k: number): string => (prev[k].terminated ? prev[k].carry : "");
   // keep: statements decided by the text before the change (statements before the change, then walk back)
   let keep = 0;
   {
@@ -674,9 +756,9 @@ export function resplitStatements(prev: Statement[], sql: string, ch: SplitChang
   }
   const out = prev.slice(0, keep);
   const resume = keep > 0 ? boundary(keep - 1) : 0;
-  const carryIn = keep > 0 ? stateAfter(keep - 1) : 0;
+  const carryIn = keep > 0 ? stateAfter(keep - 1) : "";
   /** The old statement whose boundary is at old offset `oldPos` with state `state`, or -1. */
-  const findOld = (oldPos: number, state: number): number => {
+  const findOld = (oldPos: number, state: string): number => {
     let lo = keep;
     let hi = prev.length;
     while (lo < hi) {
@@ -691,7 +773,7 @@ export function resplitStatements(prev: Statement[], sql: string, ch: SplitChang
   scan(sql, resume, carryIn, opts, (s, next) => {
     out.push(s);
     if (next >= ch.toB && (s.terminated || next < sql.length)) {
-      const k = findOld(next - delta, s.terminated ? s.carry : 0);
+      const k = findOld(next - delta, s.terminated ? s.carry : "");
       if (k >= 0) {
         synced = k;
         return false;
