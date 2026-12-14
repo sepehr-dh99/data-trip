@@ -24,6 +24,10 @@ export async function resolve(specifier, context, next) {
 const S = await import("../src/ui/sqlScope.ts");
 const I = await import("../src/ui/insightCore.ts");
 const C = await import("../src/ui/insightSettings.ts");
+const K = await import("../src/ui/keywordSection.ts");
+const { EditorState } = await import("@codemirror/state");
+const { sql: sqlLang, PostgreSQL } = await import("@codemirror/lang-sql");
+const { CompletionContext } = await import("@codemirror/autocomplete");
 
 let failed = 0;
 let passed = 0;
@@ -824,6 +828,81 @@ test("edge cases: remaining branches", () => {
   const raw = { alias: "first" };
   assert.equal(C.readInsight(raw), C.readInsight(raw));
   assert.equal(C.readInsight(raw).alias, "first");
+});
+
+
+// ------------------------------------------------------------------ unqualified columns of the FROM / JOIN tables
+
+const ORDERS = {
+  name: "public",
+  routines: [],
+  sequences: [],
+  tables: [
+    tbl("orders", [col("id", "bigint"), col("order_date", "date"), col("Total", "numeric"), col("customer_id", "bigint"), col("status", "text")], { fks: [fk("orders_customer_id_fkey", ["customer_id"], "customers")] }),
+    tbl("customers", [col("id", "bigint"), col("email", "text"), col("name", "text")]),
+  ],
+};
+const OCAT = I.buildCatalog("postgres", [ORDERS], "public", null);
+/** What the editor lists for the word typed before "|": the column items whose label starts with it (case-insensitive). */
+function offered(sqlWithCaret, cat = OCAT, driver = "postgres") {
+  const r = complete(sqlWithCaret, OPTS, cat, driver);
+  if (!r) return null;
+  const pos = sqlWithCaret.indexOf("|");
+  const typed = sqlWithCaret.slice(r.from, pos).toLowerCase();
+  return r.items.filter((x) => x.type === "property" && x.label.toLowerCase().startsWith(typed)).map((x) => x.label);
+}
+
+test("typing a prefix after WHERE offers the table's columns starting with it, case-insensitively", () => {
+  assert.deepEqual(offered("select * from orders where o|"), ["order_date"]);
+  assert.deepEqual(offered("SELECT * FROM orders WHERE O|"), ["order_date"]);
+  assert.deepEqual(offered("select * from orders where t|"), ["Total"]);
+  assert.deepEqual(offered("select * from orders where |").sort(), ["Total", "customer_id", "id", "order_date", "status"]);
+  assert.deepEqual(offered("select * from orders where id = 1 and st|"), ["status"]);
+  const r = complete("select * from orders where o|", OPTS, OCAT);
+  const c = r.items.find((x) => x.label === "order_date");
+  assert.equal(c.apply, "order_date");
+  assert.equal(c.section, "Columns");
+  assert.equal(complete("select * from orders where Tot|", OPTS, OCAT).items.find((x) => x.label === "Total").apply, '"Total"');
+});
+
+test("unqualified columns in SELECT list, ON, GROUP BY, HAVING and ORDER BY", () => {
+  assert.deepEqual(offered("select o| from orders"), ["order_date"]);
+  assert.deepEqual(offered("select id, c| from orders"), ["customer_id"]);
+  assert.deepEqual(offered("select * from orders join customers on o|"), ["orders.id", "order_date"]);
+  assert.deepEqual(offered("select status, count(*) from orders group by s|"), ["status"]);
+  assert.deepEqual(offered("select status, count(*) from orders group by status having c|"), ["customer_id"]);
+  assert.deepEqual(offered("select * from orders order by o|"), ["order_date"]);
+  assert.deepEqual(offered("select * from orders where id in (select customer_id from orders where o|)"), ["order_date"]);
+});
+
+test("columns of every FROM / JOIN table; a column present in several is offered qualified", () => {
+  assert.deepEqual(offered("select * from orders o join customers c on c.id = o.customer_id where e|"), ["email"]);
+  assert.deepEqual(offered("select * from orders, customers where n|"), ["name"]);
+  assert.deepEqual(offered("select * from orders o join customers c on o.customer_id = c.id where i|"), []);
+  assert.deepEqual(offered("select * from orders o join customers c on o.customer_id = c.id where |").filter((x) => /id$/.test(x)).sort(), ["c.id", "customer_id", "o.id"]);
+});
+
+test("other dialects; nothing for unknown tables", () => {
+  const my = I.buildCatalog("mysql", [{ ...ORDERS, name: "shop" }], "shop", null);
+  assert.deepEqual(offered("select * from orders where o|", my, "mysql"), ["order_date"]);
+  const ms = I.buildCatalog("mssql", [{ ...ORDERS, name: "dbo" }], "dbo", null);
+  assert.deepEqual(offered("SELECT * FROM orders WHERE o|", ms, "mssql"), ["order_date"]);
+  assert.equal(complete("select * from nosuch where o|", OPTS, OCAT), null);
+});
+
+test("keywords sit in a section after every code insight section (CodeMirror ranks sectioned below unsectioned)", () => {
+  const r = complete("select * from orders where o|", OPTS, OCAT);
+  assert.ok(Math.max(...r.items.map((x) => x.rank)) < K.KEYWORD_SECTION_RANK);
+  assert.deepEqual(K.sectionedKeyword("ORDER", "keyword"), { label: "ORDER", type: "keyword", section: { name: "Keywords", rank: K.KEYWORD_SECTION_RANK } });
+});
+
+const kwDoc = "select * from orders where o";
+const kwState = EditorState.create({ doc: kwDoc, extensions: [sqlLang({ dialect: PostgreSQL, schema: {}, upperCaseKeywords: true, keywordCompletion: K.sectionedKeyword })] });
+const kwOpts = [];
+for (const src of kwState.languageDataAt("autocomplete", kwDoc.length)) kwOpts.push(...((await src(new CompletionContext(kwState, kwDoc.length, false)))?.options ?? []));
+test("the SQL language, given sectionedKeyword, sectionises every keyword it offers", () => {
+  assert.ok(kwOpts.length > 100);
+  assert.ok(kwOpts.every((o) => o.section?.name === "Keywords" && o.section.rank === K.KEYWORD_SECTION_RANK));
 });
 
 console.log(`${passed} passed, ${failed} failed`);

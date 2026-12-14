@@ -24,6 +24,7 @@
     "src/ui/savedRules.ts",
     "src/ui/sqlScope.ts",
     "src/ui/insightCore.ts",
+    "src/ui/keywordSection.ts",
     "src/ui/insightSettings.ts"
   ],
   "tests": [

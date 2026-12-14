@@ -405,8 +405,9 @@ export function openVaultProfilesDialog(opts: VaultDialogOpts = {}): void {
         const saved = await vaults.save(p, ti.input.value.trim() && source === "keychain" ? ti.input.value.trim() : null);
         if (ti.input.value.trim() && source === "keychain") ti.input.value = "";
         toast(`Saved “${saved.name}”`, "ok");
-        selectedAfterSave(saved);
         void vaults.lookup(saved.id);
+        // a successful Save closes the dialog like every other one
+        shell.close();
       } catch (e) {
         showErr(errMsg(e));
       } finally {
