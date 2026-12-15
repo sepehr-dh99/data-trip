@@ -139,10 +139,6 @@
   flex-direction: column;
   padding: 64px 16px 12px;
 }
-.sheet.cap-stacked .ddl-pane,
-.sheet.cap-stacked .designer-pane {
-  padding-top: 102px;
-}
 .dd-head {
   flex: none;
   display: flex;

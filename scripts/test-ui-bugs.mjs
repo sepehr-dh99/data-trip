@@ -3,7 +3,7 @@
 //  2. a successful Save in the SSH / Vault manager dialogs closes the dialog
 // Run: node scripts/test-ui-bugs.mjs
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -56,6 +56,23 @@ test("SSH and Vault manager dialogs close after a successful Save", () => {
     assert.ok(/shell\.close\(\)/.test(okPath), `${f}: Save success path must call shell.close()`);
     assert.ok(!/shell\.close\(\)/.test(handler.slice(handler.indexOf("} catch"))), `${f}: errors keep the dialog open`);
   }
+});
+
+test("console capsule is one line at every width: no stacked second row, labels capped at 200 px", () => {
+  for (const f of readdirSync(join(root, "src/styles"))) {
+    const css = read(`src/styles/${f}`).replace(/\/\*[\s\S]*?\*\//g, "");
+    assert.ok(!/cap-stacked|\.stacked/.test(css), `${f}: the stacked capsule is gone`);
+  }
+  for (const f of ["src/ui/app.ts", "src/ui/tabRail.ts"]) assert.ok(!/cap-stacked|"stacked"/.test(read(f)), `${f}: no stacked class`);
+  assert.ok(declarations(".crumb-label").some((d) => /max-width\s*:\s*200px/.test(d)));
+  assert.ok(/LABEL_CAP = 200/.test(read("src/ui/capsuleFit.ts")));
+});
+
+test("capsule: names are cut in the middle (data source, database), the rest at the end; tab data source badge stays", () => {
+  const nav = read("src/ui/navigator.ts");
+  assert.ok(/crumbLabel\(e\.config\.name, true\)/.test(nav) && /crumbLabel\(dbName, true\)/.test(nav));
+  assert.ok(/crumbLabel\(sch, false\)/.test(nav));
+  assert.ok(/tab-src/.test(read("src/ui/tabRail.ts")));
 });
 
 console.log(`${passed} passed, ${failed} failed`);

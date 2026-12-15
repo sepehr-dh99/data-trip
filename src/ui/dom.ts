@@ -68,6 +68,7 @@ const ICONS: Record<string, string> = {
   terminal: '<rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="M7.5 10l3 2.5-3 2.5M13 15h4"/>',
   search: '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/>',
   download: '<path d="M12 4v11M7.5 10.5L12 15l4.5-4.5M5 19.5h14"/>',
+  upload: '<path d="M12 15V4M7.5 8.5L12 4l4.5 4.5M5 19.5h14"/>',
   folder:
     '<path d="M3.5 7.5a2 2 0 012-2H10l2 2.5h6.5a2 2 0 012 2v7.5a2 2 0 01-2 2h-13a2 2 0 01-2-2z"/>',
   sidebar: '<rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="M9.5 4.5v15"/>',
@@ -109,12 +110,18 @@ const ICONS: Record<string, string> = {
   copyCheck: '<path d="M5 12.500l4.500 4.500L19 7.500"/>',
   sliders: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
   pin: '<path d="M9 4h6l-1 5 3 3v2H7v-2l3-3zM12 14v6"/>',
+  /** v0.26 (board AF): explorer header buttons. */
+  collapse: '<path d="M7 5l5 4 5-4M7 19l5-4 5 4"/>',
+  locate: '<circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="1.6"/><path d="M12 2.5v3.5M12 18v3.5M2.5 12H6M18 12h3.5"/>',
   layers: '<path d="M12 4l8.5 4.5L12 13 3.5 8.5z"/><path d="M3.5 12.500L12 17l8.5-4.500"/>',
   /** v0.24: schema registry subjects. */
   braces: '<path d="M8 4c-2 0-2.5 1-2.5 3v2c0 1.6-.8 3-2.5 3 1.7 0 2.5 1.4 2.5 3v2c0 2 .5 3 2.5 3M16 4c2 0 2.5 1 2.5 3v2c0 1.6.8 3 2.5 3-1.7 0-2.5 1.4-2.5 3v2c0 2-.5 3-2.5 3"/>',
   /** v0.25: saved queries. */
   bookmark: '<path d="M6 3h12v18l-6-4.5L6 21z"/>',
   diagram: '<rect x="2.5" y="3.5" width="8" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="8" height="7" rx="1.5"/><path d="M10.5 7h3a2 2 0 0 1 2 2v4.5"/>',
+  /** Capsule buttons when space is short (board AG): File ▾ and Explain as icons. */
+  file: '<path d="M6 3.5h8l4 4V20.5H6z"/><path d="M14 3.5v4h4"/>',
+  chart: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
 };
 
 export function icon(name: string, size = 16): HTMLSpanElement {

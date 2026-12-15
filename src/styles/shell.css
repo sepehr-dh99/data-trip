@@ -113,7 +113,7 @@
   width: 14px;
   height: 12px;
 }
-.capsule:not(.stacked) .cap-tabs-wrap .place-switch {
+.capsule .cap-tabs-wrap .place-switch {
   margin-left: 2px;
 }
 

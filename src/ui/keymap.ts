@@ -38,6 +38,7 @@ export type ActionId =
   | "copyWithHeaders"
   | "toggleInlineResults"
   | "performance"
+  | "duplicateSource"
   | "saveQuery"
   | "savedQueries"
   | "goToDeclaration"
@@ -82,6 +83,7 @@ export const ACTIONS: ActionInfo[] = [
   { id: "copyWithHeaders", name: "Copy with column names", grid: true },
   { id: "toggleInlineResults", name: "Toggle results under statements" },
   { id: "performance", name: "Performance insights" },
+  { id: "duplicateSource", name: "Duplicate data source…" },
   { id: "saveQuery", name: "Save query…" },
   { id: "savedQueries", name: "Saved queries" },
   { id: "goToDeclaration", name: "Go to declaration", editor: true },
@@ -124,6 +126,8 @@ const DATATRIP: Table = {
   toggleInlineResults: "",
   // v0.24: Performance insights of the current data source; no default binding (board AC)
   performance: "",
+  // v0.26: Duplicate data source (board AF); no default binding
+  duplicateSource: "",
   // v0.25: Saved queries & quick charts (board AE): save the statement at the cursor; the library drawer
   saveQuery: "Mod-Alt-S",
   savedQueries: "Mod-Shift-L",

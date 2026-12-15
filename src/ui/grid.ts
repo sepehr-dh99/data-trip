@@ -14,8 +14,7 @@ import type { CopyColumn, CopyFormat, CopyInput } from "./extractors";
 import { getSettings, onSettingsChange, updateSettings } from "./settings";
 import type { PageSize } from "./settings";
 import { toast } from "./toast";
-import { ValueViewer } from "./valueViewer";
-import type { ViewerCell } from "./valueViewer";
+import type { ValueViewer, ViewerCell } from "./valueViewer";
 import { wantsViewer } from "./valueFormat";
 import { cellPaint, doubleClickAction, moveSelection, rowClass, rowPaint, selRect, windowDiff } from "./gridSelection";
 
@@ -194,6 +193,7 @@ export class ResultGrid {
   private editor: HTMLInputElement | null = null;
   /** v0.16: the cell value viewer docked right of the grid (created on first open). */
   private viewer: ValueViewer | null = null;
+  private viewerLoad: Promise<void> | null = null;
   private submitting = false;
 
   // dom
@@ -1424,8 +1424,10 @@ export class ResultGrid {
   /** Opens the value viewer on the selected cell (⇧↵, double-click on long values, "Open value"). */
   openValueViewer(): void {
     this.commitEdit();
-    if (!this.viewer) {
-      this.viewer = new ValueViewer({
+    // The viewer's code loads the first time it is asked for.
+    if (this.viewer) return this.showViewer();
+    void (this.viewerLoad ??= import("./valueViewer").then(({ ValueViewer }) => {
+      this.viewer ??= new ValueViewer({
         current: () => this.viewerCell(),
         save: (ri, c, text) => {
           if (!this.cellEditable(ri, c)) return;
@@ -1440,8 +1442,13 @@ export class ResultGrid {
         },
         focusGrid: () => this.focus(),
       });
-      this.el.appendChild(this.viewer.el);
-    }
+      if (!this.viewer.el.isConnected) this.el.appendChild(this.viewer.el);
+      this.showViewer();
+    }));
+  }
+
+  private showViewer(): void {
+    if (!this.viewer) return;
     if (!this.head && this.order.length && this.cols.length) this.anchor = this.head = { r: 0, c: 0 };
     this.el.classList.add("vv-open");
     this.viewer.show();

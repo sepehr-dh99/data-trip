@@ -1,0 +1,158 @@
+/* The console capsule on one line at every width (board AG). capsuleLayout.ts adds the c-* classes to .capsule and
+   .cap-folded to folded controls; capsuleFit.ts decides in which order things give way. Builds on glass.css tokens. */
+
+/* nothing shrinks by itself: the layout plan fits the line, and a part that is too wide shows up as overflow */
+.capsule > *,
+.capsule .cap-tabs,
+.capsule .crumb {
+  flex-shrink: 0;
+}
+/* measuring: every part at its natural width */
+.capsule.cap-measure {
+  flex: none;
+  max-width: none;
+}
+.cap-folded {
+  display: none !important;
+}
+.crumb-ell {
+  color: var(--text-4);
+}
+.cap-ico {
+  display: none;
+}
+
+/* ---- labels and hints that only repeat what an icon says */
+.capsule.c-place .place-switch,
+.capsule.c-nores .cap-results-label,
+.capsule.c-nokbd .ai-kbd {
+  display: none;
+}
+.cap-results .seg-btn .l-short {
+  display: none;
+}
+.capsule.c-resshort .cap-results .seg-btn .l-long {
+  display: none;
+}
+.capsule.c-resshort .cap-results .seg-btn .l-short {
+  display: inline;
+}
+
+/* ---- text buttons become icons (32 px) */
+.capsule.c-file .file-btn,
+.capsule.c-goto .crumb.goto,
+.capsule.c-expl .explain-btn,
+.capsule.c-ai .ai-ask {
+  width: 32px;
+  padding: 0;
+  gap: 0;
+  justify-content: center;
+}
+.capsule.c-file .file-btn .cap-lbl,
+.capsule.c-file .file-btn .file-caret,
+.capsule.c-expl .explain-btn .cap-lbl,
+.capsule.c-ai .ai-ask .cap-lbl,
+.capsule.c-ai .ai-ask .ai-kbd,
+.capsule.c-goto .crumb.goto .crumb-goto {
+  display: none;
+}
+.capsule.c-file .file-btn .cap-ico,
+.capsule.c-expl .explain-btn .cap-ico {
+  display: inline-flex;
+}
+
+/* ---- breadcrumb: schema folds into the tooltip, then one pill (badge + database) */
+.capsule.c-noschema .crumb[data-k="schema"],
+.capsule.c-noschema .crumb-sep[data-for="schema"],
+.capsule.c-single .crumb[data-k="schema"],
+.capsule.c-single .crumb-sep,
+.capsule.c-single .crumb.goto {
+  display: none;
+}
+.capsule.c-single .crumb[data-k="source"] .crumb-label,
+.capsule.c-single .crumb[data-k="source"] .crumb-caret {
+  display: none;
+}
+
+/* last resort: no separators */
+.capsule.c-tight > .cap-sep {
+  display: none;
+}
+
+/* ---- active tab: title and data source badge shorten (end ellipsis) before they go */
+.tab.active .tab-title {
+  max-width: var(--cap-tab-title, none);
+}
+.capsule.c-badge .tab.active .tab-src {
+  max-width: var(--cap-tab-badge);
+}
+.capsule.c-nobadge .tab-src {
+  display: none;
+}
+
+/* ---- ⋯ overflow button */
+.cap-icon.cap-ovf {
+  background: var(--hover);
+  color: var(--text);
+}
+.cap-icon.cap-ovf.on {
+  background: var(--raised);
+  box-shadow: var(--raised-rim);
+}
+
+/* ---- tooltip card: the full name, what it is and where it lives */
+.cap-tip {
+  position: absolute;
+  z-index: 9;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--menu-bg);
+  -webkit-backdrop-filter: var(--float-blur);
+  backdrop-filter: var(--float-blur);
+  box-shadow: var(--float-shadow), 0 16px 40px rgba(0, 0, 0, 0.35);
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--text);
+  pointer-events: none;
+  animation: pop 0.12s var(--ease);
+}
+.cap-tip-kind {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+.cap-tip-name {
+  margin-top: 2px;
+  font-size: 13px;
+  font-weight: 600;
+  word-break: break-all;
+}
+.cap-tip-row {
+  display: flex;
+  gap: 8px;
+  margin-top: 3px;
+}
+.cap-tip-k {
+  flex: none;
+  width: 64px;
+  color: var(--text-3);
+}
+.cap-tip-v {
+  min-width: 0;
+  color: var(--text-dim);
+  word-break: break-all;
+}
+.cap-tip-v.ok {
+  color: var(--ok-text);
+}
+.cap-tip-v.warn {
+  color: var(--warn-text);
+}
+.cap-tip-hint {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--sep);
+  color: var(--text-3);
+}

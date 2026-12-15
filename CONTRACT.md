@@ -2314,3 +2314,118 @@ gutter, selections — whenever `SplitOptions.dialect` is set, i.e. `splitOption
   objects created, no row changed; objects work) — `__datatrip_ns__` in fixture statements is the test namespace.
 - **UI**: schema compare's footer and help no longer send MySQL / SQLite users to Run SQL file.
 
+
+## v0.26 — data source Duplicate / Export / Import (board AF · Explorer tree)
+
+Pure: `crates/datatrip-core/src/source_transfer.rs` (file format, strict parse, classify, plan) and `source_crypto.rs`
+(passphrase encryption). I/O: `source_ops.rs`. Desktop adapter `src-tauri/src/sources.rs`; hosted operations in
+`src-web/src/operations.rs`. No SQL is built or run; nothing connects.
+
+### Commands (camelCase args)
+
+| Command | Args | Returns |
+| --- | --- | --- |
+| `duplicate_connection` | `id, name, folder, copySecrets` | the copy (`ConnectionConfig`, new id) |
+| `export_data_sources` | `ids, options {folders, scope, production, profiles}, passphrase \| null, exportedBy` | file text |
+| `import_sources_preview` | `text, passphrase \| null` | `ImportPreview {version, exportedBy, exportedAt, encrypted, sealed, unlocked, secretsBlocked, rows[]}` |
+| `import_data_sources` | `text, passphrase \| null, choices [{index, action}], folders "keep" \| "one"` | `ImportOutcome {added, keptBoth, replaced, skipped, secretsSaved, sshAdded, vaultAdded, folders[], ids[]}` |
+| `data_source_transfer_policy` | — | `{passwordExport}` (desktop: true) |
+
+`ImportRow`: `index, name, driver, target, production, folder, status "new"|"same"|"diff", differs
+"type"|"file"|"host"|"port"|"database"|"user"|null, existingId, existingProduction, action (default), bothName, secrets,
+ssh/vault {name, kind "adds"|"uses"|"differs"|"missing"} | null`.
+
+### Secrets
+
+- **Duplicate**: `copySecrets` false (the dialog's default, “Ask me for the password”) copies no secret. True copies the
+  stored password / Kafka SASL password, Redis sentinel password and schema-registry secret into **new** entries of the
+  copy (desktop keychain users `<new id>`, `<new id>:sentinel`, `<new id>:registry`; hosted: the copy's own record), so
+  deleting or changing either never affects the other. Per-connection Vault tokens are never copied; SSH and Vault
+  profiles are shared references (reused, never duplicated). The copy keeps `production`.
+- **Export**: no passphrase → no secret at all (`"password": null` on every entry). With a passphrase (8–1024
+  characters) each stored secret is sealed: key = scrypt(passphrase, 16-byte random salt, N=2^17, r=8, p=1, 32 bytes);
+  value = `dt1:<hex 12-byte random nonce>:<hex AES-256-GCM ciphertext+tag>` with AAD
+  `"datatrip.data-sources/v1\0<kind>\0<data source name>"` (kind `password` / `sentinel` / `registry`), so secrets cannot be
+  swapped between entries. `encryption.check` seals the constant `"datatrip"` (AAD `"datatrip.data-sources/check"`).
+  Crates: `scrypt` 0.11 (no default features) and `aes-gcm` 0.10, both already in every lockfile (no new crate).
+- **Import**: a wrong passphrase (check or any secret fails) is an error and nothing is written. Imported secrets are saved
+  like typed ones (keychain / hosted encrypted store). Plain-text `password` values are refused.
+- Hosted policy: instance config `allowPasswordExport` (default `false`). Off: export with a passphrase is refused (403);
+  import ignores the file's secrets (`secretsBlocked`). Duplicate's copy stays inside the encrypted store and is allowed.
+
+### File format (version 1, `*.datatrip-sources.json`, UTF-8 JSON, optional BOM)
+
+```json
+{
+  "format": "datatrip.data-sources", "version": 1, "exportedBy": "DataTrip 0.26.0", "exportedAt": "2026-12-15T10:00:00Z",
+  "encryption": { "kdf": "scrypt", "logN": 17, "r": 8, "p": 1, "salt": "<32 hex>", "cipher": "aes-256-gcm", "check": "dt1:…" },
+  "folders": [{ "name": "Production", "color": "#ff453a", "icon": null }],
+  "sshProfiles": [ /* SshProfile, no secret */ ], "vaultProfiles": [ /* VaultProfile, no token */ ],
+  "dataSources": [ { /* ConnectionConfig fields without "id" */ "password": null, "passwordEnc": "dt1:…", "sentinelPasswordEnc": "dt1:…", "registrySecretEnc": "dt1:…" } ]
+}
+```
+
+`encryption` and the `*Enc` keys exist only with a passphrase; `folders` only with `options.folders` (folders of the
+exported sources), `sshProfiles` / `vaultProfiles` only with `options.profiles` (the ones they reference). Unticked
+options strip `folder`/`color`/`icon`, `scope`, `production` from each entry.
+
+**Validation** (all-or-nothing): ≤ 4 MiB; `format` exact; `version` 1 (higher → “written by a newer DataTrip”); no unknown
+key at the top level or at any depth of an entry / profile / folder (an entry is deserialized, serialized again and every
+input key must survive); known enum values only (driver, auth method, …); ≤ 500 data sources, ≤ 200 profiles of each
+kind, ≤ 500 folders; entry ≤ 64 KiB, profile ≤ 16 KiB; names (sources, folders, profiles) trimmed, non-empty, ≤ 512 bytes,
+no control (except tab) or bidi-override characters; SQLite ⇔ `filePath`; unique profile ids; `*Enc` shape-checked and
+only with `encryption`; scrypt `logN` 15–17, `r` 8, `p` 1, 16-byte salt (a hostile file cannot ask for more memory than
+export uses).
+
+### Import rules
+
+- Rows are matched by exact name: none → **new** (Add); same type, file, host, port, database and user → **same** (Skip);
+  otherwise **diff** (Keep both, named `<name> (imported)`, `(imported 2)`, …). Replace is never a default, keeps the
+  target's id and its PROD flag when the file has none, and clears stored secrets when the destination changed (unless
+  the file brings them). Add is refused for an existing name, Replace for a new one.
+- Imported data sources get new ids, keep the file's `production`, and are never connected. Folder mode `one` puts all in
+  “Imported”. SSH / Vault profiles resolve by name: an existing one is used (never overwritten, `differs` when its
+  settings differ); otherwise added (new id, no secret). A reference with no profile in the file and none here is dropped.
+- Hosted: at most 100 data sources per workspace (checked before writing); every planned config passes the Save
+  validation (endpoints, workspace files, Vault server policy) and every new SSH profile the SSH endpoint list.
+
+### UI (`src/ui/sourceTransfer.ts` + `sourceTransferText.ts` + `styles/sources.css`, one lazy chunk)
+
+Data source menu: **Duplicate…** under Edit…, **Export data source…** in its own group; folder menu **Export folder “…”…**;
+multi-selection **Export N data sources…**. File › Import data sources ▸ From DataTrip file… / From DataGrip… (native
+macOS submenu; flat entries in the ☰ menu), File › Export data sources…, Duplicate data source…; ⌘K “Import data
+sources”, “Export data sources”, “Duplicate data source…”; keymap action `duplicateSource` (no default binding). The
+sidebar's download button offers the two import choices. Desktop saves with the system dialog; web downloads (the server
+keeps no copy) and reads the import file in the browser. Tests: `source_transfer_tests.rs` (round trips with hostile
+names, malformed files, swapped / tampered secrets), `tests/source_transfer.rs` (hosted store: duplicate secrets
+independence, export → import between workspaces, wrong passphrase, skip / keep both / replace),
+`scripts/test-source-transfer.mjs` (dialog texts and rules).
+
+## v0.26 — explorer tree (board AF)
+
+Frontend only (`src/ui/explorer.ts`, pure logic in `src/ui/treeModel.ts` and `src/ui/treeReveal.ts`, styles `src/styles/tree.css`;
+tests `scripts/test-tree.mjs`). No backend change.
+
+- **Structure**: the *Columns* and *Keys* folders are gone. A table's children are its columns (key icon = primary key,
+  arrow = foreign key with the target in the tooltip, trailing `?` after the type = nullable), then the *Foreign keys* and
+  *Indexes* groups (collapsed). Row keys of columns are unchanged (`t:…:col:<name>`); `…:cols` / `…:keys` keys no longer exist.
+- **Click behaviour** (`clickAction`): tables / views select on click (also the first click of a double-click); the chevron
+  toggles; double-click or ↵ opens data and never touches expansion (a double-click on the chevron does not open).
+  Containers (data sources, databases, schemas, folders, group headers) keep click-to-toggle; the second click of a
+  double-click on them is ignored. Keys (`navCommand`): ↑ ↓ move; → expands, on an open row selects the first child;
+  ← collapses, on a closed or leaf row selects the parent; ↵ activates.
+- **Row estimates**: base tables of SQL sources show `~83M` as muted meta, from `tableStats.ts` (`peekTableStats`); the
+  first visible table of a (data source, database) triggers one `getTableStats` (in flight and failures — 5 min — are
+  remembered), then the rows repaint. Never a query per render or scroll; views show none.
+- **Kind tints**: CSS tokens `--tint-db / -schema / -table / -view / -routine / -seq / -index / -fk / -key / -col / -topic /
+  -cgroup / -server` (+ `--tree-guide*`, `--tree-count-bg`, `--tree-pin-*`) in `tree.css`, with dark values on `:root` and
+  light values on `:root[data-theme="light"]` (the app ships the dark theme only today). Every kind keeps its own icon.
+- **Indent guides**: the `.indent` span's background (no extra DOM); the selected row's parent level is brighter along its run.
+- **Pinned header** (`pinnedHeader`): always on; up to 3 rows (more ancestors → first, the middle as one `a › b` line,
+  nearest parent); user folders never pin; none while the first ancestor is still in view. Click scrolls the ancestor to just
+  below its own header and selects it; its chevron toggles it. Rows are virtualized as before (the header is a 0-height
+  sticky element in `.tree`).
+- **Header buttons**: *Collapse all* (clears every expanded key except user folders; connections stay connected) and
+  *Reveal* (`ExplorerHost.activeConsoleTarget` → `planReveal`, loaded on first use: opens data source › database › schema ›
+  Tables / Views group, selects the table, scrolls it to the middle; disabled when the console has no table).
+- **Data source row** shows the server version as muted meta (`shortVersion`).

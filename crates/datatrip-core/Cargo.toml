@@ -29,5 +29,7 @@ russh = "0.45"
 russh-keys = "0.45"
 async-trait = "0.1"
 aes-gcm = "0.10"
+# v0.26: passphrase KDF for exported data source passwords (already in the tree via pkcs5; no new crate).
+scrypt = { version = "0.11", default-features = false }
 libsqlite3-sys = "0.30"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

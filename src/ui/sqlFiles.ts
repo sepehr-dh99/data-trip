@@ -327,7 +327,13 @@ export class FileBinding {
   private accessDismissed = false;
 
   constructor(private hooks: FileBindingHooks) {
-    this.button = h("button", { class: "cap-btn ghost file-btn", type: "button", title: "File: save, open and run SQL files", "aria-haspopup": "menu", onclick: () => this.openMenu() }, "File", h("span", { class: "file-caret", "aria-hidden": "true" }, "▾"));
+    this.button = h(
+      "button",
+      { class: "cap-btn ghost file-btn", type: "button", title: "File: save, open and run SQL files", "aria-label": "File", "aria-haspopup": "menu", "data-cap": "file", onclick: () => this.openMenu() },
+      h("span", { class: "cap-ico", "aria-hidden": "true" }, icon("file", 15)),
+      h("span", { class: "cap-lbl" }, "File"),
+      h("span", { class: "file-caret", "aria-hidden": "true" }, "▾"),
+    );
   }
 
   private text(): string {

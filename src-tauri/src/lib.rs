@@ -10,6 +10,7 @@ pub mod import;
 pub mod perf;
 pub mod registry;
 pub mod schema_compare;
+pub mod sources;
 pub mod sqlfile;
 pub mod updater;
 
@@ -143,6 +144,11 @@ pub fn run() {
             perf::history_runs,
             perf::slow_history,
             perf::session_backend,
+            sources::duplicate_connection,
+            sources::export_data_sources,
+            sources::import_sources_preview,
+            sources::import_data_sources,
+            sources::data_source_transfer_policy,
         ])
         .build(tauri::generate_context!())
         .expect("error while building DataTrip")

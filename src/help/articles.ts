@@ -61,7 +61,23 @@ export const ARTICLES: HelpArticle[] = [
 Passwords and tokens are kept in your system keychain, never in DataTrip's files. Open tabs come back the next time you start DataTrip (Settings › Data & history).`,
     keywords: "intro welcome first steps overview",
     tryIt: { label: "Add a connection", command: "newConnection" },
-    related: ["connect", "consoles", "shortcuts"],
+    related: ["connect", "consoles", "shortcuts", "explorer-tree"],
+  },
+  {
+    id: "explorer-tree",
+    topic: "start",
+    title: "Reading and navigating the explorer tree",
+    lead: "Click selects, the chevron expands, double-click opens data. Deep trees keep their context pinned at the top.",
+    body: `- **Tables and views**: a click only selects. Expand with the chevron or →, collapse with ←. **Double-click** or **Enter** opens the data and never changes what is expanded, so a double-click doesn't make the table flash open and shut.
+- **Data sources, databases, schemas, folders and groups** keep click-to-toggle.
+- **Arrow keys**: ↑ ↓ move; → expands, and on an open row selects its first child; ← collapses, and on a closed row selects its parent.
+- **Columns** sit directly under their table: a key is the primary key, an arrow a foreign key (hover for the target), a trailing **?** a nullable column. **Foreign keys** and **Indexes** are groups below them.
+- **Icons and colours**: every kind has its own shape and tint (database, schema, table, view, routine, index, topic…). Group headers show a count pill; a table shows its row estimate (~83M) in grey, from the same statistics as the editor hover. Views have none.
+- **Indent guides** show how deep a row is; the guide of the selected row's parent is brighter.
+- **Pinned header**: scroll down a long tree and the data source (so PROD stays in sight), the path and the nearest parent stay at the top, at most three rows. Click one to scroll back to it.
+- **Collapse all** (next to the filter) folds everything to the data source rows without disconnecting anything. **Reveal** selects the active console's table in the tree.`,
+    keywords: "explorer tree click double-click enter chevron expand collapse pinned sticky header indent guides reveal collapse all row estimate columns primary key foreign key nullable",
+    related: ["start", "consoles"],
   },
 
   // ------------------------------------------------------------------ connect
@@ -925,6 +941,21 @@ Rows are written with bound parameters in multi-row INSERTs, kept under each ser
     keywords: "saved queries library favourites bookmark folders import export sql file header git charts chart quick chart bar line pie scatter png svg parameters defaults palette",
     tryIt: { label: "Open saved queries", command: "savedQueries" },
     related: ["snippets", "consoles"],
+  },
+  {
+    id: "duplicate-export-import",
+    topic: "connect",
+    title: "Duplicate, export and import data sources",
+    lead: "Copy a data source, or move data sources to another computer or colleague as a readable JSON file — passwords only when you ask, and then encrypted.",
+    body: `- **Duplicate…** (right-click a data source, or ⌘K): a small dialog with the name, folder and what happens to the credentials. The default is **Ask me for the password**: nothing is read from the OS keychain and the copy asks on its first connect. **Copy the saved password** is an explicit second choice; the copy gets its **own** keychain entry (on the web build: its own record in your encrypted store), so changing or deleting one never affects the other. Kafka copies the SASL and schema registry passwords the same way. A copy of a PROD source stays PROD. SSH and Vault configurations are shared: the copy uses the same one. A SQLite copy opens the same file.
+- **Export…**: on a data source, a folder (**Export folder…**) or a ⌘-click selection (**Export N data sources…**), or File › Export data sources…. Pick the data sources and what goes in: folders, colours and icons; visible databases; production safeguards; the SSH and Vault configurations they use (hosts, secret paths and key file locations — never tokens, private keys or passwords). The file (\`.datatrip-sources.json\`) contains **no passwords** unless you tick **Include saved passwords**; then they are encrypted with a passphrase you choose (scrypt + AES-256-GCM). DataTrip cannot recover a forgotten passphrase.
+- **Import** (File › Import data sources ▸ From DataTrip file…, or the download button under the explorer): every data source is sorted before anything is written — **New**, **Already here · same settings** (skipped, so importing twice is harmless) or **Same name · different …** (kept as both: “Name (imported)”). **Replace** is never the default and asks again for a PROD data source. PROD markers in the file are kept. An SSH or Vault configuration is added only when none of that name exists. A file with encrypted passwords asks for its passphrase (or **Import without passwords**); a wrong passphrase imports nothing.
+- Import only writes configuration: **nothing connects and nothing runs**. The file is checked strictly (format and version, sizes, known kinds and fields only, never a plain-text password).
+
+> On the hosted web build the browser downloads the export (the server keeps no copy), and exporting or importing passwords needs the administrator's **allowPasswordExport** policy (off by default).`,
+    keywords: "duplicate copy clone export import share backup json file datatrip-sources passwords passphrase encrypted move computer colleague",
+    tryIt: { label: "Export data sources…", command: "exportSources" },
+    related: ["connect", "production-safety", "ssh", "vault"],
   },
 ];
 

@@ -304,6 +304,57 @@ async fn validate_credentials(
     Ok(())
 }
 
+/// v0.26: hosted checks of an import before anything is written: every data source passes the same validation as
+/// Save (endpoints, workspace files, Vault server policy), every new SSH configuration the SSH endpoint list.
+async fn validate_import(
+    runtime: &Runtime,
+    session: &BrowserSession,
+    plan: &datatrip_core::source_transfer::ImportPlan,
+) -> WebResult<()> {
+    for profile in &plan.new_ssh {
+        crate::runtime::ssh_profile_files(
+            &session.workspace.dir,
+            &runtime.config.ssh_endpoints,
+            profile,
+        )?;
+    }
+    for profile in &plan.new_vault {
+        session
+            .core
+            .creds
+            .authorize_vault(datatrip_core::vault::config_from_profile(profile))?;
+    }
+    for write in &plan.writes {
+        validated_config(runtime, &write.config)?;
+        files::database_files(&session.workspace.dir, &write.config).map_err(|e| {
+            datatrip_core::error::AppError::new(format!("“{}”: {}", write.config.name, e.message))
+        })?;
+        if let Some(vault) = write
+            .config
+            .vault
+            .as_ref()
+            .filter(|_| write.config.auth_method == AuthMethod::Vault)
+        {
+            let new_profile = vault
+                .profile_id
+                .as_deref()
+                .and_then(|id| plan.new_vault.iter().find(|p| p.id == id));
+            match new_profile {
+                Some(p) => {
+                    session
+                        .core
+                        .creds
+                        .authorize_vault(datatrip_core::vault::merge_profile(vault, p))?;
+                }
+                None => {
+                    session.core.creds.prepare_vault(vault, "", true).await?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn run_on_session<T>(
     session: &BrowserSession,
     id: &str,
@@ -632,6 +683,33 @@ operations! {
         let value = run_on_session(&s, &session_id, core::export_query(&s.core, session_id.clone(), sql, format, stage.path.clone())).await?;
         stage.complete(&target)?;
         Ok::<_, WebError>(value)
+    }
+    duplicate_connection(rt, s, id: String, name: String, folder: Option<String>, copy_secrets: bool) {
+        let _mutation = s.workspace.mutating_connections.lock().await;
+        validate_saved(&rt, &s, &id).await?;
+        Ok::<_, WebError>(datatrip_core::source_ops::duplicate_connection(&s.core, id, name, folder, copy_secrets).await?)
+    }
+    export_data_sources(rt, s, ids: Vec<String>, options: datatrip_core::source_transfer::SourceExportOptions, passphrase: Option<String>, exported_by: String) {
+        if passphrase.is_some() && !rt.config.allow_password_export {
+            return Err(WebError::new(StatusCode::FORBIDDEN, "This server does not allow exporting saved passwords"));
+        }
+        if ids.len() > 500 || exported_by.len() > 200 { return Err(invalid_arguments()); }
+        Ok::<_, WebError>(datatrip_core::source_ops::export_data_sources(&s.core, ids, options, passphrase, exported_by).await?)
+    }
+    import_sources_preview(rt, s, text: String, passphrase: Option<String>) {
+        check_secret(passphrase.as_deref())?;
+        Ok::<_, WebError>(datatrip_core::source_ops::import_sources_preview(&s.core, text, passphrase, rt.config.allow_password_export).await?)
+    }
+    import_data_sources(rt, s, text: String, passphrase: Option<String>, choices: Vec<datatrip_core::source_transfer::ImportChoice>, folders: datatrip_core::source_transfer::FolderMode) {
+        check_secret(passphrase.as_deref())?;
+        if choices.len() > 500 { return Err(invalid_arguments()); }
+        let _mutation = s.workspace.mutating_connections.lock().await;
+        let plan = datatrip_core::source_ops::import_plan(&s.core, text, passphrase, rt.config.allow_password_export, choices, folders).await?;
+        validate_import(&rt, &s, &plan).await?;
+        Ok::<_, WebError>(datatrip_core::source_ops::import_commit(&s.core, plan).await?)
+    }
+    data_source_transfer_policy(rt, _s) {
+        Ok::<_, WebError>(datatrip_core::source_transfer::TransferPolicy { password_export: rt.config.allow_password_export })
     }
     export_query_with(_rt, s, session_id: String, sql: String, options: ExportOptions, path: String) {
         let _write = s.workspace.file_writes.lock().await;
