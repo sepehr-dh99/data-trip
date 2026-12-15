@@ -17,6 +17,7 @@ pub mod federation;
 pub mod fedsql;
 pub mod import;
 pub mod kafka_registry;
+pub mod keychain;
 pub mod model;
 pub mod netpolicy;
 pub mod perf;

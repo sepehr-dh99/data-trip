@@ -77,7 +77,7 @@ impl AiState {
         {
             return Some(k);
         }
-        match keyring::Entry::new(KEY_SERVICE, KEY_USER).and_then(|e| e.get_password()) {
+        match crate::keychain::get(KEY_SERVICE, KEY_USER) {
             Ok(k) if !k.trim().is_empty() => Some(k),
             _ => None,
         }
@@ -494,11 +494,11 @@ pub async fn ai_set_api_key(state: &AiState, key: Option<String>) -> AppResult<(
     let mut mem = state.mem_key.lock().unwrap_or_else(|e| e.into_inner());
     match key {
         None => {
-            let _ = keyring::Entry::new(KEY_SERVICE, KEY_USER).and_then(|e| e.delete_credential());
+            let _ = crate::keychain::delete(KEY_SERVICE, KEY_USER);
             *mem = None;
         }
         Some(k) => {
-            match keyring::Entry::new(KEY_SERVICE, KEY_USER).and_then(|e| e.set_password(&k)) {
+            match crate::keychain::set(KEY_SERVICE, KEY_USER, &k) {
                 Ok(()) => *mem = None,
                 // No usable keychain (e.g. Linux without a secret service): keep it for this run only.
                 Err(_) => *mem = Some(k),

@@ -87,6 +87,14 @@ The frontend shows `message`.
   MSSQL: schemas of the current database (exclude sys, INFORMATION_SCHEMA, db_* roles, guest).
 - History DB: `history(id INTEGER PK, connection_id TEXT, sql TEXT, executed_at TEXT ISO, elapsed_ms INTEGER, rows INTEGER NULL, ok INTEGER, error TEXT NULL)`; keep last 5000.
 - Passwords: `keyring` service "DataTrip", user = connection id. Never written to the JSON file.
+- Keychain storage (0.7.4): every desktop secret goes through `keychain.rs`; the service / user names in this document
+  are logical keys. macOS release builds keep them all in ONE keychain item (service "DataTrip-Secrets", user "all",
+  JSON `{service: {user: secret}}`), read once at launch (`keychain::warm`) and cached for the run, so macOS asks at
+  most once per launch (and never again after "Always Allow" while the app's signature stays the same). A secret
+  missing from it is read from its old per-item entry, saved into the bundle and that entry deleted. An unreadable
+  bundle (denied, not JSON) is an error for the run and is never overwritten. Windows / Linux keep one item per
+  secret. Debug desktop builds use `<app data>/dev-secrets.json` (mode 0600, plain text; copies missing secrets from
+  the keychain once without deleting them); `DATATRIP_DEV_KEYCHAIN=1` uses the keychain instead.
 
 ## v0.2 additions
 

@@ -43,7 +43,7 @@ impl SecretStore {
             self.clear(id);
             return;
         }
-        match keyring::Entry::new(self.service, id).and_then(|e| e.set_password(value)) {
+        match crate::keychain::set(self.service, id, value) {
             Ok(()) => {
                 self.mem().remove(id);
             }
@@ -54,7 +54,7 @@ impl SecretStore {
     }
 
     fn clear(&self, id: &str) {
-        let _ = keyring::Entry::new(self.service, id).and_then(|e| e.delete_credential());
+        let _ = crate::keychain::delete(self.service, id);
         self.mem().remove(id);
     }
 
@@ -65,9 +65,7 @@ impl SecretStore {
         if let Some(v) = self.mem().get(id) {
             return Some(v.clone());
         }
-        keyring::Entry::new(self.service, id)
-            .and_then(|e| e.get_password())
-            .ok()
+        crate::keychain::get(self.service, id).ok()
     }
 }
 

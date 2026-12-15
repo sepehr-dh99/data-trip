@@ -39,6 +39,15 @@ pub fn run() {
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&config_dir)?;
             std::fs::create_dir_all(&data_dir)?;
+            // Debug builds keep secrets in a private file so rebuilding never asks for the keychain
+            // (DATATRIP_DEV_KEYCHAIN=1 uses the keychain like a release build).
+            if cfg!(debug_assertions) && std::env::var_os("DATATRIP_DEV_KEYCHAIN").is_none() {
+                datatrip_core::keychain::install(datatrip_core::keychain::dev_backend(
+                    data_dir.join("dev-secrets.json"),
+                ));
+            }
+            // macOS: the single keychain prompt (if any) comes now, not at the first connect.
+            std::thread::spawn(datatrip_core::keychain::warm);
             let state = tauri::async_runtime::block_on(AppState::open(&config_dir, &data_dir))?;
             app.manage(ai::AiState::default());
             app.manage(updater::UpdaterState::default());

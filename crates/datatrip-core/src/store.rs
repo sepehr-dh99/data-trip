@@ -510,7 +510,7 @@ impl Store {
     }
 
     fn set_password(&self, id: &str, password: &str) {
-        let res = keyring::Entry::new(KEYRING_SERVICE, id).and_then(|e| e.set_password(password));
+        let res = crate::keychain::set(KEYRING_SERVICE, id, password);
         match res {
             Ok(()) => {
                 self.mem().remove(id);
@@ -523,7 +523,7 @@ impl Store {
 
     fn clear_password(&self, id: &str) {
         // NoEntry (nothing stored) and keyring failures are both fine here.
-        let _ = keyring::Entry::new(KEYRING_SERVICE, id).and_then(|e| e.delete_credential());
+        let _ = crate::keychain::delete(KEYRING_SERVICE, id);
         self.mem().remove(id);
     }
 
@@ -551,7 +551,7 @@ impl Store {
         if let Some(p) = self.mem().get(id) {
             return Some(p.clone());
         }
-        match keyring::Entry::new(KEYRING_SERVICE, id).and_then(|e| e.get_password()) {
+        match crate::keychain::get(KEYRING_SERVICE, id) {
             Ok(p) => Some(p),
             Err(keyring::Error::NoEntry) => None,
             Err(_) => None,
@@ -568,7 +568,7 @@ impl Store {
         if let Some(p) = self.mem().get(id) {
             return SecretRead::from_option(Some(p.clone()));
         }
-        from_keyring(keyring::Entry::new(KEYRING_SERVICE, id).and_then(|e| e.get_password()))
+        from_keyring(crate::keychain::get(KEYRING_SERVICE, id))
     }
 
     /// The saved secrets of a connection, reading only the kinds asked for (`want`: password, sentinel, registry).
@@ -631,8 +631,7 @@ impl Store {
             self.clear_vault_token(id);
             return Ok(());
         }
-        let res =
-            keyring::Entry::new(VAULT_KEYRING_SERVICE, id).and_then(|e| e.set_password(token));
+        let res = crate::keychain::set(VAULT_KEYRING_SERVICE, id, token);
         match res {
             Ok(()) => {
                 self.mem_tokens().remove(id);
@@ -645,7 +644,7 @@ impl Store {
     }
 
     pub fn clear_vault_token(&self, id: &str) {
-        let _ = keyring::Entry::new(VAULT_KEYRING_SERVICE, id).and_then(|e| e.delete_credential());
+        let _ = crate::keychain::delete(VAULT_KEYRING_SERVICE, id);
         self.mem_tokens().remove(id);
     }
 
@@ -675,9 +674,7 @@ impl Store {
         if let Some(t) = self.mem_tokens().get(id) {
             return Some(t.clone());
         }
-        keyring::Entry::new(VAULT_KEYRING_SERVICE, id)
-            .and_then(|e| e.get_password())
-            .ok()
+        crate::keychain::get(VAULT_KEYRING_SERVICE, id).ok()
     }
 
     // ----- history -----

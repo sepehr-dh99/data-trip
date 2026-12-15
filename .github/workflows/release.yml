@@ -190,6 +190,29 @@ jobs:
             echo "args=--config src-tauri/tauri.updater-ci.conf.json" >> "$GITHUB_OUTPUT"
           fi
 
+      # macOS code signing with a stable (self-signed) certificate, so Keychain "Always Allow" survives
+      # updates. Without the secrets, bundles stay ad-hoc signed ("-" in tauri.conf.json). Tauri's bundler
+      # imports APPLE_CERTIFICATE into a temporary keychain; APPLE_SIGNING_IDENTITY overrides the config.
+      - name: macOS signing certificate (when configured)
+        if: startsWith(matrix.platform, 'macos')
+        shell: bash
+        env:
+          CERT: ${{ secrets.APPLE_CERTIFICATE }}
+          CERT_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          if [ -z "$CERT" ] || [ -z "$IDENTITY" ]; then
+            echo "No APPLE_CERTIFICATE / APPLE_SIGNING_IDENTITY secret: ad-hoc signing."
+            exit 0
+          fi
+          {
+            echo "APPLE_CERTIFICATE<<CERT_EOF"
+            echo "$CERT"
+            echo "CERT_EOF"
+            echo "APPLE_CERTIFICATE_PASSWORD=$CERT_PASSWORD"
+            echo "APPLE_SIGNING_IDENTITY=$IDENTITY"
+          } >> "$GITHUB_ENV"
+
       - name: Build and (for tags) draft release
         uses: tauri-apps/tauri-action@v0
         env:
