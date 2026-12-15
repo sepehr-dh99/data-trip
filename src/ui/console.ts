@@ -913,7 +913,8 @@ export class ConsolePane implements TabPane {
         if (!this.alive || this.insight) return;
         this.insight = m.attachInsight(this.editor, this.host, () => ({ connId: this.connId, database: this.database, schema: this.schema ?? this.session?.defaultSchema ?? null }));
       })
-      .catch(() => undefined);
+      // the editor keeps its plain completion (keywords, tables, the statement's column names)
+      .catch((e: unknown) => console.error("Code insight could not start", e));
   }
 
   /** Makes sure the database's introspection is loaded for completion. */

@@ -143,12 +143,14 @@ test("StatsCache: TTL, in-flight sharing, invalidation, failures not cached", as
 
 test("performance settings: defaults, merge, thresholds, source flags", () => {
   const d = S.defaultPerfSettings();
-  assert.deepEqual(d, { warn: true, warnRows: 1_000_000, checkSelect: true, stillAfter: 5, showWait: true, notify: true, slowMs: 2000, regression: 3, prodStrict: true });
+  assert.deepEqual(d, { warn: true, warnRows: 1_000_000, selectGuard: false, stillAfter: 5, showWait: true, notify: true, slowMs: 2000, regression: 3, prodStrict: true });
   assert.deepEqual(S.mergePerfSettings(null), d);
   assert.deepEqual(S.mergePerfSettings([]), d);
-  const m = S.mergePerfSettings({ warn: false, warnRows: 100_000, checkSelect: false, stillAfter: 30, showWait: false, notify: false, slowMs: 5000, regression: 5, prodStrict: false, junk: 1 });
-  assert.deepEqual(m, { warn: false, warnRows: 100_000, checkSelect: false, stillAfter: 30, showWait: false, notify: false, slowMs: 5000, regression: 5, prodStrict: false });
+  const m = S.mergePerfSettings({ warn: false, warnRows: 100_000, selectGuard: true, stillAfter: 30, showWait: false, notify: false, slowMs: 5000, regression: 5, prodStrict: false, junk: 1 });
+  assert.deepEqual(m, { warn: false, warnRows: 100_000, selectGuard: true, stillAfter: 30, showWait: false, notify: false, slowMs: 5000, regression: 5, prodStrict: false });
   assert.deepEqual(S.mergePerfSettings({ warnRows: 7, stillAfter: "5", slowMs: 3, regression: 4, warn: "yes" }), d);
+  // 0.7.0 stored `checkSelect: true` (its default then): dropped, SELECT is not checked unless turned on again
+  assert.equal(S.mergePerfSettings({ checkSelect: true }).selectGuard, false);
   assert.equal(S.warnThreshold(d, false), 1_000_000);
   assert.equal(S.warnThreshold(d, true), 100_000);
   assert.equal(S.warnThreshold({ ...d, prodStrict: false }, true), 1_000_000);

@@ -146,9 +146,9 @@ export function pinLayout(chain: readonly number[]): PinItem[] {
  * row that stays visible below it, so the context of what you look at is never scrolled away. `skip` rows (user
  * folders) never pin. Empty when nothing the header would show has scrolled out of view (so no header at the top).
  */
-export function pinnedHeader(parents: Int32Array, count: number, scrollTop: number, rowH: number, skip: (i: number) => boolean): PinItem[] {
+export function pinnedHeader(parents: Int32Array, count: number, scrollTop: number, rowH: number, skip: (i: number) => boolean, rowAt?: (y: number) => number): PinItem[] {
   if (count === 0 || scrollTop <= 0) return [];
-  const first = Math.min(count - 1, Math.floor(scrollTop / rowH));
+  const first = Math.min(count - 1, rowAt ? rowAt(scrollTop) : Math.floor(scrollTop / rowH));
   const chainOf = (i: number): number[] => ancestorsOf(parents, i).filter((a) => !skip(a));
   let k = 0;
   let layout: PinItem[] = [];
@@ -161,6 +161,33 @@ export function pinnedHeader(parents: Int32Array, count: number, scrollTop: numb
     k = layout.length;
   }
   return layout;
+}
+
+// ------------------------------------------------------------------ row offsets
+
+/** Extra height of a separator row (a top-level folder after the first row): the line sits in the middle of it. */
+export const SEP_GAP = 8;
+
+/** Top offset of each of `count` rows plus the total height last; `sep(i)` rows are `gap` taller. */
+export function rowTops(count: number, rowH: number, gap: number, sep: (i: number) => boolean): number[] {
+  const out = new Array<number>(count + 1);
+  out[0] = 0;
+  for (let i = 0; i < count; i++) out[i + 1] = out[i] + rowH + (sep(i) ? gap : 0);
+  return out;
+}
+
+/** The row containing offset `y` in `tops` (rowTops), clamped to [0, rows - 1]; 0 when there are no rows. */
+export function rowAtOffset(tops: readonly number[], y: number): number {
+  const rows = tops.length - 1;
+  if (rows <= 0 || y <= 0) return 0;
+  let lo = 0;
+  let hi = rows - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (tops[mid] <= y) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
 }
 
 /** Number of rows a header layout occupies. */

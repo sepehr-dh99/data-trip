@@ -613,6 +613,39 @@ export function quoteIfNeeded(driver: Driver, name: string): string {
   return needsQuote(driver, name) ? quoteIdent(driver, name) : name;
 }
 
+// ---------------------------------------------------------------- plain column completion (no code insight)
+
+const IDENT_PART = String.raw`(?:"(?:[^"]|"")+"|\x60(?:[^\x60]|\x60\x60)+\x60|\[(?:[^\]]|\]\])+\]|[A-Za-z_\u0080-￿][\w$\u0080-￿]*)`;
+const TABLE_REF = new RegExp(String.raw`\b(?:from|join|into|update)\s+(${IDENT_PART}(?:\s*\.\s*${IDENT_PART}){0,2})`, "gi");
+const PART = new RegExp(IDENT_PART, "g");
+
+function unquotePart(p: string): string {
+  if (p.startsWith('"')) return p.slice(1, -1).replace(/""/g, '"');
+  if (p.startsWith("`")) return p.slice(1, -1).replace(/``/g, "`");
+  if (p.startsWith("[")) return p.slice(1, -1).replace(/]]/g, "]");
+  return p;
+}
+
+/**
+ * Columns of the tables a statement names after FROM / JOIN / INTO / UPDATE, looked up in a completion schema
+ * (buildCompletionSchema: `schema.table` and bare default-schema keys). Quoted (`"public"."orders"`, `[dbo].[x]`,
+ * backticks) and bare names; a three-part `db.schema.table` uses its last two parts. Case-insensitive fallback.
+ */
+export function statementColumns(sql: string, driver: Driver, schema: Record<string, string[]>): string[] {
+  const out = new Set<string>();
+  const lower = new Map<string, string[]>();
+  for (const [k, v] of Object.entries(schema)) if (!lower.has(k.toLowerCase())) lower.set(k.toLowerCase(), v);
+  const masked = maskCode(sql, driver);
+  for (const m of masked.matchAll(TABLE_REF)) {
+    const raw = sql.slice(m.index + m[0].length - m[1].length, m.index + m[0].length);
+    const parts = (raw.match(PART) ?? []).map(unquotePart).slice(-2);
+    const key = parts.join(".");
+    const cols = schema[key] ?? lower.get(key.toLowerCase());
+    for (const c of cols ?? []) out.add(c);
+  }
+  return [...out];
+}
+
 export interface FilterCompletion {
   label: string;
   apply: string;

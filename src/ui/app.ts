@@ -167,7 +167,7 @@ export class App {
       newCrossSource: (ids) => void this.newCrossSource(ids),
       runSqlFile: (id) => void runSqlFileFlow({ connId: id }),
       openSessions: (id) => void this.openSessions(id),
-      openPerformance: (id) => void this.openPerformance(id),
+      openPerformance: (id, slow) => void this.openPerformance(id, slow ? "mine" : null),
       openHelp: () => openHelp(),
       activeConsoleTarget: () => {
         const c = this.activeConsole();
@@ -1713,8 +1713,6 @@ export class App {
           { id: "importData", label: "Import data…" },
           { id: "newTable", label: "New table…" },
           { id: "showDdl", label: "Show DDL", hint: k("showDdl") },
-          { id: "showDiagram", label: "Show diagram", hint: k("showDiagram") },
-          { id: "compareSchemas", label: "Compare schemas…" },
           sep,
           { id: "importSources", label: "Import data sources from DataTrip file…" },
           { id: "importDataGrip", label: "Import from DataGrip…" },
@@ -1771,8 +1769,18 @@ export class App {
           { id: "attachSource", label: "Attach source…", disabled: !c || c.isLineBased },
           sep,
           { id: "reconnect", label: "Reconnect data source", hint: k("reconnect") },
+        ],
+      },
+      {
+        label: "Tools",
+        items: [
+          { id: "compareSchemas", label: "Schema compare…" },
+          { id: "showDiagram", label: "Show diagram", hint: k("showDiagram") },
+          sep,
+          { id: "performance", label: "Performance insights", hint: k("performance") },
+          { id: "slowQueries", label: "My slow queries" },
           { id: "sessions", label: "Sessions & locks" },
-          { id: "performance", label: "Performance insights" },
+          sep,
           { id: "schemaRegistry", label: "Kafka schema registry" },
         ],
       },

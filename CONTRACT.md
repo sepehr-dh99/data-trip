@@ -869,7 +869,7 @@ UI: `paramsPopover.ts`, `explainView.ts`, `consoleOps.ts` (console glue), `sessi
 - Workspace: `WsConsole.params?: { remember, values: Record<key, {kind: "text"|"number"|"date", value, isNull}>,
   at }` (only saved while "Remember values for this console" is on).
 - `TabPane.kind` gains `"sessions"` (not restored on launch). Menu command ids: `explain`, `sessions`, `snippets`
-  (macOS menu: Console › Explain plan, Console › Sessions & locks). Keymap action `explain` (Mod-Alt-E, all presets).
+  (macOS menu: Console › Explain plan, Tools › Sessions & locks). Keymap action `explain` (Mod-Alt-E, all presets).
 
 ### Query parameters (board U)
 - Detection (`scanParams`, per statement, SQL drivers only; none for Redis / Kafka): `:name` everywhere — not `::`,
@@ -1825,7 +1825,7 @@ TABLE_STATS_TTL_MS                                // 10 min
 ### Settings and per data source flags
 
 - `settings.json` `performance` (`src/ui/perfSettings.ts`, pure, gated; Settings › Performance, `perfSettingsUi.ts`):
-  `{ warn: true, warnRows: 100000|1000000|10000000 = 1000000, checkSelect: true, stillAfter: 3|5|10|30 = 5,
+  `{ warn: true, warnRows: 100000|1000000|10000000 = 1000000, selectGuard: false, stillAfter: 3|5|10|30 = 5,
   showWait: true, notify: true, slowMs: 1000|2000|5000|10000 = 2000, regression: 2|3|5 = 3, prodStrict: true }`.
   Unknown keys dropped, bad values → defaults. `prodStrict` on a production data source: warning threshold ÷ 10
   (100k by default), Still running after at most 3 s.
@@ -1839,7 +1839,8 @@ TABLE_STATS_TTL_MS                                // 10 min
   after the parameters popover and before the production / risky confirmations; never in a manual or typed transaction,
   never for Redis / Kafka, cross-source statements or production writes (those get the estimate in their single
   confirmation instead: a "Reads ~83M rows · Seq Scan …" line from the same plain EXPLAIN).
-- Candidates: one SELECT (plain reads; only with `checkSelect`), UPDATE, DELETE. The tables after FROM / JOIN / UPDATE /
+- Candidates: one SELECT (plain reads; only with `selectGuard`, off by default since 0.7.2 — a console SELECT fetches
+  only its first 500 rows anyway; the 0.7.0 `checkSelect` key, on by default, is dropped), UPDATE, DELETE. The tables after FROM / JOIN / UPDATE /
   USING are looked up in the cached table statistics (`peekTableStats`, else `getTableStats` raced against 1 s): all
   known and together under the threshold → the statement runs with **zero extra round-trips**. Otherwise one plain
   EXPLAIN (never ANALYZE; SQL Server `SHOWPLAN_XML`, SQLite `EXPLAIN QUERY PLAN`) on the console's session with a 1.5 s
@@ -1928,7 +1929,7 @@ RelationIndex { schema, table, name, columns: string[], unique: boolean, primary
   **Show diagram from here** (start from that table). ⌘/Ctrl-click tables (one database; another database starts a
   new selection; the first ⌘-click keeps the selected table) — the selection's menu: Open data (n tabs), Show diagram,
   Show diagram with related (+ one FK hop), Copy names, Clear selection. Nothing else in the explorer changed.
-- ⌥⌘U / Ctrl+Alt+U (`showDiagram`, menu File › Show diagram, native macOS menu too): the explorer's selected
+- ⌥⌘U / Ctrl+Alt+U (`showDiagram`, menu Tools › Show diagram, native macOS menu too): the explorer's selected
   table (start from it) / schema / database, else the active tab's database.
 - ⌘K: "Show diagram" per loaded database (the current one first, with the shortcut), "Show diagram from table…"
   (a table picker), group "Recent diagrams" (saved layouts).
@@ -2193,7 +2194,7 @@ MigrationScript { text, lines: { text, kind }[], statements: string[], statement
 ### UI
 
 - Open: explorer schema row (MySQL / SQLite database row) › Compare schema with… (that schema as the source); ⌘K and
-  File menu (macOS native too) › Compare schemas… (the explorer selection as the source); ⌘K "Compare: <profile>".
+  Tools menu (macOS native too) › Schema compare… (the explorer selection as the source); ⌘K "Compare: <profile>".
 - Setup: source / target cards (data source, database, schema; other engines marked, same engine required, the
   target ring is red on production), swap, Compare / Ignore options (n/a ones disabled), engine note, saved
   comparisons (right-click removes one), Save as comparison profile (+ name), Compare; progress per side and part,

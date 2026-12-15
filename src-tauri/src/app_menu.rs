@@ -85,8 +85,6 @@ fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .text("importData", "Import data…")
         .text("newTable", "New table…")
         .text("showDdl", "Show DDL")
-        .text("showDiagram", "Show diagram")
-        .text("compareSchemas", "Compare schemas…")
         .separator()
         .item(&import_sources)
         .text("exportSources", "Export data sources…")
@@ -133,8 +131,16 @@ fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .text("attachSource", "Attach source…")
         .separator()
         .text("reconnect", "Reconnect data source")
-        .text("sessions", "Sessions & locks")
+        .build()?;
+    // Tools: the workspaces that aren't tied to one console (schema compare, performance, diagram, sessions).
+    let tools = SubmenuBuilder::new(app, "Tools")
+        .text("compareSchemas", "Schema compare…")
+        .text("showDiagram", "Show diagram")
+        .separator()
         .text("performance", "Performance insights")
+        .text("slowQueries", "My slow queries")
+        .text("sessions", "Sessions & locks")
+        .separator()
         .text("schemaRegistry", "Kafka schema registry")
         .build()?;
     let window = SubmenuBuilder::new(app, "Window")
@@ -156,6 +162,6 @@ fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .text("checkUpdates", "Check for updates…")
         .build()?;
     MenuBuilder::new(app)
-        .items(&[&datatrip, &file, &edit, &view, &console, &window, &help])
+        .items(&[&datatrip, &file, &edit, &view, &console, &tools, &window, &help])
         .build()
 }

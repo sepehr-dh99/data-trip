@@ -50,7 +50,7 @@ import type { TableRef } from "./erdOpen";
 import type { DbTarget } from "./dataTools";
 import { getTableStats, peekTableStats, statKey } from "./tableStats";
 import type { NavKey, PinItem } from "./treeModel";
-import { activeRun, ancestorsOf, clickAction, formatRowEstimate, guideX, navCommand, parentIndexes, pinnedHeader, shortVersion } from "./treeModel";
+import { SEP_GAP, activeRun, ancestorsOf, clickAction, formatRowEstimate, guideX, navCommand, parentIndexes, pinnedHeader, rowAtOffset, rowTops, shortVersion } from "./treeModel";
 
 /** Board AA: schema compare, loaded on first use (`source`: the schema it was opened from). */
 export const openCompare = (r?: import("./comparePane").CompareRequest): void =>
@@ -117,8 +117,8 @@ export interface ExplorerHost {
   runSqlFile(connId: string): void;
   /** Data source menu › Sessions & locks (v0.16). */
   openSessions?(connId: string): void;
-  /** Data source menu › Performance insights (v0.24). */
-  openPerformance?(connId: string): void;
+  /** Data source menu › Performance insights (v0.24); `slow`: open on My slow queries. */
+  openPerformance?(connId: string, slow?: boolean): void;
   /** Sidebar toolbar: ? (help center). */
   openHelp(): void;
   /** v0.26 (board AF): where the active console is — the header's Reveal button selects its table in the tree. */
@@ -258,6 +258,8 @@ export class Explorer {
   private dropLine: HTMLElement = h("div", { class: "drop-line", "aria-hidden": "true", hidden: true });
   private density: Density = getDensity();
   private rowH = ROW_HEIGHT[getDensity()];
+  /** Top of every flat row (+ the total height last): separator rows are SEP_GAP taller (render() rebuilds it). */
+  private tops: number[] = [0];
   /** ⌘/Ctrl-click multi-selection of data sources, in the order they were picked. */
   private multi: string[] = [];
   /** v0.24: ⌘/Ctrl-click multi-selection of tables (one database), by row key, in the order picked. */
@@ -424,10 +426,11 @@ export class Explorer {
 
   /** Scrolls row `n` into view, below the pinned header (which covers the first rows of the viewport). */
   private scrollIntoView(n: number): void {
-    const top = n * this.rowH;
+    const top = this.rowTop(n);
+    const bottom = this.rowTop(n + 1);
     const pinH = this.pinRows * this.rowH;
     if (top < this.tree.scrollTop + pinH) this.tree.scrollTop = Math.max(0, top - pinH);
-    else if (top + this.rowH > this.tree.scrollTop + this.tree.clientHeight) this.tree.scrollTop = top + this.rowH - this.tree.clientHeight;
+    else if (bottom > this.tree.scrollTop + this.tree.clientHeight) this.tree.scrollTop = bottom - this.tree.clientHeight;
   }
 
   /** Header button: folds everything to the data source rows. Connections stay connected; nothing reloads. */
@@ -492,7 +495,7 @@ export class Explorer {
     const i = this.flat.findIndex((x) => x.spec.key === want);
     if (i < 0) return false;
     this.selected = want;
-    this.tree.scrollTop = Math.max(0, i * this.rowH - this.tree.clientHeight / 2);
+    this.tree.scrollTop = Math.max(0, this.rowTop(i) - this.tree.clientHeight / 2);
     this.render();
     return true;
   }
@@ -1472,6 +1475,7 @@ export class Explorer {
       return;
     }
     this.flat = this.flatten();
+    this.tops = rowTops(this.flat.length, this.rowH, SEP_GAP, (i) => this.isSep(i));
     // Board AF: parents (pinned header), the selected row's guide run.
     this.parents = parentIndexes(this.flat);
     this.run = activeRun(this.flat, this.selected ? this.flat.findIndex((f) => f.spec.key === this.selected) : -1);
@@ -1495,7 +1499,7 @@ export class Explorer {
       );
       return;
     }
-    this.inner.style.height = n * this.rowH + "px";
+    this.inner.style.height = this.rowTop(n) + "px";
     this.paintWindow(true);
   }
 
@@ -1515,8 +1519,8 @@ export class Explorer {
     if (n === 0) return;
     const top = this.tree.scrollTop;
     const vh = this.tree.clientHeight || 600;
-    const start = Math.max(0, Math.floor(top / this.rowH) - OVERSCAN);
-    const end = Math.min(n, Math.ceil((top + vh) / this.rowH) + OVERSCAN);
+    const start = Math.max(0, this.rowAt(top) - OVERSCAN);
+    const end = Math.min(n, this.rowAt(top + vh) + 1 + OVERSCAN);
     const keep = this.drag ? this.flat.findIndex((f) => f.spec.dragKey === this.drag?.key) : -1;
     for (const [i, el] of this.rendered) {
       if ((i < start || i >= end) && i !== keep) {
@@ -1538,7 +1542,7 @@ export class Explorer {
 
   /** The pinned header: the ancestors (data source, path, nearest parent) of the first row under it. Always on, up to 3 rows. */
   private paintPin(): void {
-    const layout = this.drag || this.flat.length === 0 ? [] : pinnedHeader(this.parents, this.flat.length, this.tree.scrollTop, this.rowH, (i) => this.flat[i].spec.dropFolder !== undefined);
+    const layout = this.drag || this.flat.length === 0 ? [] : pinnedHeader(this.parents, this.flat.length, this.tree.scrollTop, this.rowH, (i) => this.flat[i].spec.dropFolder !== undefined, (y) => this.rowAt(y));
     const sig = layout.map((x) => ("row" in x ? x.row : "p" + x.path.join("."))).join(",");
     if (sig === this.pinKey && this.pinKey !== "") return;
     if (sig === "" && this.pinKey === "" && this.pinRows === 0) return;
@@ -1568,7 +1572,7 @@ export class Explorer {
     const above = ancestorsOf(this.parents, idx).filter((i) => this.flat[i].spec.dropFolder === undefined);
     const pinned = Math.min(above.length, 3);
     this.selected = this.flat[idx].spec.key;
-    this.tree.scrollTop = Math.max(0, (idx - pinned) * this.rowH);
+    this.tree.scrollTop = Math.max(0, this.rowTop(idx) - pinned * this.rowH);
     this.render();
   }
 
@@ -1607,6 +1611,23 @@ export class Explorer {
     );
   }
 
+  /** A top-level folder after the first row: drawn with a separator line above it, in a gap of its own. */
+  private isSep(i: number): boolean {
+    const f = this.flat[i];
+    return i > 0 && !!f && f.spec.cls === "folder" && f.depth === 0;
+  }
+
+  /** Top of flat row `i` (i = length: the total height). */
+  private rowTop(i: number): number {
+    const t = this.tops;
+    return i < t.length ? t[i] : t[t.length - 1] + (i - t.length + 1) * this.rowH;
+  }
+
+  /** Flat row at content offset `y` (clamped to the rows). */
+  private rowAt(y: number): number {
+    return rowAtOffset(this.tops, y);
+  }
+
   private rowEl(fr: Flat, idx: number, pinned = false): HTMLElement {
     const s = fr.spec;
     const expandable = !!s.expandable;
@@ -1643,13 +1664,13 @@ export class Explorer {
           (this.selected === s.key || (s.multiConn !== undefined && this.multi.includes(s.multiConn)) || this.multiTables.has(s.key) ? " selected" : "") +
           (s.actions && s.actions.length ? " has-actions" : "") +
           (dragging ? " dragging" : "") +
-          (s.cls === "folder" && fr.depth === 0 && idx > 0 ? " sep-top" : ""),
+          (!pinned && this.isSep(idx) ? " sep-top" : ""),
         role: pinned ? undefined : "treeitem",
         "aria-level": pinned ? undefined : String(fr.depth + 1),
         "aria-expanded": expandable && !pinned ? String(fr.open) : undefined,
         "aria-selected": this.selected === s.key && !pinned ? "true" : undefined,
         title: s.title ?? (s.meta || s.count ? `${s.label} — ${s.meta ?? s.count}` : s.label),
-        style: pinned ? undefined : `top:${idx * this.rowH}px`,
+        style: pinned ? undefined : `top:${this.rowTop(idx)}px` + (this.isSep(idx) ? `;height:${this.rowH + SEP_GAP}px` : ""),
       },
       h("span", { class: indentCls, style: indentStyle }),
       caret,
@@ -1747,9 +1768,10 @@ export class Explorer {
   private hit(clientY: number): { idx: number; frac: number } | null {
     const top = this.inner.getBoundingClientRect().top;
     const y = clientY - top;
-    const idx = Math.floor(y / this.rowH);
-    if (idx < 0 || idx >= this.flat.length) return null;
-    return { idx, frac: (y - idx * this.rowH) / this.rowH };
+    if (y < 0 || y >= this.rowTop(this.flat.length)) return null;
+    const idx = this.rowAt(y);
+    const rt = this.rowTop(idx);
+    return { idx, frac: (y - rt) / (this.rowTop(idx + 1) - rt) };
   }
 
   /** End (inclusive flat index) of the row's block: the row plus all of its open descendants. */
@@ -1833,7 +1855,8 @@ export class Explorer {
     const lineIdx = dr.zone === "before" ? dr.idx : (firstMember ? dr.idx : this.blockEnd(dr.idx)) + 1;
     const depth = firstMember ? row.depth + 1 : row.depth;
     const pad = this.density === "compact" ? 6 : 10;
-    this.dropLine.style.top = lineIdx * this.rowH + "px";
+    // between a separator row's line and its label: the gap above it
+    this.dropLine.style.top = this.rowTop(lineIdx) + (lineIdx < this.flat.length && this.isSep(lineIdx) ? SEP_GAP / 2 : 0) + "px";
     this.dropLine.style.left = pad + 8 + indentOf(depth, this.density) + "px";
     this.dropLine.style.right = pad + "px";
     this.dropLine.hidden = false;
@@ -1895,9 +1918,10 @@ export class Explorer {
   private scrollToKey(dragKey: string): void {
     const i = this.flat.findIndex((f) => f.spec.dragKey === dragKey);
     if (i < 0) return;
-    const top = i * this.rowH;
+    const top = this.rowTop(i);
+    const bottom = this.rowTop(i + 1);
     if (top < this.tree.scrollTop) this.tree.scrollTop = top;
-    else if (top + this.rowH > this.tree.scrollTop + this.tree.clientHeight) this.tree.scrollTop = top + this.rowH - this.tree.clientHeight;
+    else if (bottom > this.tree.scrollTop + this.tree.clientHeight) this.tree.scrollTop = bottom - this.tree.clientHeight;
     this.paintWindow(false);
   }
 
@@ -2089,6 +2113,13 @@ export class Explorer {
 
   // ------------------------------------------------------------------ actions
 
+  /** Schema compare with this data source's default database / schema as the source side (when known). */
+  private compareFrom(e: ConnEntry): void {
+    const db = e.defaultDb;
+    const schema = this.skipSchemaLevel(e) && db ? (e.dbs.get(db)?.schemas[0]?.name ?? (e.config.driver === "sqlite" ? "main" : db)) : store.defaultSchemaFor(e.config.id, null);
+    openCompare(schema ? { source: { connId: e.config.id, database: db, schema } } : {});
+  }
+
   private connMenu(ev: MouseEvent, e: ConnEntry): void {
     const id = e.config.id;
     const connected = e.status === "connected";
@@ -2101,6 +2132,8 @@ export class Explorer {
       { label: "Run SQL file…", icon: "playAll", disabled: !FED_DRIVERS.has(e.config.driver), onClick: () => this.host.runSqlFile(id) },
       { label: "Sessions & locks", icon: "server", disabled: !FED_DRIVERS.has(e.config.driver), onClick: () => this.host.openSessions?.(id) },
       { label: "Performance insights", icon: "clock", disabled: !FED_DRIVERS.has(e.config.driver), onClick: () => this.host.openPerformance?.(id) },
+      { label: "My slow queries", icon: "clock", disabled: !FED_DRIVERS.has(e.config.driver), onClick: () => this.host.openPerformance?.(id, true) },
+      { label: "Compare schemas…", icon: "layers", disabled: !FED_DRIVERS.has(e.config.driver), onClick: () => this.compareFrom(e) },
       { label: "Refresh", icon: "refresh", disabled: !connected, onClick: () => void this.refresh(id) },
       { sep: true },
       { label: "Edit…", icon: "pencil", onClick: () => this.host.editConnection(id) },

@@ -28,7 +28,7 @@ import type { RawRunStmt, RunLayout } from "./runGutter";
 import { findAnchor, normSql, relocateAnchors, statementFor } from "./inlineResults";
 import type { ChangedRange, InlineAnchor } from "./inlineResults";
 import type { Driver } from "../types";
-import { filterCompletions, splitOptionsFor } from "./sqlutil";
+import { filterCompletions, quoteIfNeeded, splitOptionsFor, statementColumns } from "./sqlutil";
 import { sectionedKeyword } from "./keywordSection";
 import { codeMirrorKey, matchAction, shortcutLabel } from "./keymap";
 import { onSettingsChange } from "./settings";
@@ -844,9 +844,11 @@ export class SqlEditor {
         dialect: DIALECTS[this.driver],
         schema: this.schemaOwned ? {} : this.schema,
         upperCaseKeywords: true,
-        // code insight's completions are sectioned; unsectioned keywords would rank above all of them
-        ...(this.schemaOwned ? { keywordCompletion: sectionedKeyword } : {}),
+        // columns / code insight's completions are sectioned; unsectioned keywords would rank above all of them
+        keywordCompletion: sectionedKeyword,
       }),
+      // without code insight: bare column names of the statement's tables (insight brings its own)
+      this.schemaOwned ? [] : EditorState.languageData.of(() => [{ autocomplete: (cx: CompletionContext) => this.plainColumnCompletion(cx) }]),
       autocompletion({ icons: false }),
       placeholder("Write SQL here — Ctrl/Cmd+Enter runs the statement at the cursor."),
     ];
@@ -1210,15 +1212,33 @@ export class SqlEditor {
   private columnsAt(st: EditorState, pos: number): string[] {
     const s = statementAt(st.doc.toString(), pos, splitOptsFor(this.driver));
     const text = s ? s.text : st.doc.lineAt(pos).text;
-    const out = new Set<string>();
-    const re = /\b(?:from|join|into|update)\s+((?:[A-Za-z_][\w$]*\.)?[A-Za-z_][\w$]*)/gi;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(text))) {
-      const name = m[1];
-      const cols = this.schema[name] ?? this.schema[name.toLowerCase()] ?? Object.entries(this.schema).find(([k]) => k.toLowerCase() === name.toLowerCase())?.[1];
-      for (const c of cols ?? []) out.add(c);
-    }
-    return [...out];
+    return statementColumns(text, this.driver, this.schema);
+  }
+
+  /**
+   * Unqualified column names of the tables the statement at the caret names (`WHERE ser` → `service`). The language's
+   * own schema completion only offers columns after `table.`; this source covers the rest while code insight is not
+   * attached, and is code insight's fallback when it has nothing for the caret (e.g. its catalog is not ready).
+   */
+  plainColumnCompletion(ctx: CompletionContext): CompletionResult | null {
+    if (this.lineBased()) return null;
+    const word = ctx.matchBefore(/[\w$\u0080-\uffff]+/);
+    const from = word ? word.from : ctx.pos;
+    if (!word && !ctx.explicit) return null;
+    const before = ctx.state.sliceDoc(Math.max(0, from - 200), from);
+    // after "x." (member access) or where a table name goes: not a bare column
+    if (/\.\s*$/.test(before) || /\b(?:from|join|into|update|table)\s*$/i.test(before)) return null;
+    const line = ctx.state.doc.lineAt(from);
+    const head = line.text.slice(0, from - line.from);
+    if (((head.match(/'/g) ?? []).length & 1) === 1) return null;
+    const cols = this.columnsAt(ctx.state, ctx.pos);
+    if (!cols.length) return null;
+    const section = { name: "Columns", rank: 0 };
+    return {
+      from,
+      options: cols.map((c): Completion => ({ label: c, apply: quoteIfNeeded(this.driver, c), type: "property", boost: 5, section })),
+      validFor: /^[\w$\u0080-\uffff]*$/,
+    };
   }
 
   /** v0.25 (board AB): plugs in (or, with null, removes) the code insight extension. */

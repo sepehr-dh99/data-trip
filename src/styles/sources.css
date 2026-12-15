@@ -10,42 +10,42 @@
   width: 1040px;
   height: min(640px, calc(100vh - 48px));
 }
-.st-sub {
+:is(.st-dup, .st-export, .st-import) .st-sub {
   margin-top: 2px;
   color: var(--text-3);
   font-size: 12px;
   font-weight: 400;
   letter-spacing: 0;
 }
-.st-head {
+:is(.st-dup, .st-export, .st-import) .st-head {
   flex-direction: column;
   align-items: flex-start;
   justify-content: flex-start;
 }
-.st-head.row {
+:is(.st-dup, .st-export, .st-import) .st-head.row {
   flex-direction: row;
   align-items: center;
   justify-content: flex-start;
   gap: 10px;
 }
-.st-sect {
+:is(.st-dup, .st-export, .st-import) .st-sect {
   color: var(--text-3);
   font-size: 10.5px;
   font-weight: 600;
   letter-spacing: 0.06em;
   text-transform: uppercase;
 }
-.st-row2 {
+:is(.st-dup, .st-export, .st-import) .st-row2 {
   display: flex;
   gap: 12px;
 }
-.st-row2 > .field:first-child {
+:is(.st-dup, .st-export, .st-import) .st-row2 > .field:first-child {
   flex: 1.4;
 }
-.st-row2 > .field:last-child {
+:is(.st-dup, .st-export, .st-import) .st-row2 > .field:last-child {
   flex: 1;
 }
-.st-card {
+:is(.st-dup, .st-export, .st-import) .st-card {
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -54,33 +54,33 @@
   background: rgba(255, 255, 255, 0.04);
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.05);
 }
-.st-copied {
+:is(.st-dup, .st-export, .st-import) .st-copied {
   display: flex;
   gap: 9px;
   color: var(--text-body);
   font-size: 12px;
   line-height: 16px;
 }
-.st-copied .mk {
+:is(.st-dup, .st-export, .st-import) .st-copied .mk {
   width: 14px;
   flex: none;
   color: var(--ok-text);
 }
-.st-copied.prod .mk {
+:is(.st-dup, .st-export, .st-import) .st-copied.prod .mk {
   color: var(--accent-text);
 }
-.st-copied.off .mk {
+:is(.st-dup, .st-export, .st-import) .st-copied.off .mk {
   color: var(--text-4);
 }
-.st-copied .more {
+:is(.st-dup, .st-export, .st-import) .st-copied .more {
   color: var(--text-3);
 }
-.st-creds {
+:is(.st-dup, .st-export, .st-import) .st-creds {
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
-.st-opt {
+:is(.st-dup, .st-export, .st-import) .st-opt {
   display: flex;
   gap: 10px;
   align-items: flex-start;
@@ -93,35 +93,35 @@
   text-align: left;
   cursor: pointer;
 }
-.st-opt:hover {
+:is(.st-dup, .st-export, .st-import) .st-opt:hover {
   background: var(--hover);
 }
-.st-opt.on {
+:is(.st-dup, .st-export, .st-import) .st-opt.on {
   background: rgba(255, 255, 255, 0.07);
 }
-.st-opt input {
+:is(.st-dup, .st-export, .st-import) .st-opt input {
   margin-top: 2px;
   accent-color: var(--accent);
 }
-.st-opt-title {
+:is(.st-dup, .st-export, .st-import) .st-opt-title {
   display: block;
   font-size: 12.5px;
   font-weight: 600;
 }
-.st-opt-badge {
+:is(.st-dup, .st-export, .st-import) .st-opt-badge {
   margin-left: 8px;
   color: var(--ok-text);
   font-size: 10.5px;
   font-weight: 600;
 }
-.st-opt-text {
+:is(.st-dup, .st-export, .st-import) .st-opt-text {
   display: block;
   margin-top: 2px;
   color: var(--text-2);
   font-size: 11.5px;
   line-height: 16px;
 }
-.st-info {
+:is(.st-dup, .st-export, .st-import) .st-info {
   display: flex;
   gap: 10px;
   padding: 10px 12px;
@@ -131,18 +131,18 @@
   font-size: 12px;
   line-height: 17px;
 }
-.st-info.warn {
+:is(.st-dup, .st-export, .st-import) .st-info.warn {
   background: rgba(255, 159, 10, 0.12);
   color: var(--warn-text);
 }
-.st-info.err {
+:is(.st-dup, .st-export, .st-import) .st-info.err {
   background: var(--danger-soft);
   color: var(--danger-text);
 }
-.st-info b {
+:is(.st-dup, .st-export, .st-import) .st-info b {
   font-weight: 700;
 }
-.st-check {
+:is(.st-dup, .st-export, .st-import) .st-check {
   display: flex;
   align-items: flex-start;
   gap: 9px;
@@ -151,72 +151,72 @@
   color: var(--text);
   cursor: pointer;
 }
-.st-check:hover {
+:is(.st-dup, .st-export, .st-import) .st-check:hover {
   background: var(--hover);
 }
-.st-check.locked {
+:is(.st-dup, .st-export, .st-import) .st-check.locked {
   opacity: 0.6;
   cursor: default;
 }
-.st-check input {
+:is(.st-dup, .st-export, .st-import) .st-check input {
   margin-top: 1px;
   flex: none;
 }
-.st-check-title {
+:is(.st-dup, .st-export, .st-import) .st-check-title {
   display: block;
   font-size: 12.5px;
 }
-.st-check-text {
+:is(.st-dup, .st-export, .st-import) .st-check-text {
   display: block;
   color: var(--text-3);
   font-size: 11.5px;
   line-height: 15px;
 }
-.st-tag {
+:is(.st-dup, .st-export, .st-import) .st-tag {
   margin-left: 8px;
   color: var(--text-3);
   font-size: 10.5px;
   font-weight: 600;
 }
-.st-tag.lock {
+:is(.st-dup, .st-export, .st-import) .st-tag.lock {
   color: var(--warn-text);
 }
 /* export */
-.st-cols {
+:is(.st-dup, .st-export, .st-import) .st-cols {
   flex: 1;
   min-height: 0;
   display: flex;
   gap: 16px;
   padding: 0 22px 4px;
 }
-.st-col {
+:is(.st-dup, .st-export, .st-import) .st-col {
   display: flex;
   flex-direction: column;
   gap: 8px;
   min-height: 0;
 }
-.st-col.list {
+:is(.st-dup, .st-export, .st-import) .st-col.list {
   width: 300px;
   flex: none;
 }
-.st-col.opts {
+:is(.st-dup, .st-export, .st-import) .st-col.opts {
   width: 370px;
   flex: none;
   overflow: auto;
 }
-.st-col.preview {
+:is(.st-dup, .st-export, .st-import) .st-col.preview {
   flex: 1;
   min-width: 0;
 }
-.st-col-head {
+:is(.st-dup, .st-export, .st-import) .st-col-head {
   display: flex;
   align-items: center;
   gap: 8px;
 }
-.st-col-head .spacer {
+:is(.st-dup, .st-export, .st-import) .st-col-head .spacer {
   flex: 1;
 }
-.st-list {
+:is(.st-dup, .st-export, .st-import) .st-list {
   flex: 1;
   min-height: 0;
   overflow: auto;
@@ -225,7 +225,7 @@
   background: rgba(255, 255, 255, 0.04);
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.05);
 }
-.st-list-head {
+:is(.st-dup, .st-export, .st-import) .st-list-head {
   padding: 7px 8px 3px;
   color: var(--text-3);
   font-size: 10.5px;
@@ -233,7 +233,7 @@
   letter-spacing: 0.06em;
   text-transform: uppercase;
 }
-.st-item {
+:is(.st-dup, .st-export, .st-import) .st-item {
   display: flex;
   align-items: center;
   gap: 9px;
@@ -243,21 +243,21 @@
   font-size: 12.5px;
   cursor: pointer;
 }
-.st-item:hover {
+:is(.st-dup, .st-export, .st-import) .st-item:hover {
   background: var(--hover);
 }
-.st-item .nm {
+:is(.st-dup, .st-export, .st-import) .st-item .nm {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.st-item .meta {
+:is(.st-dup, .st-export, .st-import) .st-item .meta {
   color: var(--text-4);
   font-size: 11px;
 }
-.st-pw {
+:is(.st-dup, .st-export, .st-import) .st-pw {
   display: flex;
   flex-direction: column;
   gap: 7px;
@@ -266,25 +266,25 @@
   background: rgba(255, 255, 255, 0.04);
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.05);
 }
-.st-pw.on {
+:is(.st-dup, .st-export, .st-import) .st-pw.on {
   background: rgba(255, 159, 10, 0.1);
   box-shadow: inset 0 0 0 1px rgba(255, 159, 10, 0.4);
 }
-.st-pw-fields {
+:is(.st-dup, .st-export, .st-import) .st-pw-fields {
   display: flex;
   gap: 8px;
   padding-left: 24px;
 }
-.st-pw-note {
+:is(.st-dup, .st-export, .st-import) .st-pw-note {
   padding-left: 24px;
   color: var(--warn-text);
   font-size: 11.5px;
   line-height: 15px;
 }
-.st-pw-note.err {
+:is(.st-dup, .st-export, .st-import) .st-pw-note.err {
   color: var(--danger-text);
 }
-.st-json {
+:is(.st-dup, .st-export, .st-import) .st-json {
   flex: 1;
   min-height: 0;
   margin: 0;
@@ -297,20 +297,20 @@
   font: 11.5px/17px var(--font-mono);
   white-space: pre;
 }
-.st-file {
+:is(.st-dup, .st-export, .st-import) .st-file {
   color: var(--text-3);
   font: 11px var(--font-mono);
 }
-.st-summary {
+:is(.st-dup, .st-export, .st-import) .st-summary {
   color: var(--text-dim);
   font-size: 12px;
 }
-.st-where {
+:is(.st-dup, .st-export, .st-import) .st-where {
   color: var(--text-3);
   font-size: 11.5px;
 }
 /* import */
-.st-filebar {
+:is(.st-dup, .st-export, .st-import) .st-filebar {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -320,24 +320,24 @@
   background: rgba(255, 255, 255, 0.04);
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.05);
 }
-.st-filebar .ico {
+:is(.st-dup, .st-export, .st-import) .st-filebar .ico {
   color: var(--info-text);
 }
-.st-filebar .txt {
+:is(.st-dup, .st-export, .st-import) .st-filebar .txt {
   flex: 1;
   min-width: 0;
 }
-.st-filebar .fn {
+:is(.st-dup, .st-export, .st-import) .st-filebar .fn {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font: 12px var(--font-mono);
 }
-.st-filebar .fs {
+:is(.st-dup, .st-export, .st-import) .st-filebar .fs {
   color: var(--text-3);
   font-size: 11.5px;
 }
-.st-pass {
+:is(.st-dup, .st-export, .st-import) .st-pass {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -345,18 +345,18 @@
   color: var(--text-dim);
   font-size: 12px;
 }
-.st-pass .input {
+:is(.st-dup, .st-export, .st-import) .st-pass .input {
   width: 220px;
 }
-.st-pass .ok {
+:is(.st-dup, .st-export, .st-import) .st-pass .ok {
   color: var(--ok-text);
   font-size: 11.5px;
 }
-.st-pass .bad {
+:is(.st-dup, .st-export, .st-import) .st-pass .bad {
   color: var(--danger-text);
   font-size: 11.5px;
 }
-.st-table {
+:is(.st-dup, .st-export, .st-import) .st-table {
   flex: 1;
   min-height: 0;
   display: flex;
@@ -364,22 +364,22 @@
   gap: 6px;
   margin: 12px 22px 0;
 }
-.st-thead,
-.st-tr {
+:is(.st-dup, .st-export, .st-import) .st-thead,
+:is(.st-dup, .st-export, .st-import) .st-tr {
   display: grid;
   grid-template-columns: 16px 18px minmax(120px, 1.2fr) minmax(120px, 1.2fr) minmax(150px, 1.3fr) 200px 120px;
   align-items: center;
   gap: 10px;
   padding: 0 14px;
 }
-.st-thead {
+:is(.st-dup, .st-export, .st-import) .st-thead {
   color: var(--text-3);
   font-size: 10.5px;
   font-weight: 600;
   letter-spacing: 0.06em;
   text-transform: uppercase;
 }
-.st-tbody {
+:is(.st-dup, .st-export, .st-import) .st-tbody {
   flex: 1;
   min-height: 0;
   overflow: auto;
@@ -391,14 +391,14 @@
   background: rgba(255, 255, 255, 0.03);
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.05);
 }
-.st-tr {
+:is(.st-dup, .st-export, .st-import) .st-tr {
   min-height: 34px;
   font-size: 12.5px;
 }
-.st-tr.skip {
+:is(.st-dup, .st-export, .st-import) .st-tr.skip {
   opacity: 0.55;
 }
-.st-tr .nm {
+:is(.st-dup, .st-export, .st-import) .st-tr .nm {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -406,18 +406,18 @@
   overflow: hidden;
   white-space: nowrap;
 }
-.st-tr .nm span {
+:is(.st-dup, .st-export, .st-import) .st-tr .nm span {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.st-tr .host {
+:is(.st-dup, .st-export, .st-import) .st-tr .host {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--text-3);
   font: 11px var(--font-mono);
 }
-.st-prod {
+:is(.st-dup, .st-export, .st-import) .st-prod {
   flex: none;
   height: 14px;
   padding: 0 5px;
@@ -429,7 +429,7 @@
   font-size: 9px;
   font-weight: 700;
 }
-.st-status {
+:is(.st-dup, .st-export, .st-import) .st-status {
   display: inline-flex;
   align-items: center;
   max-width: 100%;
@@ -442,64 +442,64 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.st-status.new {
+:is(.st-dup, .st-export, .st-import) .st-status.new {
   background: var(--ok-soft);
   color: var(--ok-text);
 }
-.st-status.same {
+:is(.st-dup, .st-export, .st-import) .st-status.same {
   background: rgba(255, 255, 255, 0.08);
   color: var(--text-dim);
 }
-.st-status.diff {
+:is(.st-dup, .st-export, .st-import) .st-status.diff {
   background: rgba(255, 159, 10, 0.16);
   color: var(--warn-text);
 }
-.st-tr .seg {
+:is(.st-dup, .st-export, .st-import) .st-tr .seg {
   padding: 2px;
 }
-.st-tr .seg-btn {
+:is(.st-dup, .st-export, .st-import) .st-tr .seg-btn {
   height: 22px;
   padding: 0 8px;
   font-size: 11px;
 }
-.st-tr .pw {
+:is(.st-dup, .st-export, .st-import) .st-tr .pw {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--text-3);
   font-size: 11.5px;
 }
-.st-tr .pw.enc {
+:is(.st-dup, .st-export, .st-import) .st-tr .pw.enc {
   color: var(--warn-text);
 }
-.st-empty {
+:is(.st-dup, .st-export, .st-import) .st-empty {
   padding: 28px;
   color: var(--text-3);
   text-align: center;
 }
-.st-foot-label {
+:is(.st-dup, .st-export, .st-import) .st-foot-label {
   color: var(--text-dim);
   font-size: 12px;
 }
-.st-foot .seg-btn {
+:is(.st-dup, .st-export, .st-import) .st-foot .seg-btn {
   height: 24px;
   font-size: 11.5px;
 }
-.dialog-title.st-title {
+:is(.st-dup, .st-export, .st-import) .dialog-title.st-title {
   padding: 18px 22px 0;
 }
-.st-title-sub {
+:is(.st-dup, .st-export, .st-import) .st-title-sub {
   padding: 2px 22px 8px;
   color: var(--text-3);
   font-size: 12px;
 }
-.st-title-row {
+:is(.st-dup, .st-export, .st-import) .st-title-row {
   display: flex;
   align-items: center;
   gap: 10px;
   padding: 0 22px 10px;
 }
-.st-foot-check {
+:is(.st-dup, .st-export, .st-import) .st-foot-check {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -508,17 +508,17 @@
   cursor: pointer;
 }
 /* 0.7.1: a file that can't be imported */
-.st-filebar.err {
+:is(.st-dup, .st-export, .st-import) .st-filebar.err {
   background: var(--danger-soft);
   box-shadow: inset 0 0 0 1px rgba(255, 69, 58, 0.45);
 }
-.st-filebar.err .ico,
-.st-filebar.err .fs {
+:is(.st-dup, .st-export, .st-import) .st-filebar.err .ico,
+:is(.st-dup, .st-export, .st-import) .st-filebar.err .fs {
   color: var(--danger-text);
 }
-.st-filebar.err .fs {
+:is(.st-dup, .st-export, .st-import) .st-filebar.err .fs {
   white-space: normal;
 }
-.st-file-error {
+:is(.st-dup, .st-export, .st-import) .st-file-error {
   margin: 8px;
 }

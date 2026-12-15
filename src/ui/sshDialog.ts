@@ -152,12 +152,168 @@ const AUTHS: ["key" | "password" | "agent", string][] = [
   ["agent", "Agent (coming soon)"],
 ];
 
-const blank = (): SshProfile => ({ id: "", name: "", host: "", port: 22, user: "", authMethod: "key", privateKeyPath: "~/.ssh/id_ed25519", keepaliveSecs: 30 });
+export const blankSshProfile = (): SshProfile => ({ id: "", name: "", host: "", port: 22, user: "", authMethod: "key", privateKeyPath: "~/.ssh/id_ed25519", keepaliveSecs: 30 });
+
+const field = (label: string, input: HTMLElement, cls = ""): HTMLElement => h("label", { class: "field " + cls }, h("span", { class: "field-label" }, label), input);
+
+/** The fields of one SSH configuration (manager editor, and inline in the data source dialog). */
+export interface SshForm {
+  el: HTMLElement;
+  /** The configuration as typed (`id` kept from the draft). */
+  collect(): SshProfile;
+  /** Passphrase / password to store (null = keep the saved one / none). */
+  secretArg(): string | null;
+  /** What is missing before it can be saved, or null. */
+  problem(p: SshProfile): string | null;
+  /** Shows a result line under the Test SSH button. */
+  show(kind: "ok" | "err" | "busy", msg: string): void;
+  focus(): void;
+}
+
+export interface SshFormOpts {
+  /** The name field is optional: an empty name becomes user@host (inline form). */
+  autoName?: boolean;
+  onName?: (name: string) => void;
+}
+
+export function sshProfileForm(d: SshProfile, o: SshFormOpts = {}): SshForm {
+  const isNew = !d.id;
+  let auth: "key" | "password" | "agent" = d.authMethod === "password" ? "password" : "key";
+  const inName = h("input", { class: "input", type: "text", placeholder: o.autoName ? "user@host (optional)" : "Prod bastion", value: d.name, spellcheck: false, "aria-label": "Name" });
+  const inHost = h("input", { class: "input", type: "text", placeholder: "bastion.example.com", value: d.host, spellcheck: false, "aria-label": "SSH host" });
+  const inPort = h("input", { class: "input", type: "number", min: "1", max: "65535", value: String(d.port ?? 22), "aria-label": "SSH port" });
+  const inUser = h("input", { class: "input", type: "text", placeholder: "deploy", value: d.user, autocomplete: "off", spellcheck: false, "aria-label": "SSH user" });
+  const inKey = h("input", { class: "input", type: "text", placeholder: "~/.ssh/id_ed25519", value: d.privateKeyPath ?? "", spellcheck: false, "aria-label": "Private key path" });
+  const inSecret = h("input", { class: "input", type: "password", autocomplete: "new-password", placeholder: isNew ? "" : "Leave blank to keep the saved secret", "aria-label": "Passphrase or password" });
+  const inKeep = h("input", { class: "input", type: "number", min: "0", max: "3600", value: String(d.keepaliveSecs ?? 30), "aria-label": "Keep-alive seconds" });
+  const result = h("div", { class: "test-result", "aria-live": "polite" });
+  const show = (kind: "ok" | "err" | "busy", msg: string): void => {
+    result.className = "test-result " + kind;
+    clear(result);
+    result.append(icon(kind === "ok" ? "check" : kind === "busy" ? "refresh" : "alert", 15), h("span", null, msg));
+  };
+  inName.addEventListener("input", () => o.onName?.(inName.value));
+  const btns = AUTHS.map(([v, l]) => {
+    const b = h("button", { class: "seg-btn", type: "button", role: "radio", disabled: v === "agent", title: v === "agent" ? "SSH agent authentication isn't supported yet" : undefined }, l);
+    b.dataset.v = v;
+    b.addEventListener("click", () => {
+      auth = v;
+      sync();
+    });
+    return b;
+  });
+  const keyField = field(
+    "Private key",
+    h(
+      "div",
+      { class: "vault-stack" },
+      h(
+        "div",
+        { class: "row2 tight" },
+        inKey,
+        h(
+          "button",
+          {
+            class: "btn",
+            type: "button",
+            onclick: async () => {
+              try {
+                const p = await open({ multiple: false, directory: false, title: "Choose SSH private key", defaultPath: "~/.ssh", purpose: "material" });
+                if (typeof p === "string") inKey.value = p;
+              } catch (e) {
+                show("err", errMsg(e));
+              }
+            },
+          },
+          icon("folder", 14),
+          "Browse…",
+        ),
+      ),
+      h("span", { class: "vault-hint" }, "Type a path if the file dialog can't show hidden folders (⌘⇧. in the macOS dialog reveals ~/.ssh)."),
+    ),
+  );
+  const secretLabel = h("span", { class: "field-label" }, "Key passphrase");
+  const secretField = h("label", { class: "field" }, secretLabel, inSecret);
+  const agentNote = h("div", { class: "vault-note" }, "SSH agent authentication is not supported yet — use a key or a password.");
+  const sync = (): void => {
+    btns.forEach((b) => {
+      const on = b.dataset.v === auth;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-checked", String(on));
+    });
+    keyField.style.display = auth === "key" ? "" : "none";
+    secretField.style.display = auth === "agent" ? "none" : "";
+    agentNote.style.display = auth === "agent" ? "" : "none";
+    secretLabel.textContent = auth === "key" ? "Key passphrase (optional)" : "Password";
+  };
+  const collect = (): SshProfile => {
+    const host = inHost.value.trim();
+    const user = inUser.value.trim();
+    return {
+      id: d.id,
+      name: inName.value.trim() || (o.autoName && host && user ? `${user}@${host}` : ""),
+      host,
+      port: Number(inPort.value) || 22,
+      user,
+      authMethod: auth,
+      privateKeyPath: auth === "key" ? inKey.value.trim() || "~/.ssh/id_ed25519" : null,
+      keepaliveSecs: inKeep.value.trim() === "" ? null : Number(inKeep.value),
+    };
+  };
+  const secretArg = (): string | null => (auth === "agent" ? null : inSecret.value === "" ? null : inSecret.value);
+  const problem = (p: SshProfile): string | null => (!p.host ? "Enter the SSH host." : !p.user ? "Enter the SSH user." : !p.name ? "Give the SSH configuration a name." : null);
+
+  const btnTest = h("button", { class: "btn", type: "button" }, icon("plug", 14), "Test SSH");
+  const runTest = async (): Promise<void> => {
+    const p = collect();
+    const bad = !p.host ? "Enter the SSH host." : !p.user ? "Enter the SSH user." : null;
+    if (bad) return show("err", bad);
+    btnTest.disabled = true;
+    show("busy", "Connecting to " + p.host + "…");
+    try {
+      let r: SshCheck = await api.testSshProfile(p, secretArg());
+      if (r.hostKeyStatus !== "trusted") {
+        const trusted = await trustHostFlow({ host: p.host, port: p.port ?? 22, fingerprint: r.fingerprint, keyType: r.keyType, changed: r.hostKeyStatus === "changed" });
+        if (!trusted) {
+          show("err", r.hostKeyStatus === "changed" ? "Host key not trusted — connection refused." : "Host key not trusted yet.");
+          return;
+        }
+        show("busy", "Host trusted — authenticating…");
+        r = await api.testSshProfile(p, secretArg());
+      }
+      if (r.hostKeyStatus === "trusted" && r.authenticated) show("ok", `Connected as ${p.user} · ${r.keyType} ${r.fingerprint}`);
+      else if (r.hostKeyStatus === "trusted") show("err", "Host key is trusted, but authentication failed. Check the user, key and passphrase.");
+      else show("err", "Host key still not trusted.");
+    } catch (e) {
+      show("err", errMsg(e));
+    } finally {
+      btnTest.disabled = false;
+    }
+  };
+  btnTest.onclick = () => void runTest();
+
+  const el = h(
+    "div",
+    { class: "ssh-form" },
+    // manager: Name first (it is the list's label); inline: the address first, the name is optional
+    o.autoName ? null : h("div", { class: "row2" }, field("Name", inName)),
+    h("div", { class: "row2" }, field("Host", inHost), field("Port", inPort, "port")),
+    o.autoName ? h("div", { class: "row2" }, field("User", inUser), field("Name (optional)", inName)) : field("User", inUser),
+    field("Authentication", h("div", { class: "seg", role: "radiogroup", "aria-label": "SSH authentication" }, btns)),
+    keyField,
+    secretField,
+    agentNote,
+    h("details", { class: "vault-adv" }, h("summary", null, icon("chevron", 12), "Advanced"), h("div", { class: "vault-adv-body" }, field("Keep-alive (seconds)", h("div", { class: "vault-stack" }, inKeep, h("span", { class: "vault-hint" }, "Sends a keep-alive this often so idle tunnels aren't dropped. 0 disables it."))))),
+    h("div", { class: "vault-test" }, btnTest, result),
+  );
+  sync();
+  return { el, collect, secretArg, problem, show, focus: () => (isNew && !o.autoName ? inName : inHost).focus() };
+}
 
 export function openSshProfilesDialog(opts: SshDialogOpts = {}): void {
   if (document.querySelector(".pm-dialog[aria-label='SSH configurations']")) return;
   const shell = createPmShell("SSH configurations", "server", "New configuration", "SSH configurations");
-  let draft: SshProfile = blank();
+  let draft: SshProfile = blankSshProfile();
   shell.onClosed = () => opts.onClose?.();
 
   const renderList = (): void => {
@@ -167,13 +323,12 @@ export function openSshProfilesDialog(opts: SshDialogOpts = {}): void {
   };
   const select = (id: string): void => {
     const p = id ? sshStore.get(id) : undefined;
-    draft = p ? { ...p } : blank();
+    draft = p ? { ...p } : blankSshProfile();
     renderEditor();
     renderList();
   };
   shell.onSelect = select;
   shell.onNew = () => select("");
-  const field = (label: string, input: HTMLElement, cls = ""): HTMLElement => h("label", { class: "field " + cls }, h("span", { class: "field-label" }, label), input);
 
   function renderEditor(): void {
     const ed = shell.editor;
@@ -181,119 +336,12 @@ export function openSshProfilesDialog(opts: SshDialogOpts = {}): void {
     clear(shell.footLeft);
     const d = draft;
     const isNew = !d.id;
-    let auth: "key" | "password" | "agent" = d.authMethod === "password" ? "password" : "key";
-    const inName = h("input", { class: "input", type: "text", placeholder: "Prod bastion", value: d.name, spellcheck: false, "aria-label": "Name" });
-    const inHost = h("input", { class: "input", type: "text", placeholder: "bastion.example.com", value: d.host, spellcheck: false, "aria-label": "Host" });
-    const inPort = h("input", { class: "input", type: "number", min: "1", max: "65535", value: String(d.port ?? 22), "aria-label": "Port" });
-    const inUser = h("input", { class: "input", type: "text", placeholder: "deploy", value: d.user, autocomplete: "off", spellcheck: false, "aria-label": "User" });
-    const inKey = h("input", { class: "input", type: "text", placeholder: "~/.ssh/id_ed25519", value: d.privateKeyPath ?? "", spellcheck: false, "aria-label": "Private key path" });
-    const inSecret = h("input", { class: "input", type: "password", autocomplete: "new-password", placeholder: isNew ? "" : "Leave blank to keep the saved secret", "aria-label": "Passphrase or password" });
-    const inKeep = h("input", { class: "input", type: "number", min: "0", max: "3600", value: String(d.keepaliveSecs ?? 30), "aria-label": "Keep-alive seconds" });
-    const result = h("div", { class: "test-result", "aria-live": "polite" });
-    const show = (kind: "ok" | "err" | "busy", msg: string): void => {
-      result.className = "test-result " + kind;
-      clear(result);
-      result.append(icon(kind === "ok" ? "check" : kind === "busy" ? "refresh" : "alert", 15), h("span", null, msg));
-    };
-    inName.addEventListener("input", () => {
-      draft.name = inName.value;
-      renderList();
+    const form = sshProfileForm(d, {
+      onName: (n) => {
+        draft.name = n;
+        renderList();
+      },
     });
-    const btns = AUTHS.map(([v, l]) => {
-      const b = h("button", { class: "seg-btn", type: "button", role: "radio", disabled: v === "agent", title: v === "agent" ? "SSH agent authentication isn't supported yet" : undefined }, l);
-      b.dataset.v = v;
-      b.addEventListener("click", () => {
-        auth = v;
-        sync();
-      });
-      return b;
-    });
-    const keyField = field(
-      "Private key",
-      h(
-        "div",
-        { class: "vault-stack" },
-        h(
-          "div",
-          { class: "row2 tight" },
-          inKey,
-          h(
-            "button",
-            {
-              class: "btn",
-              type: "button",
-              onclick: async () => {
-                try {
-                  const p = await open({ multiple: false, directory: false, title: "Choose SSH private key", defaultPath: "~/.ssh", purpose: "material" });
-                  if (typeof p === "string") inKey.value = p;
-                } catch (e) {
-                  show("err", errMsg(e));
-                }
-              },
-            },
-            icon("folder", 14),
-            "Browse…",
-          ),
-        ),
-        h("span", { class: "vault-hint" }, "Type a path if the file dialog can't show hidden folders (⌘⇧. in the macOS dialog reveals ~/.ssh)."),
-      ),
-    );
-    const secretLabel = h("span", { class: "field-label" }, "Key passphrase");
-    const secretField = h("label", { class: "field" }, secretLabel, inSecret);
-    const agentNote = h("div", { class: "vault-note" }, "SSH agent authentication is not supported yet — use a key or a password.");
-    const sync = (): void => {
-      btns.forEach((b) => {
-        const on = b.dataset.v === auth;
-        b.classList.toggle("on", on);
-        b.setAttribute("aria-checked", String(on));
-      });
-      keyField.style.display = auth === "key" ? "" : "none";
-      secretField.style.display = auth === "agent" ? "none" : "";
-      agentNote.style.display = auth === "agent" ? "" : "none";
-      secretLabel.textContent = auth === "key" ? "Key passphrase (optional)" : "Password";
-    };
-    const collect = (): SshProfile => ({
-      id: d.id,
-      name: inName.value.trim(),
-      host: inHost.value.trim(),
-      port: Number(inPort.value) || 22,
-      user: inUser.value.trim(),
-      authMethod: auth,
-      privateKeyPath: auth === "key" ? inKey.value.trim() || "~/.ssh/id_ed25519" : null,
-      keepaliveSecs: inKeep.value.trim() === "" ? null : Number(inKeep.value),
-    });
-    const secretArg = (): string | null => (auth === "agent" ? null : inSecret.value === "" ? null : inSecret.value);
-    const problem = (p: SshProfile): string | null => (!p.name ? "Give the configuration a name." : !p.host ? "Enter the SSH host." : !p.user ? "Enter the SSH user." : null);
-
-    const btnTest = h("button", { class: "btn", type: "button" }, icon("plug", 14), "Test SSH");
-    const runTest = async (): Promise<void> => {
-      const p = collect();
-      const bad = problem(p) && !p.host ? "Enter the SSH host." : !p.user ? "Enter the SSH user." : null;
-      if (bad) return show("err", bad);
-      btnTest.disabled = true;
-      show("busy", "Connecting to " + p.host + "…");
-      try {
-        let r: SshCheck = await api.testSshProfile(p, secretArg());
-        if (r.hostKeyStatus !== "trusted") {
-          const trusted = await trustHostFlow({ host: p.host, port: p.port ?? 22, fingerprint: r.fingerprint, keyType: r.keyType, changed: r.hostKeyStatus === "changed" });
-          if (!trusted) {
-            show("err", r.hostKeyStatus === "changed" ? "Host key not trusted — connection refused." : "Host key not trusted yet.");
-            return;
-          }
-          show("busy", "Host trusted — authenticating…");
-          r = await api.testSshProfile(p, secretArg());
-        }
-        if (r.hostKeyStatus === "trusted" && r.authenticated) show("ok", `Connected as ${p.user} · ${r.keyType} ${r.fingerprint}`);
-        else if (r.hostKeyStatus === "trusted") show("err", "Host key is trusted, but authentication failed. Check the user, key and passphrase.");
-        else show("err", "Host key still not trusted.");
-      } catch (e) {
-        show("err", errMsg(e));
-      } finally {
-        btnTest.disabled = false;
-      }
-    };
-    btnTest.onclick = () => void runTest();
-
     if (!isNew) {
       const del = h("button", { class: "btn ghost danger-text", type: "button" }, icon("trash", 14), "Delete");
       del.onclick = async () => {
@@ -302,43 +350,31 @@ export function openSshProfilesDialog(opts: SshDialogOpts = {}): void {
           await sshStore.remove(d.id);
           select(sshStore.profiles[0]?.id ?? "");
         } catch (e) {
-          show("err", errMsg(e));
+          form.show("err", errMsg(e));
         }
       };
       shell.footLeft.append(del);
     }
     shell.btnSave.textContent = isNew ? "Create" : "Save";
     shell.btnSave.onclick = async () => {
-      const p = collect();
-      const bad = problem(p);
-      if (bad) return show("err", bad);
+      const p = form.collect();
+      const bad = form.problem(p);
+      if (bad) return form.show("err", bad);
       shell.btnSave.disabled = true;
       try {
-        const saved = await sshStore.save(p, secretArg());
+        const saved = await sshStore.save(p, form.secretArg());
         toast(`Saved “${saved.name}”`, "ok");
         opts.onSaved?.(saved);
         // a successful Save closes the dialog like every other one (Close / Esc keep the list for browsing)
         shell.close();
       } catch (e) {
-        show("err", errMsg(e));
+        form.show("err", errMsg(e));
       } finally {
         shell.btnSave.disabled = false;
       }
     };
-
-    ed.append(
-      h("div", { class: "row2" }, field("Name", inName)),
-      h("div", { class: "row2" }, field("Host", inHost), field("Port", inPort, "port")),
-      field("User", inUser),
-      field("Authentication", h("div", { class: "seg", role: "radiogroup", "aria-label": "SSH authentication" }, btns)),
-      keyField,
-      secretField,
-      agentNote,
-      h("details", { class: "vault-adv" }, h("summary", null, icon("chevron", 12), "Advanced"), h("div", { class: "vault-adv-body" }, field("Keep-alive (seconds)", h("div", { class: "vault-stack" }, inKeep, h("span", { class: "vault-hint" }, "Sends a keep-alive this often so idle tunnels aren't dropped. 0 disables it.", ))))),
-      h("div", { class: "vault-test" }, btnTest, result),
-    );
-    sync();
-    window.setTimeout(() => (isNew ? inName : inHost).focus(), 30);
+    ed.append(form.el);
+    window.setTimeout(() => form.focus(), 30);
   }
 
   void (async () => {

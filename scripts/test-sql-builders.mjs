@@ -1081,5 +1081,18 @@ test("splitter: blank-line rules never merge or cut a statement in ways that run
   assert.equal(SP.statementAt("SELECT 1;  ", 11).text, "SELECT 1");
 });
 
+
+test("statementColumns: columns of quoted / bare / three-part table names, case-insensitive, not inside strings", () => {
+  const sch = { "public.refund": ["id", "service"], refund: ["id", "service"], "dbo.Orders": ["OrderId"], "public.My Tbl": ["x"], "app.t`q": ["y"] };
+  assert.deepEqual(U.statementColumns('SELECT * FROM "public"."refund" where ser', "postgres", sch), ["id", "service"]);
+  assert.deepEqual(U.statementColumns('select * from refund r join public."My Tbl" t on', "postgres", sch), ["id", "service", "x"]);
+  assert.deepEqual(U.statementColumns("SELECT * FROM [dbo].[Orders] WHERE", "mssql", sch), ["OrderId"]);
+  assert.deepEqual(U.statementColumns("select * from `app`.`t``q` where", "mysql", sch), ["y"]);
+  assert.deepEqual(U.statementColumns("select 'from refund' x", "postgres", sch), []);
+  assert.deepEqual(U.statementColumns("select * from mydb.public.refund", "postgres", sch), ["id", "service"]);
+  assert.deepEqual(U.statementColumns("SELECT * FROM PUBLIC.REFUND", "postgres", sch), ["id", "service"]);
+  assert.deepEqual(U.statementColumns("update refund set ", "postgres", sch), ["id", "service"]);
+});
+
 console.log(`${passed} passed, ${failed} failed`);
 if (failed) process.exit(1);

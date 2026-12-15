@@ -49,7 +49,7 @@ export function buildPerfSettings(host: PerfSettingsHost): Item[] {
     host.row("Warn before statements that scan many rows", "Plain EXPLAIN, never ANALYZE — only when cached stats show a large table", host.toggle("Warn before statements that scan many rows", () => P().warn, (v) => set("warn", v)), "pre-run guard warning explain scan"),
   ];
   const above = host.row("Warn above", "Rows the plan reads, planner estimate", host.seg<number>("Warn above", WARN_ROWS.map((n) => [n, rowsLabel(n)] as [number, string]), () => P().warnRows, (v) => set("warnRows", v as PerfSettings["warnRows"])), "threshold rows");
-  const sel = host.row("Also check SELECT", "Off: only UPDATE and DELETE are checked", host.toggle("Also check SELECT", () => P().checkSelect, (v) => set("checkSelect", v)), "select");
+  const sel = host.row("Also check SELECT", "Off: only UPDATE and DELETE are checked; a SELECT shows its first 500 rows", host.toggle("Also check SELECT", () => P().selectGuard, (v) => set("selectGuard", v)), "select");
   dim(above.el);
   dim(sel.el);
   items.push(above, sel, head("While running"));

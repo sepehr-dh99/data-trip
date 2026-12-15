@@ -187,5 +187,36 @@ test("planReveal: keys to open and the table row to select", () => {
   assert.deepEqual(RV.planReveal(t("orders", "missing"), schemas, false), { ok: false, reason: "not-in-tree" });
 });
 
+
+// ------------------------------------------------------------------ separator rows (owner report: lines stuck to rows)
+
+test("rowTops / rowAtOffset: separator rows are SEP_GAP taller, every offset maps back to its row", () => {
+  const sep = (i) => i === 2 || i === 5;
+  const tops = M.rowTops(7, 22, M.SEP_GAP, sep);
+  assert.equal(M.SEP_GAP, 8);
+  assert.deepEqual(tops, [0, 22, 44, 74, 96, 118, 148, 170]);
+  assert.equal(M.rowAtOffset(tops, -5), 0);
+  assert.equal(M.rowAtOffset(tops, 0), 0);
+  assert.equal(M.rowAtOffset(tops, 21.9), 0);
+  assert.equal(M.rowAtOffset(tops, 44), 2);
+  assert.equal(M.rowAtOffset(tops, 73), 2);
+  assert.equal(M.rowAtOffset(tops, 74), 3);
+  assert.equal(M.rowAtOffset(tops, 169), 6);
+  assert.equal(M.rowAtOffset(tops, 10_000), 6);
+  assert.equal(M.rowAtOffset([0], 50), 0);
+  for (let i = 0; i < 7; i++) assert.equal(M.rowAtOffset(tops, tops[i]), i);
+});
+
+test("pinnedHeader: takes the first visible row from the variable offsets when given", () => {
+  // 0 data source › 1 database › 2..40 tables
+  const parents = new Int32Array(41).fill(1);
+  parents[0] = -1;
+  parents[1] = 0;
+  const fixed = M.pinnedHeader(parents, 41, 10 * 22, 22, () => false);
+  const shifted = M.pinnedHeader(parents, 41, 10 * 22, 22, () => false, () => 0);
+  assert.notDeepEqual(fixed, []);
+  assert.deepEqual(shifted, []);
+});
+
 console.log(`${passed} passed, ${failed} failed`);
 if (failed) process.exit(1);

@@ -17,8 +17,12 @@ export interface PerfSettings {
   warn: boolean;
   /** Warn above this many rows read (planner estimate). */
   warnRows: WarnRows;
-  /** Check SELECT too (off: only UPDATE and DELETE). */
-  checkSelect: boolean;
+  /**
+   * Check SELECT too (off, the default: only UPDATE and DELETE). A console SELECT already fetches only the first 500
+   * rows, so it isn't warned about unless the user turns this on. Stored as `selectGuard`: the earlier `checkSelect`
+   * key (on by default in 0.7.0) is dropped, so every install starts with it off.
+   */
+  selectGuard: boolean;
   /** "Still running" card after this many seconds. */
   stillAfter: StillAfter;
   /** Poll what a long run waits on (every 2 s, on a second session). */
@@ -35,7 +39,7 @@ export interface PerfSettings {
 
 /** The owner's approved defaults (board AC caption). */
 export function defaultPerfSettings(): PerfSettings {
-  return { warn: true, warnRows: 1_000_000, checkSelect: true, stillAfter: 5, showWait: true, notify: true, slowMs: 2000, regression: 3, prodStrict: true };
+  return { warn: true, warnRows: 1_000_000, selectGuard: false, stillAfter: 5, showWait: true, notify: true, slowMs: 2000, regression: 3, prodStrict: true };
 }
 
 type Obj = Record<string, unknown>;
@@ -52,7 +56,7 @@ export function mergePerfSettings(raw: unknown): PerfSettings {
   return {
     warn: bool(raw.warn, d.warn),
     warnRows: oneOf(raw.warnRows, WARN_ROWS, d.warnRows),
-    checkSelect: bool(raw.checkSelect, d.checkSelect),
+    selectGuard: bool(raw.selectGuard, d.selectGuard),
     stillAfter: oneOf(raw.stillAfter, STILL_AFTER, d.stillAfter),
     showWait: bool(raw.showWait, d.showWait),
     notify: bool(raw.notify, d.notify),

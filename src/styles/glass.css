@@ -5398,6 +5398,19 @@ button.kf-name {
   flex-direction: column;
   gap: 14px;
 }
+/* SSH configuration typed inside the data source dialog (sshProfileForm), and the manager's editor */
+.ssh-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.ssh-new {
+  padding: 14px 0 2px 14px;
+  border-left: 2px solid var(--hair);
+}
+.ssh-new .vault-adv {
+  margin: 0;
+}
 .vault-summary {
   display: flex;
   align-items: center;

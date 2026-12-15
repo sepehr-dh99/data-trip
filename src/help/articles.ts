@@ -912,7 +912,7 @@ Rows are written with bound parameters in multi-row INSERTs, kept under each ser
     id: "schema-compare",
     topic: "results",
     title: "Schema compare & migration script",
-    lead: "Right-click a schema (MySQL / SQLite: a database) › Compare schema with…, or ⌘K › Compare schemas…: two schemas of the same engine side by side, and the script that makes one like the other.",
+    lead: "Tools › Schema compare…, right-click a data source › Compare schemas… or a schema (MySQL / SQLite: a database) › Compare schema with…, or ⌘K › Compare schemas…: two schemas of the same engine side by side, and the script that makes one like the other.",
     body: `**Source** is how it should be, **target** is what the script would change: two data sources of the same engine (PostgreSQL, MySQL / MariaDB, SQL Server, SQLite), or two schemas in one. Only catalog queries run — no data is read, nothing changes.
 
 - **Compare** picks what is compared (tables, columns, indexes, constraints, views, functions & procedures, sequences, triggers); **Ignore** whitespace and comments in bodies, collation, column order, or constraint / index names (then they are matched by definition). Owners and grants are never compared. A part that can't be read (a timeout, a permission) shows **Retry** or **Compare without it**.

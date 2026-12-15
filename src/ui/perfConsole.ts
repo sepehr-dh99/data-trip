@@ -153,7 +153,7 @@ export async function preRunGuard(ctx: GuardContext, list: GuardStatement[]): Pr
     const item = list[i];
     let sql = item.sql;
     let limited = false;
-    if (item.skip || !guardKind(sql, ctx.driver, st.checkSelect) || never.has(key(ctx.connId, sql))) continue;
+    if (item.skip || !guardKind(sql, ctx.driver, st.selectGuard) || never.has(key(ctx.connId, sql))) continue;
     for (;;) {
       const refs = referencedTables(sql, ctx.driver);
       const stats = await statsFor(ctx.connId, ctx.database);

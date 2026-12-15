@@ -34,7 +34,7 @@ import { promptDialog } from "./prompt";
 import { isProduction } from "./perfSettings";
 import { INSPECTIONS, readInsight, starThreshold } from "./insightSettings";
 import type { InsightSettings, InspectionId, Severity } from "./insightSettings";
-import { parseStatement } from "./sqlScope";
+import { cursorContext, parseStatement } from "./sqlScope";
 import type { Parsed } from "./sqlScope";
 import * as core from "./insightCore";
 
@@ -603,13 +603,17 @@ class Insight implements InsightHandle {
   private complete(ctx: CompletionContext): CompletionResult | null {
     const src = this.source();
     const cat = this.catalog();
-    if (!src || !cat || !cat.tables.length) return null;
+    if (!src) return null;
+    // schema not loaded into the catalog yet: the editor's plain column names (from the console's completion schema)
+    if (!cat || !cat.tables.length) return this.ctx.editor.plainColumnCompletion(ctx);
     const st = this.ctx.editor.statementRangeAt(ctx.pos);
-    if (!st) return null;
+    if (!st) return this.ctx.editor.plainColumnCompletion(ctx);
     const text = ctx.state.sliceDoc(st.from, Math.max(st.to, ctx.pos));
     const s = readInsight(getSettings().insight);
-    const res = core.completeAt(cat, this.parse(text, src.driver), ctx.pos - st.from, { fkJoins: s.fkJoins, details: s.details, qualify: s.qualify, alias: s.alias });
-    if (!res) return null;
+    const parsed = this.parse(text, src.driver);
+    const res = core.completeAt(cat, parsed, ctx.pos - st.from, { fkJoins: s.fkJoins, details: s.details, qualify: s.qualify, alias: s.alias });
+    // a column position whose tables the catalog can't resolve (created since the schema loaded, another database…)
+    if (!res) return cursorContext(parsed, ctx.pos - st.from).kind === "column" ? this.ctx.editor.plainColumnCompletion(ctx) : null;
     const from = res.from + st.from;
     // typed without asking: only after JOIN / FROM / "." when nothing is typed yet, else once a word starts
     if (!ctx.explicit && from === ctx.pos) {

@@ -75,5 +75,32 @@ test("capsule: names are cut in the middle (data source, database), the rest at 
   assert.ok(/tab-src/.test(read("src/ui/tabRail.ts")));
 });
 
+
+// 3. Settings: "Reset section" and ✕ shown at the top left under the content, title stuck to the top — the data source
+//    Duplicate / Export / Import stylesheet (same st- prefix) redefined .st-head / .st-sub / .st-col / .st-empty for the
+//    whole app once it loaded. Every rule in it is scoped to its own dialogs now.
+test("sources.css (data source transfer dialogs) only styles its own dialogs", () => {
+  const css = read("src/styles/sources.css").replace(/\/\*[\s\S]*?\*\//g, "");
+  for (const m of css.matchAll(/([^{}]+)\{[^{}]*\}/g)) {
+    // top-level commas only (the scope's own :is(…) list has commas too)
+    for (const sel of m[1].replace(/:is\([^)]*\)/g, (x) => x.replace(/,/g, "\u0001")).split(",").map((x) => x.trim().replace(/\u0001/g, ","))) {
+      assert.ok(/^:is\(\.st-dup, \.st-export, \.st-import\) /.test(sel) || /^\.dialog\.st-(dup|export|import)$/.test(sel), "unscoped selector: " + sel);
+    }
+  }
+  const settings = read("src/styles/settings.css");
+  assert.ok(/\.st-head \{[^}]*align-items: center/.test(settings));
+});
+
+// 4. Completion: column names of the statement's tables also without code insight (and as its fallback), and the
+//    keywords stay in their own section below them.
+test("SQL editor: plain column completion and sectioned keywords", () => {
+  const ed = read("src/ui/editor.ts");
+  assert.ok(/keywordCompletion: sectionedKeyword,/.test(ed));
+  assert.ok(/this\.schemaOwned \? \[\] : EditorState\.languageData\.of\(\(\) => \[\{ autocomplete: \(cx: CompletionContext\) => this\.plainColumnCompletion\(cx\) \}\]\)/.test(ed));
+  const ins = read("src/ui/codeInsight.ts");
+  assert.ok(/plainColumnCompletion\(ctx\)/.test(ins));
+  assert.ok(!/\.catch\(\(\) => undefined\);\s*\}\s*\/\*\* Makes sure the database's introspection/.test(read("src/ui/console.ts")), "insight start-up errors are logged");
+});
+
 console.log(`${passed} passed, ${failed} failed`);
 if (failed) process.exit(1);

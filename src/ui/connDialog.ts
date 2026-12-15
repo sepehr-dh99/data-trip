@@ -4,8 +4,9 @@ import { api } from "../api";
 import { DEFAULT_PORTS, DRIVER_LABELS } from "../types";
 import type { AuthMethod, ConnectionConfig, Driver, KafkaConfig, RedisMode, RedisOptions, RedisReadFrom, VaultCheck, VaultConfig, VaultTokenSource } from "../types";
 import { handleActionError } from "./recovery";
-import { openSshProfilesDialog, sshLabel, sshStore } from "./sshDialog";
-import { statusText, statusTone, vaults } from "./vault";
+import { blankSshProfile, openSshProfilesDialog, sshLabel, sshProfileForm, sshStore } from "./sshDialog";
+import type { SshForm } from "./sshDialog";
+import { OIDC_REDIRECT_URI, isOidcCancel, statusText, statusTone, vaults } from "./vault";
 import { openTokenPopover, startOidcSignIn } from "./vaultChips";
 import { openVaultProfilesDialog } from "./vaultDialog";
 import { errorHelpButton, helpHint } from "./help";
@@ -174,8 +175,8 @@ export function openConnectionDialog(existing: ConnectionConfig | null, onSaved:
     return b;
   });
   const authSeg = h("div", { class: "seg", role: "radiogroup", "aria-label": "Authentication method" }, authBtns);
-  const tokenLabels: Record<VaultTokenSource, string> = { file: "Token file", env: "VAULT_TOKEN env", keychain: isDesktop() ? "Keychain" : "Saved (encrypted)", oidc: "OIDC" };
-  const tokenBtns = (["file", "env", "keychain"] as VaultTokenSource[]).filter((t) => isDesktop() || t === "keychain" || t === tokenSource).map((t) => {
+  const tokenLabels: Record<VaultTokenSource, string> = { file: "Token file", env: "VAULT_TOKEN env", keychain: isDesktop() ? "Keychain" : "Saved (encrypted)", oidc: "OIDC sign-in" };
+  const tokenBtns = (["oidc", "keychain", "file", "env"] as VaultTokenSource[]).filter((t) => isDesktop() || t === "keychain" || t === "oidc" || t === tokenSource).map((t) => {
     const b = h("button", { type: "button", class: "seg-btn", role: "radio", onclick: () => setTokenSource(t) }, tokenLabels[t]);
     b.dataset.t = t;
     return b;
@@ -184,9 +185,21 @@ export function openConnectionDialog(existing: ConnectionConfig | null, onSaved:
   const tokenFilePane = h("div", { class: "row2 tight" }, inVTokenFile, browse(inVTokenFile, "Choose Vault token file"));
   const tokenEnvPane = h("div", { class: "vault-note" }, "Reads VAULT_TOKEN from the environment DataTrip was started in.");
   const tokenKeyPane = h("div", { class: "vault-pane" }, inVToken);
+  // OIDC sign-in (board: set up from the data source dialog): a Vault profile is made from these fields on Sign in /
+  // Test / Save — OIDC sessions live on profiles (the token is renewed there and shared by its data sources).
+  const inVMount = h("input", { class: "input mono", type: "text", placeholder: "oidc", value: "oidc", spellcheck: false, "aria-label": "OIDC mount path" });
+  const inVRole = h("input", { class: "input mono", type: "text", placeholder: "default role", value: "", spellcheck: false, "aria-label": "OIDC role" });
+  const btnOidc = h("button", { type: "button", class: "btn primary" }, icon("key", 14), "Sign in");
+  const tokenOidcPane = h(
+    "div",
+    { class: "vault-stack" },
+    h("div", { class: "row2" }, field("Mount path", inVMount), field("Role (optional)", inVRole)),
+    hint(`Opens your company sign-in page in a DataTrip window — no token to copy. Redirect URI ${OIDC_REDIRECT_URI} must be in the role's allowed_redirect_uris. Saved as a Vault profile you can reuse for other data sources.`),
+    h("div", { class: "row2 tight" }, btnOidc),
+  );
   const btnVault = h("button", { type: "button", class: "btn" }, icon("key", 14), "Test Vault");
   const vAddrField = field("Vault address", h("div", { class: "vault-stack" }, inVAddr, hint("Leave empty to use VAULT_ADDR")));
-  const vTokenField = field("Token source", h("div", { class: "vault-stack" }, tokenSeg, tokenFilePane, tokenEnvPane, tokenKeyPane));
+  const vTokenField = field("Token source", h("div", { class: "vault-stack" }, tokenSeg, tokenOidcPane, tokenFilePane, tokenEnvPane, tokenKeyPane));
   const vCustomA = h("div", { class: "vault-sub" }, field("Namespace", inVNs));
   const vCustomB = h(
     "div",
@@ -221,15 +234,20 @@ export function openConnectionDialog(existing: ConnectionConfig | null, onSaved:
   );
 
   // ----- SSH tunnel -----
+  // A saved SSH configuration, or a new one typed right here (saved as a configuration on Test / Save).
   const chkSsh = h("input", { type: "checkbox", checked: !!cfg.sshProfileId });
   const selSsh = h("select", { class: "input", "aria-label": "SSH configuration" });
   const sshState = h("span", { class: "ssh-state" });
   const sshKafkaNote = h("div", { class: "vault-note" }, "SSH tunnels aren't supported for Kafka — brokers advertise their own addresses.");
+  const sshNewBox = h("div", { class: "ssh-new" });
+  const btnSshEdit = h("button", { class: "btn ghost sm", type: "button", title: "Edit this SSH configuration" }, icon("pencil", 13), "Edit");
+  const sshPickRow = h("div", { class: "row2 tight" }, selSsh, btnSshEdit);
   const sshFields = h(
     "div",
     { class: "vault-sub" },
     h("label", { class: "check" }, chkSsh, h("span", null, "Connect through an SSH tunnel (bastion)")),
-    field("SSH configuration", h("div", { class: "vault-stack" }, selSsh, hint("The database host and port are resolved from the SSH server, so use the address as the bastion sees it."))),
+    field("SSH configuration", h("div", { class: "vault-stack" }, sshPickRow, hint("The database host and port are resolved from the SSH server, so use the address as the bastion sees it."))),
+    sshNewBox,
   );
   // Redis Sentinel: every node it contacts goes through its own forward.
   const sshSentNote = h("span", { class: "ssh-sent-note" }, "tunnels the sentinels and the master they report");
@@ -240,14 +258,24 @@ export function openConnectionDialog(existing: ConnectionConfig | null, onSaved:
     h("div", { class: "vault-adv-body" }, sshFields, sshKafkaNote),
   );
   let sshId: string | null = cfg.sshProfileId ?? null;
+  /** The inline "new SSH configuration" form (null = a saved configuration is picked). */
+  let sshForm: SshForm | null = null;
+  const NEW_SSH = "__new";
   const fillSsh = (): void => {
     clear(selSsh);
-    selSsh.appendChild(h("option", { value: "" }, sshStore.profiles.length ? "Choose a configuration…" : "No configurations yet"));
+    if (sshStore.profiles.length) selSsh.appendChild(h("option", { value: "" }, "Choose a configuration…"));
     for (const p of sshStore.profiles) selSsh.appendChild(h("option", { value: p.id }, `${p.name} — ${sshLabel(p)}`));
-    selSsh.appendChild(h("option", { value: "__new" }, "New SSH configuration…"));
-    selSsh.appendChild(h("option", { value: "__manage" }, "Manage…"));
-    selSsh.value = sshId && sshStore.get(sshId) ? sshId : "";
+    selSsh.appendChild(h("option", { value: NEW_SSH }, "New SSH configuration (fill in below)"));
+    selSsh.appendChild(h("option", { value: "__manage" }, "Manage configurations…"));
+    // no saved configuration to pick: the tunnel is set up right here
+    if (!sshId && !sshStore.profiles.length && !sshForm) setSshNew(true);
+    selSsh.value = sshForm ? NEW_SSH : sshId && sshStore.get(sshId) ? sshId : "";
     syncSsh();
+  };
+  const setSshNew = (on: boolean): void => {
+    clear(sshNewBox);
+    sshForm = on ? sshProfileForm(blankSshProfile(), { autoName: true }) : null;
+    if (sshForm) sshNewBox.append(sshForm.el);
   };
   const syncSsh = (): void => {
     const kafka = driver === "kafka";
@@ -255,36 +283,56 @@ export function openConnectionDialog(existing: ConnectionConfig | null, onSaved:
     sshFields.style.display = kafka ? "none" : "";
     sshKafkaNote.style.display = kafka ? "" : "none";
     selSsh.disabled = !chkSsh.checked;
+    sshNewBox.style.display = chkSsh.checked && sshForm ? "" : "none";
+    btnSshEdit.style.display = chkSsh.checked && !sshForm && sshId && sshStore.get(sshId) ? "" : "none";
     const p = sshId ? sshStore.get(sshId) : undefined;
-    sshState.textContent = kafka ? "not supported" : chkSsh.checked ? "On" + (p ? " · " + p.name : "") : "Off";
+    sshState.textContent = kafka ? "not supported" : chkSsh.checked ? "On" + (sshForm ? " · new" : p ? " · " + p.name : "") : "Off";
     sshState.classList.toggle("on", chkSsh.checked && !kafka);
   };
+  const manageSsh = (select?: string): void =>
+    openSshProfilesDialog({
+      select,
+      onSaved: (p) => {
+        sshId = p.id;
+        chkSsh.checked = true;
+        setSshNew(false);
+        fillSsh();
+      },
+      onClose: () => void sshStore.load().then(fillSsh),
+    });
+  btnSshEdit.onclick = () => manageSsh(sshId ?? undefined);
   selSsh.addEventListener("change", () => {
     const v = selSsh.value;
-    if (v === "__new" || v === "__manage") {
-      selSsh.value = sshId && sshStore.get(sshId) ? sshId : "";
-      openSshProfilesDialog({
-        create: v === "__new",
-        select: sshId ?? undefined,
-        onSaved: (p) => {
-          sshId = p.id;
-          chkSsh.checked = true;
-          fillSsh();
-        },
-        onClose: () => void sshStore.load().then(fillSsh),
-      });
+    if (v === "__manage") {
+      selSsh.value = sshForm ? NEW_SSH : sshId && sshStore.get(sshId) ? sshId : "";
+      manageSsh(sshId ?? undefined);
       return;
     }
+    if (v === NEW_SSH) {
+      if (!sshForm) setSshNew(true);
+      syncSsh();
+      sshForm?.focus();
+      return;
+    }
+    setSshNew(false);
     sshId = v || null;
     syncSsh();
   });
   chkSsh.addEventListener("change", () => {
-    if (chkSsh.checked && !sshId && sshStore.profiles.length === 1) {
+    if (chkSsh.checked && !sshId && !sshForm && sshStore.profiles.length === 1) {
       sshId = sshStore.profiles[0].id;
       selSsh.value = sshId;
     }
     syncSsh();
   });
+  /** Before Test / Save: a new SSH configuration typed here is saved first and becomes the one picked. */
+  const ensureSsh = async (): Promise<void> => {
+    if (!sshForm || !chkSsh.checked || driver === "sqlite" || driver === "kafka") return;
+    const saved = await sshStore.save(sshForm.collect(), sshForm.secretArg());
+    sshId = saved.id;
+    setSshNew(false);
+    fillSsh();
+  };
   void sshStore.load().then(fillSsh);
 
   // ----- SSL files (PostgreSQL / MySQL) -----
@@ -816,6 +864,7 @@ export function openConnectionDialog(existing: ConnectionConfig | null, onSaved:
     tokenFilePane.style.display = tokenSource === "file" ? "" : "none";
     tokenEnvPane.style.display = tokenSource === "env" ? "" : "none";
     tokenKeyPane.style.display = tokenSource === "keychain" ? "" : "none";
+    tokenOidcPane.style.display = tokenSource === "oidc" ? "" : "none";
     regSec.sync({ kafka, sasl: kafkaSasl(), caPath: kafkaTls() ? inKCa.value.trim() : "" });
     inUser.placeholder = vault ? "Fallback if the secret has no username" : driver === "redis" ? "default (optional)" : "";
     userLabel.textContent = driver === "redis" ? "ACL user" : "User";
@@ -895,7 +944,65 @@ export function openConnectionDialog(existing: ConnectionConfig | null, onSaved:
   const isVault = (): boolean => authMethod === "vault" && driver !== "sqlite" && !(driver === "kafka" && !kafkaSasl());
   /** Token typed for the keychain source (null = none typed). */
   const typedToken = (): string | null => (isVault() && !vaultProfileId && tokenSource === "keychain" && inVToken.value.trim() !== "" ? inVToken.value.trim() : null);
-  const vaultProblem = (): string | null => (isVault() && inVPath.value.trim() === "" ? "Enter the Vault secret path." : null);
+  const customOidc = (): boolean => isVault() && !vaultProfileId && tokenSource === "oidc";
+  const vaultProblem = (): string | null =>
+    !isVault() ? null : inVPath.value.trim() === "" ? "Enter the Vault secret path." : customOidc() && inVAddr.value.trim() === "" ? "Enter the Vault address for OIDC sign-in." : null;
+  /**
+   * OIDC typed in the custom fields: saves them as a Vault profile (OIDC token source) and picks it for this data
+   * source. Returns the profile id (null = not an OIDC setup).
+   */
+  const ensureOidcProfile = async (): Promise<string | null> => {
+    if (!customOidc()) return vaultProfileId;
+    const addr = inVAddr.value.trim();
+    if (!addr) throw new Error("Enter the Vault address for OIDC sign-in.");
+    const base = (inName.value.trim() || addr.replace(/^https?:\/\//, "").replace(/[:/].*$/, "")) + " · OIDC";
+    const taken = new Set(vaults.profiles.map((p) => p.name));
+    let name = base;
+    for (let i = 2; taken.has(name); i++) name = `${base} ${i}`;
+    const saved = await vaults.save(
+      {
+        id: "",
+        name,
+        address: addr,
+        namespace: inVNs.value.trim() || null,
+        tokenSource: "oidc",
+        tokenFile: null,
+        caCertPath: inVCa.value.trim() || null,
+        skipTlsVerify: chkVSkip.checked,
+        color: color ?? CONN_COLORS[3],
+        oidcMount: inVMount.value.trim().replace(/^\/+|\/+$/g, "") || "oidc",
+        oidcRole: inVRole.value.trim() || null,
+      },
+      null,
+    );
+    vaultProfileId = saved.id;
+    profileDefaulted = true;
+    fillVProfiles();
+    syncAuth();
+    return saved.id;
+  };
+  btnOidc.onclick = async () => {
+    const addr = inVAddr.value.trim();
+    if (!addr) return showErr(vaultResult, "Enter the Vault address for OIDC sign-in.");
+    btnOidc.disabled = true;
+    vaultResult.className = "test-result vault-result busy";
+    vaultResult.textContent = "Waiting for sign-in in the DataTrip sign-in window…";
+    try {
+      const id = await ensureOidcProfile();
+      if (!id) return;
+      await vaults.oidcLogin(id);
+      vaultResult.className = "test-result vault-result ok";
+      clear(vaultResult);
+      vaultResult.append(icon("check", 15), h("span", null, `Signed in — saved as the Vault profile “${vaults.get(id)?.name ?? "OIDC"}”`));
+    } catch (e) {
+      if (isOidcCancel(e)) {
+        vaultResult.className = "test-result vault-result";
+        vaultResult.textContent = "";
+      } else showErr(vaultResult, errMsg(e));
+    } finally {
+      btnOidc.disabled = false;
+    }
+  };
   const kafkaProblem = (): string | null => {
     if (driver !== "kafka") return null;
     if (inHost.value.replace(/[\s,]/g, "") === "") return "Enter at least one bootstrap server, e.g. broker1:9092.";
@@ -903,7 +1010,14 @@ export function openConnectionDialog(existing: ConnectionConfig | null, onSaved:
     return null;
   };
   const sslProblem = (): string | null => (sslShown() && inSslCert.value.trim() !== "" && inSslKey.value.trim() === "" ? "A client certificate needs its private key." : null);
-  const sshProblem = (): string | null => (driver !== "sqlite" && driver !== "kafka" && chkSsh.checked && !sshId ? "Choose an SSH configuration for the tunnel (or turn the tunnel off)." : null);
+  const sshProblem = (): string | null => {
+    if (driver === "sqlite" || driver === "kafka" || !chkSsh.checked) return null;
+    if (sshForm) {
+      const bad = sshForm.problem(sshForm.collect());
+      return bad ? "SSH tunnel: " + bad : null;
+    }
+    return sshId ? null : "Choose an SSH configuration for the tunnel (or turn the tunnel off).";
+  };
   const formProblem = (): string | null =>
     driver === "redis" && redisIndex() === null ? "Database index must be a whole number from 0 to 15." : sentinelProblem() ?? kafkaProblem() ?? (driver === "kafka" ? regSec.problem() : null) ?? vaultProblem() ?? sslProblem() ?? sshProblem();
   const showErr = (el: HTMLElement, msg: string): void => {
@@ -952,6 +1066,8 @@ export function openConnectionDialog(existing: ConnectionConfig | null, onSaved:
     result.className = "test-result busy";
     result.textContent = "Connecting…";
     try {
+      await ensureSsh();
+      await ensureOidcProfile();
       const info = await api.testConnection(collect(), passwordArg(), typedToken(), sentinelPasswordArg(false));
       if (isSentinel() && info.details?.length) {
         markSentinels(info.details, null);
@@ -989,6 +1105,7 @@ export function openConnectionDialog(existing: ConnectionConfig | null, onSaved:
     vaultResult.className = "test-result vault-result busy";
     vaultResult.textContent = "Contacting Vault…";
     try {
+      await ensureOidcProfile();
       const r = await api.testVault(collect(), typedToken());
       vaultResult.className = "test-result vault-result ok";
       clear(vaultResult);
@@ -1006,6 +1123,8 @@ export function openConnectionDialog(existing: ConnectionConfig | null, onSaved:
     if (problem) return showErr(result, problem);
     btnSave.disabled = true;
     try {
+      await ensureSsh();
+      await ensureOidcProfile();
       const saved = await api.saveConnection(collect(), passwordArg(), sentinelPasswordArg(true));
       const tok = typedToken();
       if (tok !== null) await api.setVaultToken(saved.id, tok);
