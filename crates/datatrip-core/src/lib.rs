@@ -33,6 +33,7 @@ pub mod schema_model;
 pub mod schema_snapshot;
 pub mod schema_sql;
 pub mod script_split;
+pub mod secret_read;
 pub mod session;
 pub mod source_crypto;
 pub mod source_ops;

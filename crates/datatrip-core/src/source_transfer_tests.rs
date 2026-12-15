@@ -41,6 +41,14 @@ fn export(
     options: SourceExportOptions,
     pass: Option<&str>,
 ) -> String {
+    export_built(sources, options, pass).text
+}
+
+fn export_built(
+    sources: &[(ConnectionConfig, Secrets)],
+    options: SourceExportOptions,
+    pass: Option<&str>,
+) -> ExportBuilt {
     let ssh = vec![SshProfile {
         id: "ssh-1".into(),
         name: "bastion-eu".into(),
@@ -653,4 +661,191 @@ fn passphrase_rules() {
     assert!(sc::check_passphrase(&"x".repeat(2000)).is_err());
     let s = format!("{:?}", pw("visible?"));
     assert!(!s.contains("visible"), "Debug never prints a secret");
+}
+
+// ---- 0.7.0 bug: "Include passwords" on, but nothing sealed (owner's file) ----
+
+#[test]
+fn passphrase_without_any_secret_writes_a_plain_file() {
+    let built = export_built(
+        &[
+            (cfg("A", "postgres", Some("h")), Secrets::default()),
+            (cfg("B", "mysql", Some("h2")), Secrets::default()),
+        ],
+        SourceExportOptions::default(),
+        Some("a long passphrase"),
+    );
+    assert_eq!(built.sealed, 0);
+    assert!(
+        !built.text.contains("encryption"),
+        "no header without a sealed secret"
+    );
+    let f = parse(&built.text).expect("a valid plain file");
+    assert!(f.encryption.is_none());
+    // with one secret the header is written and the count reported
+    let built = export_built(
+        &[
+            (cfg("A", "postgres", Some("h")), pw("s1")),
+            (cfg("B", "mysql", Some("h2")), Secrets::default()),
+        ],
+        SourceExportOptions::default(),
+        Some("a long passphrase"),
+    );
+    assert_eq!(built.sealed, 1);
+    assert!(built.text.contains("\"encryption\""));
+}
+
+/// Shaped like the owner's 0.7.0 export: an `encryption` header, 8 data sources (3 with password auth), no sealed value.
+fn owner_file() -> String {
+    let mut sources = Vec::new();
+    for (i, (driver, auth)) in [
+        ("postgres", "password"),
+        ("postgres", "password"),
+        ("mysql", "password"),
+        ("postgres", "vault"),
+        ("sqlite", "password"),
+        ("kafka", "password"),
+        ("redis", "password"),
+        ("mssql", "vault"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut v = if *driver == "sqlite" {
+            json!({ "name": format!("Source {i}"), "driver": "sqlite", "filePath": "/tmp/x.sqlite", "password": null })
+        } else {
+            json!({ "name": format!("Source {i}"), "driver": driver, "host": format!("h{i}.example"), "port": 5432, "username": "u", "authMethod": auth, "password": null })
+        };
+        if *auth == "vault" {
+            v["vault"] = json!({ "secretPath": "database/creds/ro" });
+        }
+        if i == 0 {
+            v["production"] =
+                json!({ "enabled": true, "confirmWrites": true, "typeNameForDrop": true });
+        }
+        sources.push(v);
+    }
+    json!({
+        "format": FORMAT, "version": 1, "exportedBy": "DataTrip 0.7.0", "exportedAt": "2026-12-14T09:00:00Z",
+        "encryption": { "kdf": "scrypt", "logN": 17, "r": 8, "p": 1, "salt": "ab".repeat(16), "cipher": "aes-256-gcm",
+                        "check": format!("dt1:{}:{}", "1".repeat(24), "2".repeat(48)) },
+        "dataSources": sources
+    })
+    .to_string()
+}
+
+#[test]
+fn owner_file_with_header_and_no_secrets_imports_without_passwords() {
+    let f = parse(&owner_file()).expect("the owner's file imports");
+    assert!(
+        f.encryption.is_none(),
+        "an empty header is ignored: no passphrase is asked"
+    );
+    assert_eq!(f.sources.len(), 8);
+    assert_eq!(f.sealed_count(), 0);
+    assert!(f.sources[0]
+        .config
+        .production
+        .as_ref()
+        .is_some_and(|p| p.enabled));
+    let secrets = decrypt(&f, "anything").expect("nothing to open");
+    assert!(secrets.iter().all(|s| s.count() == 0));
+    let p = plan(&f, &secrets, &[], &[], &[], &[], &[], FolderMode::Keep).expect("plan");
+    assert_eq!(p.writes.len(), 8);
+    // still strict: a malformed header, or a sealed value with a broken header, is refused
+    let mut v: Value = serde_json::from_str(&owner_file()).unwrap();
+    v["encryption"]["logN"] = json!(40);
+    assert!(parse(&v.to_string()).is_err());
+    let mut v: Value = serde_json::from_str(&owner_file()).unwrap();
+    v["encryption"]["extra"] = json!(1);
+    assert!(parse(&v.to_string()).is_err());
+}
+
+#[test]
+fn expected_secrets_by_kind() {
+    let pg = cfg("A", "postgres", Some("h"));
+    assert_eq!(expected_secrets(&pg), (true, false, false));
+    assert_eq!(
+        expected_secrets(&cfg("L", "sqlite", None)),
+        (false, false, false)
+    );
+    let mut v = cfg("V", "postgres", Some("h"));
+    v.auth_method = crate::model::AuthMethod::Vault;
+    assert_eq!(expected_secrets(&v), (false, false, false));
+    let k: ConnectionConfig = serde_json::from_value(json!({ "name": "K", "driver": "kafka", "host": "b:9092",
+        "kafka": { "securityProtocol": "sasl_ssl", "schemaRegistry": { "enabled": true, "url": "https://r", "auth": "basic" } } })).unwrap();
+    assert_eq!(expected_secrets(&k), (true, false, true));
+    let plain: ConnectionConfig = serde_json::from_value(json!({ "name": "K", "driver": "kafka", "host": "b:9092",
+        "kafka": { "securityProtocol": "plaintext", "schemaRegistry": { "enabled": true, "url": "https://r", "auth": "basic", "sameAsSasl": true } } })).unwrap();
+    assert_eq!(expected_secrets(&plain), (false, false, false));
+    let mut r = cfg("R", "redis", Some("h"));
+    r.redis = Some(crate::model::RedisOptions {
+        mode: RedisMode::Sentinel,
+        sentinel_auth: true,
+        ..Default::default()
+    });
+    assert_eq!(expected_secrets(&r), (true, true, false));
+}
+
+#[test]
+fn read_summary_tells_missing_from_unreadable() {
+    use crate::secret_read::{SecretRead, SecretReads};
+    let pg = cfg("A", "postgres", Some("h"));
+    let s = summarize_reads(
+        &pg,
+        SecretReads {
+            password: SecretRead::Found("pw".into()),
+            ..SecretReads::default()
+        },
+    );
+    assert_eq!(s.secrets.password.as_deref(), Some("pw"));
+    assert!(!s.no_saved_password && s.unreadable.is_empty());
+    let s = summarize_reads(&pg, SecretReads::default());
+    assert!(s.no_saved_password && s.unreadable.is_empty() && s.secrets.count() == 0);
+    let s = summarize_reads(
+        &pg,
+        SecretReads {
+            password: SecretRead::Unreadable("NoStorageAccess: denied".into()),
+            ..SecretReads::default()
+        },
+    );
+    assert!(!s.no_saved_password);
+    assert_eq!(s.unreadable, vec!["NoStorageAccess: denied".to_string()]);
+    let report = ExportReport::from_summaries(&[
+        summarize_reads(
+            &pg,
+            SecretReads {
+                password: SecretRead::Found("pw".into()),
+                ..SecretReads::default()
+            },
+        ),
+        summarize_reads(&pg, SecretReads::default()),
+        summarize_reads(
+            &pg,
+            SecretReads {
+                password: SecretRead::Unreadable("NoStorageAccess: denied".into()),
+                ..SecretReads::default()
+            },
+        ),
+        summarize_reads(
+            &pg,
+            SecretReads {
+                password: SecretRead::Unreadable("NoStorageAccess: denied".into()),
+                ..SecretReads::default()
+            },
+        ),
+    ]);
+    assert_eq!(
+        (
+            report.sources_with_passwords,
+            report.no_saved_password,
+            report.unreadable
+        ),
+        (1, 1, 2)
+    );
+    assert_eq!(
+        report.unreadable_reason.as_deref(),
+        Some("NoStorageAccess: denied")
+    );
+    assert!(!format!("{:?}", SecretRead::Found("visible".into())).contains("visible"));
 }

@@ -359,11 +359,21 @@ pub struct ExportInput<'a> {
     pub exported_at: &'a str,
 }
 
-/// Builds the file text. `key`: Some only when the user opted in to passwords (they are sealed with it).
+/// The file text and how many secrets were sealed into it.
+#[derive(Debug, Clone)]
+pub struct ExportBuilt {
+    pub text: String,
+    pub sealed: usize,
+}
+
+/// Builds the file text. `key`: Some only when the user opted in to passwords (they are sealed with it). When no
+/// secret ends up in the file, no `encryption` header is written either: the result is a plain file (0.7.1 fix).
 pub fn build_export(
     input: &ExportInput<'_>,
     key: Option<(&sc::SecretKey, Encryption)>,
-) -> AppResult<String> {
+) -> AppResult<ExportBuilt> {
+    let key = key.filter(|_| input.sources.iter().any(|(_, s)| s.count() > 0));
+    let mut sealed_count = 0;
     if input.sources.is_empty() {
         return Err(AppError::new("Choose at least one data source to export."));
     }
@@ -417,6 +427,7 @@ pub fn build_export(
                 if let Some(secret) = secrets.get(kind) {
                     let sealed = sc::seal(k, &sc::secret_aad(&c.name, kind), secret)?;
                     obj.insert(file_key.into(), Value::String(sealed));
+                    sealed_count += 1;
                 }
             }
         }
@@ -465,7 +476,10 @@ pub fn build_export(
     top.insert("dataSources".into(), Value::Array(entries));
     let mut text = serde_json::to_string_pretty(&Value::Object(top))?;
     text.push('\n');
-    Ok(text)
+    Ok(ExportBuilt {
+        text,
+        sealed: sealed_count,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------- parse
@@ -716,12 +730,9 @@ pub fn parse(text: &str) -> AppResult<ParsedFile> {
         }
         sources.push(FileSource { config, sealed });
     }
-    if encryption.is_some() && sources.iter().all(|s| s.sealed.is_empty()) && !sources.is_empty() {
-        // Harmless, but a file that says it is encrypted and has nothing sealed is not what export writes.
-        return Err(invalid(
-            "The file says it has encrypted passwords but contains none.",
-        ));
-    }
+    // 0.7.0 wrote the header even when no secret was sealed: such a file imports as one without passwords (there is
+    // nothing to decrypt, so no passphrase is asked). The header itself was still validated above.
+    let encryption = encryption.filter(|_| sources.iter().any(|s| !s.sealed.is_empty()));
     Ok(ParsedFile {
         version,
         exported_by,
@@ -1072,6 +1083,127 @@ pub fn plan(
         }
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------- reading secrets (0.7.1)
+
+/// Which secrets a data source can have (password / SASL password, Redis sentinel password, registry secret). Only
+/// these are read for Export / Duplicate, and only a missing *password* counts as "no saved password".
+pub fn expected_secrets(c: &ConnectionConfig) -> (bool, bool, bool) {
+    if c.driver == Driver::Sqlite || c.auth_method != crate::model::AuthMethod::Password {
+        return (false, false, false);
+    }
+    let password = match (&c.driver, &c.kafka) {
+        (Driver::Kafka, k) => k
+            .as_ref()
+            .and_then(|k| k.security_protocol.as_deref())
+            .is_some_and(|p| p.to_ascii_lowercase().contains("sasl")),
+        _ => true,
+    };
+    let sentinel = c.driver == Driver::Redis
+        && c.redis
+            .as_ref()
+            .is_some_and(|r| r.mode == crate::model::RedisMode::Sentinel && r.sentinel_auth);
+    let registry = c.driver == Driver::Kafka
+        && c.kafka
+            .as_ref()
+            .and_then(|k| k.schema_registry.as_ref())
+            .is_some_and(|r| {
+                !r.same_as_sasl && matches!(r.auth.as_deref(), Some("basic") | Some("bearer"))
+            });
+    (password, sentinel, registry)
+}
+
+/// What reading one data source's secrets gave.
+#[derive(Debug, Clone, Default)]
+pub struct ReadSummary {
+    pub secrets: Secrets,
+    /// The data source signs in with a password, but none is saved.
+    pub no_saved_password: bool,
+    /// Reasons (keyring error kind + message) of the secrets that are saved but could not be read.
+    pub unreadable: Vec<String>,
+}
+
+pub fn summarize_reads(
+    c: &ConnectionConfig,
+    reads: crate::secret_read::SecretReads,
+) -> ReadSummary {
+    use crate::secret_read::SecretRead;
+    let (want_password, _, _) = expected_secrets(c);
+    let mut out = ReadSummary::default();
+    for (kind, read) in [
+        ("password", reads.password),
+        ("sentinel", reads.sentinel),
+        ("registry", reads.registry),
+    ] {
+        match read {
+            SecretRead::Found(v) if !v.is_empty() => out.secrets.set(kind, v),
+            SecretRead::Unreadable(reason) => out.unreadable.push(reason),
+            _ => {
+                if kind == "password" && want_password {
+                    out.no_saved_password = true;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Counts over the exported (or duplicated) data sources.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExportReport {
+    pub sources_with_passwords: usize,
+    pub no_saved_password: usize,
+    pub unreadable: usize,
+    /// Distinct reasons, at most three, joined with "; ".
+    pub unreadable_reason: Option<String>,
+}
+
+impl ExportReport {
+    pub fn from_summaries(list: &[ReadSummary]) -> Self {
+        let mut reasons: Vec<&str> = Vec::new();
+        for r in list.iter().flat_map(|s| s.unreadable.iter()) {
+            if !reasons.contains(&r.as_str()) && reasons.len() < 3 {
+                reasons.push(r);
+            }
+        }
+        Self {
+            sources_with_passwords: list.iter().filter(|s| s.secrets.count() > 0).count(),
+            no_saved_password: list.iter().filter(|s| s.no_saved_password).count(),
+            unreadable: list.iter().filter(|s| !s.unreadable.is_empty()).count(),
+            unreadable_reason: (!reasons.is_empty()).then(|| reasons.join("; ")),
+        }
+    }
+}
+
+/// `export_data_sources` result.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportResult {
+    pub text: String,
+    /// The file has an `encryption` header (at least one secret sealed).
+    pub encrypted: bool,
+    /// Secrets sealed into the file.
+    pub passwords_included: usize,
+    pub sources_with_passwords: usize,
+    /// Password data sources without a saved password.
+    pub no_saved_password: usize,
+    /// Data sources whose saved secret could not be read (OS keychain refused).
+    pub unreadable: usize,
+    pub unreadable_reason: Option<String>,
+}
+
+/// `duplicate_connection` result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateResult {
+    pub config: ConnectionConfig,
+    /// Secrets copied into the copy's own entries.
+    pub secrets_copied: usize,
+    /// Copy was asked for, but the original has no saved password.
+    pub no_saved_password: bool,
+    /// Copy was asked for, but a saved secret could not be read: the reason (keyring kind + message).
+    pub unreadable_reason: Option<String>,
 }
 
 /// Removes empty secrets: none of these are ever written as "" by import (that would clear a stored one).

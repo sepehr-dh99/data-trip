@@ -1,10 +1,11 @@
 //! Desktop adapter for data source Duplicate / Export / Import (v0.26, board AF). Secrets stay in the OS keychain;
 //! the export file text goes back to the frontend, which saves it with the system file dialog.
 
-use crate::{error::AppResult, model::ConnectionConfig, AppState};
+use crate::{error::AppResult, AppState};
 use datatrip_core::source_ops as shared;
 use datatrip_core::source_transfer::{
-    FolderMode, ImportChoice, ImportOutcome, ImportPreview, SourceExportOptions, TransferPolicy,
+    DuplicateResult, ExportResult, FolderMode, ImportChoice, ImportOutcome, ImportPreview,
+    SourceExportOptions, TransferPolicy,
 };
 use tauri::State;
 
@@ -15,7 +16,7 @@ pub async fn duplicate_connection(
     name: String,
     folder: Option<String>,
     copy_secrets: bool,
-) -> AppResult<ConnectionConfig> {
+) -> AppResult<DuplicateResult> {
     shared::duplicate_connection(&state, id, name, folder, copy_secrets).await
 }
 
@@ -26,7 +27,7 @@ pub async fn export_data_sources(
     options: SourceExportOptions,
     passphrase: Option<String>,
     exported_by: String,
-) -> AppResult<String> {
+) -> AppResult<ExportResult> {
     shared::export_data_sources(&state, ids, options, passphrase, exported_by).await
 }
 

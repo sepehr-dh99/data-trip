@@ -1,7 +1,7 @@
 // v0.26 (board AF): pure texts and rules of the data source Duplicate / Export / Import dialogs (no DOM, no I/O).
 // Tested by scripts/test-source-transfer.mjs.
 import type { ConnectionConfig } from "../types";
-import type { ImportAction, ImportRow } from "./sourceTypes";
+import type { DuplicateResult, ExportResult, ImportAction, ImportRow } from "./sourceTypes";
 
 /** "<name> copy", then "<name> copy 2", … — the first name no data source has. */
 export function copyName(name: string, taken: Iterable<string>): string {
@@ -169,4 +169,47 @@ export function passphraseProblem(a: string, b: string): string | null {
   if ([...a].length < 8) return "Use a passphrase of at least 8 characters.";
   if (a !== b) return "The two passphrases differ.";
   return null;
+}
+
+// ---- 0.7.1: say what really happened to the passwords
+
+export interface Outcome {
+  kind: "ok" | "error";
+  text: string;
+}
+
+const plural = (n: number, one: string, many = one + "s"): string => `${n} ${n === 1 ? one : many}`;
+const secretStore = (web: boolean): string => (web ? "the server’s encrypted store" : "the OS keychain");
+
+/** Toast after Export. `withPasswords`: the user ticked “Include saved passwords”. */
+export function exportOutcome(r: ExportResult, withPasswords: boolean, sources: number, web = false): Outcome {
+  const head = plural(sources, "data source");
+  if (!withPasswords) return { kind: "ok", text: `${head} · no passwords.` };
+  const unreadable = r.unreadable
+    ? ` Couldn’t read ${plural(r.unreadable, "saved password")} from ${secretStore(web)}${r.unreadableReason ? ` (${r.unreadableReason})` : ""}; ${r.unreadable === 1 ? "it is" : "they are"} not in the file.`
+    : "";
+  if (r.passwordsIncluded === 0) {
+    const missing = r.noSavedPassword ? ` ${plural(r.noSavedPassword, "data source")} ${r.noSavedPassword === 1 ? "has" : "have"} no saved password.` : "";
+    return { kind: "error", text: `No passwords were included.${missing}${unreadable} The file has no passwords and imports without a passphrase.` };
+  }
+  const text = `${head} · ${plural(r.passwordsIncluded, "password")} included, encrypted.${unreadable}`;
+  return { kind: r.unreadable ? "error" : "ok", text };
+}
+
+/** Toast text after Duplicate (adds what happened to “Copy the saved password”). */
+export function duplicateOutcome(r: DuplicateResult, c: ConnectionConfig, copyRequested: boolean, web: boolean, vaultName: string | null): Outcome {
+  const base = duplicateResult(c, copyRequested && r.secretsCopied > 0, web, vaultName);
+  if (!copyRequested || credKind(c) !== "password") return { kind: "ok", text: base };
+  if (r.unreadableReason)
+    return {
+      kind: "error",
+      text: `Couldn’t read the saved password from ${secretStore(web)} (${r.unreadableReason}). Nothing was copied: the copy asks for it the first time you connect.`,
+    };
+  if (r.secretsCopied === 0 && r.noSavedPassword) return { kind: "error", text: "The original has no saved password, so none was copied. The copy asks for it the first time you connect." };
+  return { kind: "ok", text: base };
+}
+
+/** Heading of the import dialog's file error (the message itself is shown in full under it). */
+export function fileErrorTitle(_message: string): string {
+  return "This file can’t be imported";
 }
