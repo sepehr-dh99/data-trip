@@ -642,13 +642,16 @@ function perf(d) {
  * schema_migrate and kept current by crates/datatrip-core/tests/sql_compound_migration.rs), split exactly as the
  * console's Run all does (`splitStatements(text, splitOptionsFor(driver))`, editor.ts): MySQL `DELIMITER $$` blocks
  * with a procedure (nested blocks, labels, IF / WHILE / CASE … END CASE) and a trigger, a SQLite trigger with a
- * BEGIN … END body, a PostgreSQL BEGIN ATOMIC function, SQL Server GO batches with a procedure and a trigger whose
+ * BEGIN … END body, a PostgreSQL BEGIN ATOMIC function (servers 14+, `when`; the plpgsql `$$` variant runs on all), SQL Server GO batches with a procedure and a trigger whose
  * bodies have two statements without BEGIN … END (the procedure's DELETE must not run while it is created). `__datatrip_ns__` is the test case's namespace (the
  * executor substitutes it). Line 1: the migration creates exactly those objects and changes no row; line 2: they work.
  */
-function compound(d) {
+function compound(d, variant = "") {
   const dd = drv(d);
-  const text = readFileSync(join(root, `scripts/fixtures/migration-compound-${dd}.sql`), "utf8");
+  const text = readFileSync(join(root, `scripts/fixtures/migration-compound-${dd}${variant}.sql`), "utf8");
+  const tag = variant ? `${variant.slice(1)}/` : "";
+  // BEGIN ATOMIC (SQL-standard function bodies) needs PostgreSQL 14+
+  const when = dd === "postgres" && !variant ? { when: { sql: "SELECT CASE WHEN current_setting('server_version_num')::int >= 140000 THEN 'yes' ELSE 'no' END", rows: [["yes"]] } } : {};
   const sql = SPL.splitStatements(text, U.splitOptionsFor(dd)).map((s) => s.text);
   const it = () => (dd === "postgres" ? "integer" : "INT");
   const setup = [
@@ -668,7 +671,7 @@ function compound(d) {
     postgres: [{ sql: "SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = current_schema() ORDER BY 1", rows: [["bump_sql"]] }],
     mssql: [{ sql: "SELECT name FROM sys.objects WHERE type IN ('P', 'TR') ORDER BY name", rows: [["acct_au"], ["bump"]] }],
   }[dd];
-  emit("compound", { id: `compound/migration/${d}`, dialect: d, fixture: "none", setup, sql, expect: "ok", verify: objects, unchanged: "*" });
+  emit("compound", { id: `compound/migration/${tag}${d}`, dialect: d, fixture: "none", ...when, setup, sql, expect: "ok", verify: objects, unchanged: "*" });
   const keep = { sql: "SELECT id, v FROM keep_rows ORDER BY id", rows: [["1", "a;b"], ["2", "END"]] };
   const audit = { sql: "SELECT id, msg FROM audit ORDER BY id", rows: [["1", "big;"], ["2", "small"]] };
   if (dd === "mysql") {
@@ -679,10 +682,11 @@ function compound(d) {
     // both statements of each body ran — now, when called / fired: the DELETE removed keep_rows 2, the trigger logged
     emit("compound", { id: `compound/works/${d}`, dialect: d, fixture: "none", setup, sql: [...sql, "EXEC dbo.bump 3"], expect: "ok", verify: [{ sql: "SELECT id, bal FROM acct ORDER BY id", rows: [["1", "3"], ["2", "0"]] }, { sql: "SELECT id, msg FROM audit ORDER BY id", rows: [["1", "trg;"]] }, { sql: keep.sql, rows: [["1", "a;b"]] }] });
   } else {
-    emit("compound", { id: `compound/works/${d}`, dialect: d, fixture: "none", setup, sql, expect: "ok", verify: [{ sql: "SELECT bump_sql(3), bump_sql(1)", rows: [["30", "1"]] }, keep] });
+    emit("compound", { id: `compound/works/${tag}${d}`, dialect: d, fixture: "none", ...when, setup, sql, expect: "ok", verify: [{ sql: "SELECT bump_sql(3), bump_sql(1)", rows: [["30", "1"]] }, keep] });
   }
 }
 
+compound("postgres", "-plpgsql");
 for (const d of DIALECTS) {
   compound(d);
   designer(d);

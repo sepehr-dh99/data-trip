@@ -1,7 +1,8 @@
 //! 0.7.0 — compound statements in schema-compare migrations, on real databases. The source namespace holds
 //! routines / triggers whose bodies have several statements (MySQL / MariaDB: a procedure with nested blocks,
 //! labels, IF / WHILE / CASE … END CASE and a multi-statement trigger; SQLite: a trigger with a BEGIN … END body
-//! and a CASE expression; PostgreSQL: a `BEGIN ATOMIC` function and a plpgsql trigger; SQL Server: a procedure and
+//! and a CASE expression; PostgreSQL: a `BEGIN ATOMIC` function (14+; a plpgsql `$$` one on 13) and a plpgsql
+//! trigger; SQL Server: a procedure and
 //! a trigger whose bodies have two statements without BEGIN … END — the second one, a DELETE / INSERT, must stay in
 //! the module and never run while the migration creates it). The generated migration
 //! (`script.text`, with MySQL `DELIMITER $$` lines, SQL Server `GO` batches and `BEGIN;` … `COMMIT;`) runs through Run
@@ -20,8 +21,9 @@ use datatrip_core::schema_model::{Dialect, Routine, SchemaSnapshot, Trigger, ALL
 use datatrip_core::schema_snapshot;
 use datatrip_core::sqlfile::{self, RunOptions, SplitConfig, Splitter, SqlFileRuns};
 
-/// Tables of both sides (with rows on the target), then the source's compound objects.
-fn ddl(e: Engine, src: bool) -> Vec<String> {
+/// Tables of both sides (with rows on the target), then the source's compound objects. `atomic`: PostgreSQL 14+
+/// (`BEGIN ATOMIC` bodies; older servers get the same function in plpgsql).
+fn ddl(e: Engine, src: bool, atomic: bool) -> Vec<String> {
     let mut out = vec![
         "CREATE TABLE acct (id int NOT NULL PRIMARY KEY, bal int NOT NULL, note varchar(40))"
             .to_string(),
@@ -81,14 +83,21 @@ fn ddl(e: Engine, src: bool) -> Vec<String> {
             );
         }
         Engine::Postgres => {
-            out.push(
+            out.push(if atomic {
                 "CREATE FUNCTION bump_sql(n integer) RETURNS integer LANGUAGE sql\n\
                  BEGIN ATOMIC\n\
                  \x20 SELECT 1;\n\
                  \x20 SELECT CASE WHEN n > 2 THEN n * 10 ELSE n END;\n\
                  END"
-                .to_string(),
-            );
+                .to_string()
+            } else {
+                "CREATE FUNCTION bump_sql(n integer) RETURNS integer LANGUAGE plpgsql AS $$\n\
+                 BEGIN\n\
+                 \x20 PERFORM 1;\n\
+                 \x20 RETURN CASE WHEN n > 2 THEN n * 10 ELSE n END;\n\
+                 END $$"
+                    .to_string()
+            });
             out.push(
                 "CREATE FUNCTION acct_fn() RETURNS trigger LANGUAGE plpgsql AS $$\n\
                  BEGIN\n\
@@ -174,10 +183,16 @@ async fn scenario(t: &Target) {
     let tgt = Ns::create(t).await;
     let mut sconn = src.conn().await;
     let mut tconn = tgt.conn().await;
-    for sql in ddl(e, true) {
+    // BEGIN ATOMIC needs PostgreSQL 14+
+    let atomic = e == Engine::Postgres
+        && one(&mut tconn, "SHOW server_version_num").await[0]
+            .as_deref()
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|v| v >= 140000);
+    for sql in ddl(e, true, atomic) {
         exec(&mut sconn, &sql).await;
     }
-    for sql in ddl(e, false) {
+    for sql in ddl(e, false, atomic) {
         exec(&mut tconn, &sql).await;
     }
     let tables: Vec<String> = ["acct", "audit", "keep_rows"].map(String::from).to_vec();
@@ -223,7 +238,8 @@ async fn scenario(t: &Target) {
         Engine::Mysql | Engine::Mariadb => assert!(script.text.contains("DELIMITER $$")),
         Engine::Sqlite => assert!(script.text.contains("BEGIN;")),
         Engine::Mssql => assert!(script.text.contains("\nGO\nCREATE OR ALTER PROCEDURE")),
-        _ => assert!(script.text.contains("BEGIN ATOMIC")),
+        _ if atomic => assert!(script.text.contains("\nBEGIN ATOMIC\n")),
+        _ => assert!(script.text.contains("PERFORM 1;") && !script.text.contains("ATOMIC")),
     }
 
     // The Run SQL file splitter gives back exactly the script's statements (DELIMITER / GO lines are no statements;
@@ -419,7 +435,8 @@ const NS: &str = "__datatrip_ns__";
 
 /// Source / target snapshots (routines and triggers only; the tables are equal) shaped like the real snapshots of
 /// `ddl` above (the definitions the catalog returns).
-fn golden_sides(d: Dialect) -> (SchemaSnapshot, SchemaSnapshot) {
+/// `plpgsql`: the PostgreSQL 13 variant (no BEGIN ATOMIC).
+fn golden_sides(d: Dialect, plpgsql: bool) -> (SchemaSnapshot, SchemaSnapshot) {
     let (routines, triggers) = match d {
         Dialect::Mysql => (
             vec![Routine {
@@ -494,6 +511,18 @@ fn golden_sides(d: Dialect) -> (SchemaSnapshot, SchemaSnapshot) {
                     .into(),
             }],
         ),
+        _ if plpgsql => (
+            vec![Routine {
+                name: "bump_sql".into(),
+                kind: "function".into(),
+                signature: "(n integer)".into(),
+                definition: "CREATE OR REPLACE FUNCTION src.bump_sql(n integer)\n RETURNS integer\n LANGUAGE plpgsql\n\
+                    AS $function$\nBEGIN\n  PERFORM 1;\n  RETURN CASE WHEN n > 2 THEN n * 10 ELSE n END;\nEND $function$\n"
+                    .into(),
+                result: "integer".into(),
+            }],
+            Vec::new(),
+        ),
         _ => (
             vec![Routine {
                 name: "bump_sql".into(),
@@ -547,9 +576,10 @@ fn golden_compound_migrations_are_current() {
         (Dialect::Mysql, "mysql"),
         (Dialect::Sqlite, "sqlite"),
         (Dialect::Postgres, "postgres"),
+        (Dialect::Postgres, "postgres-plpgsql"),
         (Dialect::Mssql, "mssql"),
     ] {
-        let (s, t) = golden_sides(d);
+        let (s, t) = golden_sides(d, name == "postgres-plpgsql");
         let p = schema_migrate::plan(&s, &t, &CompareOptions::default(), &so, &labels);
         let all: Vec<String> = p.changes.iter().map(|c| c.id.clone()).collect();
         let sc = schema_migrate::script(&p, &all, &so, &labels);
