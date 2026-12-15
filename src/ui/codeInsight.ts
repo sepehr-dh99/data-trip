@@ -812,6 +812,7 @@ class Insight implements InsightHandle {
   private buildExtension(): Extension {
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     const ctl = this;
+    const insightData = [{ autocomplete: (cx: CompletionContext) => ctl.complete(cx) }];
     const plugin = ViewPlugin.fromClass(
       class {
         constructor(readonly view: EditorView) {
@@ -929,7 +930,10 @@ class Insight implements InsightHandle {
       hover,
       Prec.high(events),
       tab,
-      EditorState.languageData.of(() => [{ autocomplete: (cx: CompletionContext) => ctl.complete(cx) }]),
+      // One source function and one data object for the editor's whole life: CodeMirror matches a finished query to
+      // its source by identity, so a new function per call dropped every result and re-queried forever (only the
+      // language's keywords were ever listed).
+      EditorState.languageData.of(() => insightData),
       autocompletion({
         addToOptions: [
           { render: (c) => badge((c as InsCompletion).ins), position: 20 },

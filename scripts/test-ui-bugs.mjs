@@ -96,8 +96,13 @@ test("sources.css (data source transfer dialogs) only styles its own dialogs", (
 test("SQL editor: plain column completion and sectioned keywords", () => {
   const ed = read("src/ui/editor.ts");
   assert.ok(/keywordCompletion: sectionedKeyword,/.test(ed));
-  assert.ok(/this\.schemaOwned \? \[\] : EditorState\.languageData\.of\(\(\) => \[\{ autocomplete: \(cx: CompletionContext\) => this\.plainColumnCompletion\(cx\) \}\]\)/.test(ed));
+  assert.ok(/this\.schemaOwned \? \[\] : EditorState\.languageData\.of\(\(\) => this\.plainColumnData\)/.test(ed));
   const ins = read("src/ui/codeInsight.ts");
+  // CodeMirror matches a finished completion query to its source by identity: a provider that builds a new source
+  // function on every call drops every result and re-queries forever (owner report: only keywords were listed)
+  for (const f of ["src/ui/editor.ts", "src/ui/codeInsight.ts", "src/ui/opsEditor.ts"]) {
+    assert.ok(!/languageData\.of\(\(\) => \[\{ autocomplete: \(/.test(read(f)), f + ": completion source created per call");
+  }
   assert.ok(/plainColumnCompletion\(ctx\)/.test(ins));
   assert.ok(!/\.catch\(\(\) => undefined\);\s*\}\s*\/\*\* Makes sure the database's introspection/.test(read("src/ui/console.ts")), "insight start-up errors are logged");
 });

@@ -58,7 +58,8 @@
     "shortDescription": "Fast, lightweight database IDE",
     "longDescription": "DataTrip is a fast, lightweight database IDE for PostgreSQL, MySQL/MariaDB, SQLite and SQL Server.",
     "macOS": {
-      "minimumSystemVersion": "11.0"
+      "minimumSystemVersion": "11.0",
+      "signingIdentity": "-"
     }
   },
   "plugins": {

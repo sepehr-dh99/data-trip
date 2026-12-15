@@ -722,6 +722,8 @@ export class SqlEditor {
   /** v0.25 (board AB): code insight (codeInsight.ts, loaded lazily); while set it owns schema completion. */
   private insight = new Compartment();
   private schemaOwned = false;
+  /** The plain column completion source, created once (CodeMirror matches results to sources by identity). */
+  private readonly plainColumnData = [{ autocomplete: (cx: CompletionContext) => this.plainColumnCompletion(cx) }];
   private driver: Driver;
   private schema: Record<string, string[]> = {};
   private kafkaNames: () => { topics: string[]; groups: string[] };
@@ -848,7 +850,8 @@ export class SqlEditor {
         keywordCompletion: sectionedKeyword,
       }),
       // without code insight: bare column names of the statement's tables (insight brings its own)
-      this.schemaOwned ? [] : EditorState.languageData.of(() => [{ autocomplete: (cx: CompletionContext) => this.plainColumnCompletion(cx) }]),
+      // (a stable source: CodeMirror keeps a query's result only for the same function — see plainColumnData)
+      this.schemaOwned ? [] : EditorState.languageData.of(() => this.plainColumnData),
       autocompletion({ icons: false }),
       placeholder("Write SQL here — Ctrl/Cmd+Enter runs the statement at the cursor."),
     ];
