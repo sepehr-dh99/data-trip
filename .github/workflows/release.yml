@@ -191,8 +191,11 @@ jobs:
           fi
 
       # macOS code signing with a stable (self-signed) certificate, so Keychain "Always Allow" survives
-      # updates. Without the secrets, bundles stay ad-hoc signed ("-" in tauri.conf.json). Tauri's bundler
-      # imports APPLE_CERTIFICATE into a temporary keychain; APPLE_SIGNING_IDENTITY overrides the config.
+      # updates. Without the secrets, bundles stay ad-hoc signed ("-" in tauri.conf.json).
+      # The certificate is imported here, NOT passed to Tauri as APPLE_CERTIFICATE: Tauri then only accepts
+      # Apple-issued names ("Developer ID Application: …") and fails with "failed to resolve signing identity".
+      # With only APPLE_SIGNING_IDENTITY set (it overrides the config), Tauri runs codesign -s "<identity>"
+      # against the keychain search list, which this step extends.
       - name: macOS signing certificate (when configured)
         if: startsWith(matrix.platform, 'macos')
         shell: bash
@@ -205,13 +208,22 @@ jobs:
             echo "No APPLE_CERTIFICATE / APPLE_SIGNING_IDENTITY secret: ad-hoc signing."
             exit 0
           fi
-          {
-            echo "APPLE_CERTIFICATE<<CERT_EOF"
-            echo "$CERT"
-            echo "CERT_EOF"
-            echo "APPLE_CERTIFICATE_PASSWORD=$CERT_PASSWORD"
-            echo "APPLE_SIGNING_IDENTITY=$IDENTITY"
-          } >> "$GITHUB_ENV"
+          set -euo pipefail
+          KC="$RUNNER_TEMP/datatrip-signing.keychain-db"
+          KC_PASSWORD="$(openssl rand -hex 16)"
+          security create-keychain -p "$KC_PASSWORD" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KC_PASSWORD" "$KC"
+          printf '%s' "$CERT" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$CERT_PASSWORD" -f pkcs12 -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASSWORD" "$KC" > /dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | xargs)
+          if ! security find-identity -p codesigning "$KC" | grep -qF "\"$IDENTITY\""; then
+            echo "::error title=Signing identity not found::The certificate in APPLE_CERTIFICATE has no code-signing identity named by APPLE_SIGNING_IDENTITY."
+            exit 1
+          fi
+          echo "APPLE_SIGNING_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
 
       - name: Build and (for tags) draft release
         uses: tauri-apps/tauri-action@v0
