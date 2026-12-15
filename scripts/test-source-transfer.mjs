@@ -102,4 +102,44 @@ test("file and export texts", () => {
   assert.equal(t.passphraseProblem("long enough", "long enough"), null);
 });
 
+// ---- 0.7.1: what export / duplicate really did with the passwords
+const res = (o) => ({ text: "{}", encrypted: false, passwordsIncluded: 0, sourcesWithPasswords: 0, noSavedPassword: 0, unreadable: 0, unreadableReason: null, ...o });
+
+test("export outcome", () => {
+  const plain = t.exportOutcome(res({}), false, 3);
+  assert.equal(plain.kind, "ok");
+  assert.equal(plain.text, "3 data sources · no passwords.");
+  const ok = t.exportOutcome(res({ encrypted: true, passwordsIncluded: 3, sourcesWithPasswords: 3 }), true, 3);
+  assert.equal(ok.kind, "ok");
+  assert.equal(ok.text, "3 data sources · 3 passwords included, encrypted.");
+  // the owner's case: passwords on, none saved → a plain file, said loudly
+  const none = t.exportOutcome(res({ noSavedPassword: 3 }), true, 8);
+  assert.equal(none.kind, "error");
+  assert.match(none.text, /^No passwords were included\. 3 data sources have no saved password\. The file has no passwords/);
+  const denied = t.exportOutcome(res({ unreadable: 2, unreadableReason: "NoStorageAccess: User interaction is not allowed." }), true, 8);
+  assert.equal(denied.kind, "error");
+  assert.match(denied.text, /Couldn’t read 2 saved passwords from the OS keychain \(NoStorageAccess: User interaction is not allowed\.\)/);
+  const some = t.exportOutcome(res({ encrypted: true, passwordsIncluded: 4, sourcesWithPasswords: 4, unreadable: 1, unreadableReason: "PlatformFailure: x" }), true, 5);
+  assert.equal(some.kind, "error");
+  assert.match(some.text, /^5 data sources · 4 passwords included, encrypted\. Couldn’t read 1 saved password from the OS keychain \(PlatformFailure: x\)/);
+  const web = t.exportOutcome(res({ unreadable: 1, unreadableReason: "r" }), true, 1, true);
+  assert.match(web.text, /from the server’s encrypted store/);
+});
+
+const dup = (o) => ({ config: pg, secretsCopied: 0, noSavedPassword: false, unreadableReason: null, ...o });
+test("duplicate outcome", () => {
+  assert.equal(t.duplicateOutcome(dup({}), pg, false, false, null).kind, "ok");
+  assert.match(t.duplicateOutcome(dup({ secretsCopied: 1 }), pg, true, false, null).text, /separate entry in the OS keychain/);
+  const none = t.duplicateOutcome(dup({ noSavedPassword: true }), pg, true, false, null);
+  assert.equal(none.kind, "error");
+  assert.match(none.text, /^The original has no saved password, so none was copied\. The copy asks for it the first time you connect\./);
+  const denied = t.duplicateOutcome(dup({ unreadableReason: "NoStorageAccess: denied" }), pg, true, false, null);
+  assert.equal(denied.kind, "error");
+  assert.match(denied.text, /^Couldn’t read the saved password from the OS keychain \(NoStorageAccess: denied\)\. Nothing was copied/);
+});
+
+test("file errors", () => {
+  assert.equal(t.fileErrorTitle("This is not valid JSON (line 1, column 2)."), "This file can’t be imported");
+});
+
 console.log(`source transfer: ${n} groups passed`);

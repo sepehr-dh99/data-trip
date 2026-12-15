@@ -57,6 +57,12 @@ async fn duplicate_asks_by_default_and_copies_into_a_separate_entry() {
     )
     .await
     .unwrap();
+    assert_eq!(ask.secrets_copied, 0);
+    assert!(
+        !ask.no_saved_password && ask.unreadable_reason.is_none(),
+        "nothing read when not asked"
+    );
+    let ask = ask.config;
     assert_ne!(ask.id, orig.id);
     assert!(is_prod(&ask));
     assert_eq!(state.store.connection_password(&ask), None);
@@ -71,6 +77,8 @@ async fn duplicate_asks_by_default_and_copies_into_a_separate_entry() {
     )
     .await
     .unwrap();
+    assert_eq!(copy.secrets_copied, 1);
+    let copy = copy.config;
     assert_eq!(copy.name, "Payment Production copy 2");
     assert_eq!(copy.folder, None);
     assert_eq!(
@@ -106,6 +114,19 @@ async fn duplicate_asks_by_default_and_copies_into_a_separate_entry() {
     let kc = ops::duplicate_connection(&state, k.id.clone(), "Events copy".into(), None, true)
         .await
         .unwrap();
+    assert_eq!(kc.secrets_copied, 2, "SASL and registry");
+    let kc = kc.config;
+    // Copy asked for, but nothing saved: reported, nothing copied.
+    let bare = state
+        .store
+        .save_connection(pg("No password", "h"), None, None)
+        .await
+        .unwrap();
+    let r = ops::duplicate_connection(&state, bare.id, "No password copy".into(), None, true)
+        .await
+        .unwrap();
+    assert_eq!(r.secrets_copied, 0);
+    assert!(r.no_saved_password);
     assert_eq!(
         state.store.connection_password(&kc).as_deref(),
         Some("sasl")
@@ -164,6 +185,8 @@ async fn export_import_round_trip_between_workspaces() {
     )
     .await
     .unwrap();
+    assert!(!plain.encrypted && plain.passwords_included == 0);
+    let plain = plain.text;
     assert!(!plain.contains("prod-pw") && !plain.contains("sasl\"") && !plain.contains("\"reg\""));
     // Too short a passphrase is refused.
     assert!(ops::export_data_sources(
@@ -184,6 +207,17 @@ async fn export_import_round_trip_between_workspaces() {
     )
     .await
     .unwrap();
+    assert!(enc.encrypted);
+    assert_eq!(enc.passwords_included, 3);
+    assert_eq!(
+        (
+            enc.sources_with_passwords,
+            enc.no_saved_password,
+            enc.unreadable
+        ),
+        (2, 0, 0)
+    );
+    let enc = enc.text;
     assert!(!enc.contains("prod-pw"));
 
     let dst_dir = temp_dir();
@@ -310,4 +344,41 @@ async fn export_import_round_trip_between_workspaces() {
     assert_eq!(replaced.host.as_deref(), Some("pay-prod-2"));
     assert!(is_prod(&replaced));
     assert_eq!(dst.store.connection_password(&replaced), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passwords_on_but_none_saved_exports_a_plain_file_and_says_so() {
+    let dir = temp_dir();
+    let state = hosted_state(&dir).await;
+    let a = state
+        .store
+        .save_connection(pg("A", "h1"), None, None)
+        .await
+        .unwrap();
+    let b = state
+        .store
+        .save_connection(pg("B", "h2"), None, None)
+        .await
+        .unwrap();
+    let r = ops::export_data_sources(
+        &state,
+        vec![a.id, b.id],
+        SourceExportOptions::default(),
+        Some("long passphrase".into()),
+        "DataTrip".into(),
+    )
+    .await
+    .unwrap();
+    assert!(!r.encrypted);
+    assert_eq!(r.passwords_included, 0);
+    assert_eq!(r.no_saved_password, 2);
+    assert!(!r.text.contains("encryption"));
+    // and it imports without a passphrase
+    let dst_dir = temp_dir();
+    let dst = hosted_state(&dst_dir).await;
+    let preview = ops::import_sources_preview(&dst, r.text, None, true)
+        .await
+        .unwrap();
+    assert!(!preview.encrypted);
+    assert_eq!(preview.rows.len(), 2);
 }

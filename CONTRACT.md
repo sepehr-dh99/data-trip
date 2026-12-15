@@ -2325,8 +2325,8 @@ Pure: `crates/datatrip-core/src/source_transfer.rs` (file format, strict parse, 
 
 | Command | Args | Returns |
 | --- | --- | --- |
-| `duplicate_connection` | `id, name, folder, copySecrets` | the copy (`ConnectionConfig`, new id) |
-| `export_data_sources` | `ids, options {folders, scope, production, profiles}, passphrase \| null, exportedBy` | file text |
+| `duplicate_connection` | `id, name, folder, copySecrets` | `DuplicateResult {config, secretsCopied, noSavedPassword, unreadableReason}` (0.7.1) |
+| `export_data_sources` | `ids, options {folders, scope, production, profiles}, passphrase \| null, exportedBy` | `ExportResult {text, encrypted, passwordsIncluded, sourcesWithPasswords, noSavedPassword, unreadable, unreadableReason}` (0.7.1) |
 | `import_sources_preview` | `text, passphrase \| null` | `ImportPreview {version, exportedBy, exportedAt, encrypted, sealed, unlocked, secretsBlocked, rows[]}` |
 | `import_data_sources` | `text, passphrase \| null, choices [{index, action}], folders "keep" \| "one"` | `ImportOutcome {added, keptBoth, replaced, skipped, secretsSaved, sshAdded, vaultAdded, folders[], ids[]}` |
 | `data_source_transfer_policy` | — | `{passwordExport}` (desktop: true) |
@@ -2429,3 +2429,17 @@ tests `scripts/test-tree.mjs`). No backend change.
   *Reveal* (`ExplorerHost.activeConsoleTarget` → `planReveal`, loaded on first use: opens data source › database › schema ›
   Tables / Views group, selects the table, scrolls it to the middle; disabled when the console has no table).
 - **Data source row** shows the server version as muted meta (`shortVersion`).
+
+### 0.7.1 fix — “Include passwords” with nothing sealed
+
+- Export writes the `encryption` header only when at least one secret was sealed; otherwise the file is a plain one
+  (even with a passphrase) and `ExportResult` says why: `noSavedPassword` (password data sources with nothing saved) and
+  `unreadable` + `unreadableReason` (saved, but the OS keychain refused: keyring error kind and platform message, e.g.
+  `NoStorageAccess: …` after a rebuilt / re-signed macOS app — never the secret). Only the secrets a source can have are
+  read (`expected_secrets`: password for password auth — Kafka only with SASL —, sentinel with `sentinelAuth`, registry
+  with basic / bearer auth not “same as SASL”). `store::read_secrets` / `secret_read.rs` tell NoEntry from other keyring
+  errors; connecting still treats both as “no password”. Duplicate with “Copy the saved password” reports the same.
+- Import: a file with an `encryption` header (still validated) and no sealed value — as 0.7.0 wrote — imports as a file
+  without passwords; no passphrase is asked. Wrong passphrase, tampered secrets and malformed files are still refused.
+- UI: the import dialog shows a file error in the file bar (error style) and in full in the table; Export and Duplicate
+  toasts say how many passwords were included / copied and warn (error toast) when none were, or some could not be read.

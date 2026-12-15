@@ -18,13 +18,13 @@ use crate::AppState;
 
 pub use st::{FolderMode, TransferPolicy};
 
-/// The data source's stored secrets (password / SASL password, sentinel password, registry secret).
-fn stored_secrets(state: &AppState, config: &ConnectionConfig) -> Secrets {
-    Secrets {
-        password: state.store.connection_password(config),
-        sentinel: state.store.get_sentinel_password(config),
-        registry: state.store.get_registry_secret(config),
-    }
+/// The data source's saved secrets (password / SASL password, sentinel password, registry secret), reading only the
+/// kinds it can have, and telling "nothing saved" from "saved but the keychain refused" (0.7.1).
+fn read_secrets(state: &AppState, config: &ConnectionConfig) -> st::ReadSummary {
+    let reads = state
+        .store
+        .read_secrets(config, st::expected_secrets(config));
+    st::summarize_reads(config, reads)
 }
 
 fn clean_name(name: &str) -> AppResult<String> {
@@ -46,7 +46,7 @@ pub async fn duplicate_connection(
     name: String,
     folder: Option<String>,
     copy_secrets: bool,
-) -> AppResult<ConnectionConfig> {
+) -> AppResult<st::DuplicateResult> {
     let original = state.store.get_connection(&id).await?;
     let mut copy = original.clone();
     copy.id = String::new();
@@ -56,11 +56,12 @@ pub async fn duplicate_connection(
         Some(f) if st::valid_name(f) => Some(f.to_owned()),
         Some(_) => return Err(AppError::new("The folder name is not valid.")),
     };
-    let secrets = if copy_secrets {
-        stored_secrets(state, &original)
+    let read = if copy_secrets {
+        read_secrets(state, &original)
     } else {
-        Secrets::default()
+        st::ReadSummary::default()
     };
+    let secrets = read.secrets;
     let saved = crate::commands::save_connection(
         state,
         copy,
@@ -71,7 +72,17 @@ pub async fn duplicate_connection(
     if let Some(registry) = st::nonempty(&secrets.registry) {
         state.store.set_registry_secret(&saved.id, &registry)?;
     }
-    Ok(saved)
+    let report = st::ExportReport::from_summaries(&[st::ReadSummary {
+        secrets: secrets.clone(),
+        no_saved_password: read.no_saved_password,
+        unreadable: read.unreadable,
+    }]);
+    Ok(st::DuplicateResult {
+        config: saved,
+        secrets_copied: secrets.count(),
+        no_saved_password: report.no_saved_password > 0,
+        unreadable_reason: report.unreadable_reason,
+    })
 }
 
 /// Export…: the file text (the frontend saves or downloads it). `passphrase`: Some = include the saved passwords,
@@ -82,7 +93,7 @@ pub async fn export_data_sources(
     options: SourceExportOptions,
     passphrase: Option<String>,
     exported_by: String,
-) -> AppResult<String> {
+) -> AppResult<st::ExportResult> {
     if ids.len() > st::MAX_SOURCES {
         return Err(AppError::new("Too many data sources selected."));
     }
@@ -91,6 +102,7 @@ pub async fn export_data_sources(
     }
     let all = state.store.list_connections().await?;
     let mut sources = Vec::with_capacity(ids.len());
+    let mut summaries = Vec::new();
     for id in &ids {
         let config = all
             .iter()
@@ -98,7 +110,10 @@ pub async fn export_data_sources(
             .ok_or_else(|| AppError::new("A selected data source no longer exists."))?
             .clone();
         let secrets = if passphrase.is_some() {
-            stored_secrets(state, &config)
+            let read = read_secrets(state, &config);
+            let secrets = read.secrets.clone();
+            summaries.push(read);
+            secrets
         } else {
             Secrets::default()
         };
@@ -113,7 +128,8 @@ pub async fn export_data_sources(
         .take(80)
         .collect::<String>();
     let exported_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    tokio::task::spawn_blocking(move || {
+    let report = st::ExportReport::from_summaries(&summaries);
+    let built = tokio::task::spawn_blocking(move || {
         let key = match passphrase {
             None => None,
             Some(p) => {
@@ -149,7 +165,16 @@ pub async fn export_data_sources(
         )
     })
     .await
-    .map_err(|_| AppError::new("Export failed."))?
+    .map_err(|_| AppError::new("Export failed."))??;
+    Ok(st::ExportResult {
+        encrypted: built.sealed > 0,
+        passwords_included: built.sealed,
+        text: built.text,
+        sources_with_passwords: report.sources_with_passwords,
+        no_saved_password: report.no_saved_password,
+        unreadable: report.unreadable,
+        unreadable_reason: report.unreadable_reason,
+    })
 }
 
 /// Parses the file and opens its secrets (when a passphrase is given and `allow_secrets`).

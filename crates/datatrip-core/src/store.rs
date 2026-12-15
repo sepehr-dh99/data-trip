@@ -558,6 +558,51 @@ impl Store {
         }
     }
 
+    /// Export / Duplicate: one keychain read that tells "nothing saved" from "saved but unreadable" (connect keeps
+    /// `get_password`, which treats both as no password).
+    fn read_password(&self, id: &str) -> crate::secret_read::SecretRead {
+        use crate::secret_read::{from_keyring, SecretRead};
+        if id.is_empty() {
+            return SecretRead::Missing;
+        }
+        if let Some(p) = self.mem().get(id) {
+            return SecretRead::from_option(Some(p.clone()));
+        }
+        from_keyring(keyring::Entry::new(KEYRING_SERVICE, id).and_then(|e| e.get_password()))
+    }
+
+    /// The saved secrets of a connection, reading only the kinds asked for (`want`: password, sentinel, registry).
+    pub fn read_secrets(
+        &self,
+        config: &ConnectionConfig,
+        want: (bool, bool, bool),
+    ) -> crate::secret_read::SecretReads {
+        use crate::secret_read::{SecretRead, SecretReads};
+        let pick =
+            |on: bool, read: &dyn Fn() -> SecretRead| if on { read() } else { SecretRead::Missing };
+        if self.hosted.is_some() {
+            return SecretReads {
+                password: pick(want.0, &|| {
+                    SecretRead::from_option(self.connection_password(config))
+                }),
+                sentinel: pick(want.1, &|| {
+                    SecretRead::from_option(self.get_sentinel_password(config))
+                }),
+                registry: pick(want.2, &|| {
+                    SecretRead::from_option(self.get_registry_secret(config))
+                }),
+            };
+        }
+        if config.id.is_empty() {
+            return SecretReads::default();
+        }
+        SecretReads {
+            password: pick(want.0, &|| self.read_password(&config.id)),
+            sentinel: pick(want.1, &|| self.read_password(&sentinel_key(&config.id))),
+            registry: pick(want.2, &|| self.read_password(&registry_key(&config.id))),
+        }
+    }
+
     // ----- vault tokens -----
 
     fn mem_tokens(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {

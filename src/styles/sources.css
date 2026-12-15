@@ -507,3 +507,18 @@
   font-size: 12px;
   cursor: pointer;
 }
+/* 0.7.1: a file that can't be imported */
+.st-filebar.err {
+  background: var(--danger-soft);
+  box-shadow: inset 0 0 0 1px rgba(255, 69, 58, 0.45);
+}
+.st-filebar.err .ico,
+.st-filebar.err .fs {
+  color: var(--danger-text);
+}
+.st-filebar.err .fs {
+  white-space: normal;
+}
+.st-file-error {
+  margin: 8px;
+}

@@ -1,6 +1,6 @@
 // Typed wrappers around shared operations. Contract: see CONTRACT.md.
 import { invoke } from "./platform";
-import type { ImportChoice as SourceImportChoice, ImportOutcome as SourceImportOutcome, ImportPreview as SourceImportPreview, SourceExportOptions, TransferPolicy } from "./ui/sourceTypes";
+import type { DuplicateResult, ExportResult as SourceExportResult, ImportChoice as SourceImportChoice, ImportOutcome as SourceImportOutcome, ImportPreview as SourceImportPreview, SourceExportOptions, TransferPolicy } from "./ui/sourceTypes";
 import type { CompareLabels, CompareOptions, CompareResult, ComparePart, MigrationScript, SchemaSnapshot, ScriptOptions } from "./ui/compareTypes";
 import type {
   ConnectionConfig,
@@ -299,10 +299,10 @@ export const api = {
   // ── v0.26 (board AF): data source Duplicate / Export / Import ──
   /** A copy with a new id; copySecrets = also copy the saved secrets into the copy's own new entries (default: ask on connect). */
   duplicateConnection: (id: string, name: string, folder: string | null, copySecrets: boolean) =>
-    call<ConnectionConfig>("duplicate_connection", { id, name, folder, copySecrets }),
-  /** The export file text; passphrase null = no passwords, otherwise they are sealed with it (scrypt + AES-256-GCM). */
+    call<DuplicateResult>("duplicate_connection", { id, name, folder, copySecrets }),
+  /** The export file text and what happened to the passwords; passphrase null = no passwords, otherwise they are sealed with it (scrypt + AES-256-GCM). */
   exportDataSources: (ids: string[], options: SourceExportOptions, passphrase: string | null, exportedBy: string) =>
-    call<string>("export_data_sources", { ids, options, passphrase, exportedBy }),
+    call<SourceExportResult>("export_data_sources", { ids, options, passphrase, exportedBy }),
   /** Validates the file and sorts its data sources against the existing ones. Writes nothing; never connects. */
   importSourcesPreview: (text: string, passphrase: string | null) => call<SourceImportPreview>("import_sources_preview", { text, passphrase }),
   /** Writes the chosen rows (configuration only; never connects or runs anything). */

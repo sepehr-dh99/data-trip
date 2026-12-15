@@ -21,9 +21,11 @@ import {
   countActions,
   credKind,
   credOptions,
-  duplicateResult,
+  duplicateOutcome,
   exportFileName,
+  exportOutcome,
   exportSummary,
+  fileErrorTitle,
   fileSummary,
   importButton,
   importSummary,
@@ -143,9 +145,12 @@ export async function openDuplicateDialog(id: string, done: (newId: string, open
     busy = true;
     go.disabled = true;
     try {
-      const copy = await api.duplicateConnection(id, name, folderSel.value || null, kind === "password" && mode === "copy");
+      const copyAsked = kind === "password" && mode === "copy";
+      const result = await api.duplicateConnection(id, name, folderSel.value || null, copyAsked);
+      const copy = result.config;
       frame.close();
-      toastTitled(`Duplicated as “${copy.name}”`, duplicateResult(c, kind === "password" && mode === "copy", web(), vaultName), "ok", 7000);
+      const outcome = duplicateOutcome(result, c, copyAsked, web(), vaultName);
+      toastTitled(`Duplicated as “${copy.name}”`, outcome.text, outcome.kind, outcome.kind === "error" ? 20000 : 7000);
       done(copy.id, openEdit);
     } catch (e) {
       err.textContent = errMsg(e);
@@ -332,7 +337,7 @@ export async function openExportDialog(preselect: string[] | null): Promise<void
       return;
     }
     try {
-      previewText = await api.exportDataSources(chosen, { ...opts }, null, exportedBy());
+      previewText = (await api.exportDataSources(chosen, { ...opts }, null, exportedBy())).text;
       const lines = previewText.split("\n");
       json.textContent = (lines.length > 400 ? [...lines.slice(0, 400), `// … ${lines.length - 400} more lines`] : lines).join("\n");
       if (withPw && !locked) json.textContent = "// saved passwords are added encrypted (\"passwordEnc\": \"dt1:…\") when you save\n" + json.textContent;
@@ -359,11 +364,14 @@ export async function openExportDialog(preselect: string[] | null): Promise<void
     if (!chosen.length || (pwOn && passphraseProblem(pass1.value, pass2.value))) return;
     go.disabled = true;
     try {
-      const text = await api.exportDataSources(chosen, { ...opts }, pwOn ? pass1.value : null, exportedBy());
+      const result = await api.exportDataSources(chosen, { ...opts }, pwOn ? pass1.value : null, exportedBy());
+      const text = result.text;
+      const outcome = exportOutcome(result, pwOn, chosen.length, web());
+      const report = (title: string): void => toastTitled(title, outcome.text, outcome.kind, outcome.kind === "error" ? 20000 : 7000);
       if (web()) {
         download(text, fileName);
         frame.close();
-        toast(`Downloaded ${fileName}`, "ok");
+        report(`Downloaded ${fileName}`);
         return;
       }
       const path = await save({ title: "Export data sources", defaultPath: fileName, filters: [{ name: "DataTrip data sources", extensions: ["json"] }], purpose: "output" });
@@ -373,7 +381,7 @@ export async function openExportDialog(preselect: string[] | null): Promise<void
       }
       await api.writeTextFile(path, text);
       frame.close();
-      toast(`Saved ${chosen.length} data source${chosen.length === 1 ? "" : "s"} to ${path.split(/[\\/]/).pop()}`, "ok");
+      report(`Saved ${path.split(/[\\/]/).pop()}`);
     } catch (e) {
       toast(errMsg(e), "error");
       go.disabled = false;
@@ -431,6 +439,8 @@ export function openImportSourcesDialog(host: ImportHost): void {
   const actions = new Map<number, ImportAction>();
   const fileName = h("div", { class: "fn" }, fileLabel);
   const fileSub = h("div", { class: "fs" }, "Choose a .datatrip-sources.json file exported by DataTrip.");
+  // 0.7.1: a file that can't be read is said loudly (file bar in error style + the full message in the table).
+  let fileError: string | null = null;
   const passRow = h("div", { class: "st-pass" });
   const body = h("div", { class: "st-tbody", role: "table", "aria-label": "Data sources in the file" });
   const summary = h("span", { class: "st-where" });
@@ -442,6 +452,10 @@ export function openImportSourcesDialog(host: ImportHost): void {
   const actionOf = (r: ImportRow): ImportAction => actions.get(r.index) ?? r.action;
   const renderRows = (): void => {
     clear(body);
+    if (!preview && fileError) {
+      body.append(h("div", { class: "st-info err st-file-error", role: "alert" }, h("b", null, "!"), h("span", null, h("b", null, fileErrorTitle(fileError)), h("br"), fileError)));
+      return;
+    }
     if (!preview) {
       body.append(h("div", { class: "st-empty" }, "Choose a file to see its data sources. Nothing is written until you import."));
       return;
@@ -538,10 +552,13 @@ export function openImportSourcesDialog(host: ImportHost): void {
     passRow.append(h("span", null, "This file has encrypted passwords. Passphrase"), passIn, unlock, skip, passMsg);
     passIn.focus();
   };
+  const fileBar = h("div", { class: "st-filebar" }, icon("file", 18), h("div", { class: "txt" }, fileName, fileSub), h("button", { type: "button", class: "btn", onclick: () => void load() }, web() ? "Choose file… (browser)" : "Choose file…"));
   const load = async (): Promise<void> => {
     try {
       const path = await open({ title: "Import data sources", multiple: false, directory: false, filters: [{ name: "DataTrip data sources", extensions: ["json"] }], purpose: "text" });
       if (typeof path !== "string") return;
+      fileLabel = path.split(/[\\/]/).pop() ?? path;
+      fileName.textContent = fileLabel;
       const t = await api.readTextFile(path);
       const p = await api.importSourcesPreview(t, null);
       text = t;
@@ -550,13 +567,15 @@ export function openImportSourcesDialog(host: ImportHost): void {
       withoutPw = false;
       passIn.value = "";
       actions.clear();
-      fileLabel = path.split(/[\\/]/).pop() ?? path;
-      fileName.textContent = fileLabel;
+      fileError = null;
+      fileBar.classList.remove("err");
       fileSub.textContent = fileSummary(p.rows.length, p.exportedBy, p.exportedAt, p.encrypted);
     } catch (e) {
       preview = null;
       text = "";
-      fileSub.textContent = errMsg(e);
+      fileError = errMsg(e);
+      fileBar.classList.add("err");
+      fileSub.textContent = fileError;
     }
     renderPass();
     renderRows();
@@ -609,7 +628,7 @@ export function openImportSourcesDialog(host: ImportHost): void {
     "Import data sources",
     [
       h("div", { class: "st-title-row" }, tabs),
-      h("div", { class: "st-filebar" }, icon("file", 18), h("div", { class: "txt" }, fileName, fileSub), h("button", { type: "button", class: "btn", onclick: () => void load() }, web() ? "Choose file… (browser)" : "Choose file…")),
+      fileBar,
       passRow,
       h(
         "div",

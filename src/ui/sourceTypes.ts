@@ -66,3 +66,25 @@ export interface ImportOutcome {
 export interface TransferPolicy {
   passwordExport: boolean;
 }
+
+/** 0.7.1: `export_data_sources` result — the file and what happened to the passwords. */
+export interface ExportResult {
+  text: string;
+  encrypted: boolean;
+  passwordsIncluded: number;
+  sourcesWithPasswords: number;
+  /** Password data sources with no saved password. */
+  noSavedPassword: number;
+  /** Data sources whose saved secret the OS keychain refused to give. */
+  unreadable: number;
+  /** Keyring error kind and message (never the secret). */
+  unreadableReason: string | null;
+}
+
+/** 0.7.1: `duplicate_connection` result. */
+export interface DuplicateResult {
+  config: import("../types").ConnectionConfig;
+  secretsCopied: number;
+  noSavedPassword: boolean;
+  unreadableReason: string | null;
+}
