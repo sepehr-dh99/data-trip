@@ -2728,10 +2728,10 @@ pub fn script(p: &Plan, selected: &[String], so: &ScriptOptions, labels: &Labels
             out.push("DELIMITER ;", &kind);
             out.statements.push(strip_semicolon(&s.sql).to_string());
         } else if d == Dialect::Mssql && ms_module_head(&s.sql).is_some() {
-            // a module is alone in its batch: GO before and after it (its body runs to the end of the batch)
-            if out.lines.last().is_none_or(|l| l.text != "GO") {
-                out.push("GO", &kind);
-            }
+            // a module is alone in its batch: GO before and after it (its body runs to the end of the batch). Never
+            // a double GO: a change has at most one module statement and its label line comes first, so the line
+            // before is a label or another statement (and an empty batch would be harmless anyway).
+            out.push("GO", &kind);
             out.run(&s.sql, &kind);
             out.push("GO", &kind);
         } else {

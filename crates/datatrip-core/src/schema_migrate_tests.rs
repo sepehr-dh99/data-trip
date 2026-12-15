@@ -376,6 +376,7 @@ fn mssql_script_golden_parts() {
             .to_string()
     ));
     assert!(!text.contains("sp_executesql"));
+    assert!(!text.contains("GO\nGO"), "an empty batch in\n{}", text);
     let lines: Vec<&str> = text.lines().collect();
     for (i, l) in lines.iter().enumerate() {
         if l.starts_with("CREATE OR ALTER ") {
