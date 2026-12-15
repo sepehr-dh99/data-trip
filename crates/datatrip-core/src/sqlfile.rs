@@ -199,7 +199,7 @@ pub async fn file_mtime(path: String) -> AppResult<Option<FileStat>> {
 // Statement splitter (streaming, one line at a time)
 // ---------------------------------------------------------------------------
 
-pub use crate::script_split::{SplitConfig, Splitter, Stmt};
+pub use crate::script_split::{Blocks, SplitConfig, Splitter, Stmt};
 
 /// Dialect rules of the splitter per driver (the same as `src/sqlsplit.ts` + client-side separators).
 impl SplitConfig {
@@ -213,20 +213,24 @@ impl SplitConfig {
             go_only: false,
             nested: false,
             bracket_escapes: false,
+            blocks: Blocks::Off,
         };
         match d {
             Driver::Postgres => SplitConfig {
                 dollar: true,
                 nested: true,
+                blocks: Blocks::Postgres,
                 ..base
             },
             Driver::Mysql => SplitConfig {
                 backslash: true,
                 mysql: true,
+                blocks: Blocks::Mysql,
                 ..base
             },
             Driver::Sqlite => SplitConfig {
                 brackets: true,
+                blocks: Blocks::Sqlite,
                 ..base
             },
             Driver::Mssql => SplitConfig {
@@ -234,6 +238,7 @@ impl SplitConfig {
                 go: true,
                 nested: true,
                 bracket_escapes: true,
+                blocks: Blocks::Mssql,
                 ..base
             },
             Driver::Redis | Driver::Kafka => base,

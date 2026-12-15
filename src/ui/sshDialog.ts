@@ -316,10 +316,9 @@ export function openSshProfilesDialog(opts: SshDialogOpts = {}): void {
       try {
         const saved = await sshStore.save(p, secretArg());
         toast(`Saved “${saved.name}”`, "ok");
-        draft = { ...saved };
-        renderEditor();
-        renderList();
         opts.onSaved?.(saved);
+        // a successful Save closes the dialog like every other one (Close / Esc keep the list for browsing)
+        shell.close();
       } catch (e) {
         show("err", errMsg(e));
       } finally {

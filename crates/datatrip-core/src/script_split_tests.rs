@@ -10,6 +10,7 @@ fn base() -> SplitConfig {
         go_only: false,
         nested: false,
         bracket_escapes: false,
+        blocks: Blocks::Off,
     }
 }
 
@@ -17,6 +18,7 @@ fn pg() -> SplitConfig {
     SplitConfig {
         dollar: true,
         nested: true,
+        blocks: Blocks::Postgres,
         ..base()
     }
 }
@@ -25,6 +27,7 @@ fn my() -> SplitConfig {
     SplitConfig {
         backslash: true,
         mysql: true,
+        blocks: Blocks::Mysql,
         ..base()
     }
 }
@@ -32,6 +35,7 @@ fn my() -> SplitConfig {
 fn lite() -> SplitConfig {
     SplitConfig {
         brackets: true,
+        blocks: Blocks::Sqlite,
         ..base()
     }
 }
@@ -42,6 +46,7 @@ fn ms() -> SplitConfig {
         go: true,
         nested: true,
         bracket_escapes: true,
+        blocks: Blocks::Mssql,
         ..base()
     }
 }
@@ -349,4 +354,199 @@ fn nested_comment_before_a_statement_is_dropped() {
             vec!["SELECT 1".to_string()]
         );
     }
+}
+
+/// `scripts/fixtures/split-corpus.txt`: the golden corpus shared with the console splitter (`src/sqlsplit.ts`,
+/// `scripts/test-sqlsplit.mjs`). Each case: (name, dialects, script, statements).
+fn shared_corpus() -> Vec<(String, Vec<String>, String, Vec<String>)> {
+    let text = include_str!("../../../scripts/fixtures/split-corpus.txt");
+    let mut out = Vec::new();
+    let mut cur: Option<(String, Vec<String>, Vec<&str>, Vec<Vec<&str>>)> = None;
+    for line in text.split('\n') {
+        if let Some(rest) = line.strip_prefix("@@ case ") {
+            let (name, ds) = rest.rsplit_once(" | ").expect("case line");
+            let ds = ds.split_whitespace().map(str::to_string).collect();
+            cur = Some((name.to_string(), ds, Vec::new(), Vec::new()));
+        } else if let Some((name, ds, sql, stmts)) = cur.as_mut() {
+            if line == "@@ stmt" {
+                stmts.push(Vec::new());
+            } else if line == "@@ end" {
+                out.push((
+                    name.clone(),
+                    ds.clone(),
+                    sql.join("\n"),
+                    stmts.iter().map(|s| s.join("\n")).collect(),
+                ));
+                cur = None;
+            } else if let Some(last) = stmts.last_mut() {
+                last.push(line);
+            } else {
+                sql.push(line);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn shared_corpus_with_the_console_splitter() {
+    let cases = shared_corpus();
+    assert!(cases.len() >= 10);
+    for (name, dialects, sql, want) in cases {
+        for d in dialects {
+            let cfg = match d.as_str() {
+                "postgres" => pg(),
+                "mysql" => my(),
+                "sqlite" => lite(),
+                "mssql" => ms(),
+                other => panic!("unknown dialect {}", other),
+            };
+            assert_eq!(texts(cfg, &sql), want, "{} ({})", name, d);
+        }
+    }
+}
+
+#[test]
+fn compound_bodies_keep_their_semicolons() {
+    // fed line by line: the END and its label / terminator may be on later lines
+    assert_eq!(
+        texts(
+            my(),
+            "CREATE PROCEDURE p()\nb: BEGIN\n  SELECT 1;\nEND\nb\n;\nSELECT 2;"
+        ),
+        vec![
+            "CREATE PROCEDURE p()\nb: BEGIN\n  SELECT 1;\nEND\nb",
+            "SELECT 2"
+        ]
+    );
+    // MySQL: END before anything but the terminator / a label + terminator is a name
+    assert_eq!(
+        texts(
+            my(),
+            "CREATE PROCEDURE p() BEGIN SELECT end FROM t; SELECT `end` x; END lbl , 1; END; SELECT 2;"
+        ),
+        vec![
+            "CREATE PROCEDURE p() BEGIN SELECT end FROM t; SELECT `end` x; END lbl , 1; END",
+            "SELECT 2"
+        ]
+    );
+    // MySQL: a quoted label; the END before END is no label (the second END closes the block)
+    assert_eq!(
+        texts(
+            my(),
+            "CREATE PROCEDURE p() BEGIN SELECT 1; END `l`; SELECT 2; CREATE PROCEDURE q() BEGIN END END; SELECT 3;"
+        ),
+        vec![
+            "CREATE PROCEDURE p() BEGIN SELECT 1; END `l`",
+            "SELECT 2",
+            "CREATE PROCEDURE q() BEGIN END END",
+            "SELECT 3"
+        ]
+    );
+    // SQLite: END closes the trigger's block only right before the terminator
+    assert_eq!(
+        texts(
+            lite(),
+            "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT end FROM t; END\n;\nSELECT 2"
+        ),
+        vec![
+            "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT end FROM t; END",
+            "SELECT 2"
+        ]
+    );
+    // a statement head that isn't a routine: BEGIN inside it starts nothing (MySQL / SQLite)
+    for cfg in [my(), lite()] {
+        assert_eq!(
+            texts(
+                cfg,
+                "CREATE TABLE t (a int, b int) AS SELECT begin FROM x; CREATE INDEX i ON t (a); SELECT 1;"
+            ),
+            vec![
+                "CREATE TABLE t (a int, b int) AS SELECT begin FROM x",
+                "CREATE INDEX i ON t (a)",
+                "SELECT 1"
+            ]
+        );
+    }
+    // a routine kind after AS WITH / inside parentheses doesn't make a routine
+    assert_eq!(
+        texts(
+            lite(),
+            "CREATE x AS WITH trigger AS (SELECT 1) SELECT 1; SELECT 2; CREATE y (trigger) BEGIN x; SELECT 3;"
+        ),
+        vec![
+            "CREATE x AS WITH trigger AS (SELECT 1) SELECT 1",
+            "SELECT 2",
+            "CREATE y (trigger) BEGIN x",
+            "SELECT 3"
+        ]
+    );
+    // numbers and names after `.` are never keywords; strings / numbers after a pending BEGIN / END
+    assert_eq!(
+        texts(
+            ms(),
+            "SELECT 1.5, x.begin, 2e3; BEGIN SELECT 1; END; BEGIN 'x'; END 5; SELECT 2;"
+        ),
+        vec![
+            "SELECT 1.5, x.begin, 2e3",
+            "BEGIN SELECT 1; END",
+            "BEGIN 'x'; END 5",
+            "SELECT 2"
+        ]
+    );
+    // PostgreSQL: BEGIN ATOMIC with CASE … END; a dollar body after a pending BEGIN
+    assert_eq!(
+        texts(
+            pg(),
+            "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT CASE WHEN true THEN 1 END; END;\nBEGIN $$x$$; SELECT $1;"
+        ),
+        vec![
+            "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT CASE WHEN true THEN 1 END; END",
+            "BEGIN $$x$$",
+            "SELECT $1"
+        ]
+    );
+    // SQL Server: a module without BEGIN … END keeps its `;` up to the next GO line (or the end)
+    assert_eq!(
+        texts(
+            ms(),
+            "CREATE PROCEDURE p AS UPDATE t SET a=1; DELETE FROM t2;\nGO\nEXEC p;\nALTER TRIGGER g ON t AFTER INSERT AS SELECT 1; SELECT 2;"
+        ),
+        vec![
+            "CREATE PROCEDURE p AS UPDATE t SET a=1; DELETE FROM t2;",
+            "EXEC p",
+            "ALTER TRIGGER g ON t AFTER INSERT AS SELECT 1; SELECT 2;"
+        ]
+    );
+    // a view is no module: `;` ends it as before
+    assert_eq!(
+        texts(ms(), "CREATE VIEW v AS SELECT 1; SELECT 2;"),
+        vec!["CREATE VIEW v AS SELECT 1", "SELECT 2"]
+    );
+    // SQL Server: GO still ends everything, open block or not
+    assert_eq!(
+        texts(ms(), "BEGIN\n  SELECT 1;\nGO\nSELECT 2;"),
+        vec!["BEGIN\n  SELECT 1;", "SELECT 2"]
+    );
+    // no block rules: `;` only
+    assert_eq!(
+        texts(base(), "CREATE TRIGGER g BEGIN SELECT 1; END;"),
+        vec!["CREATE TRIGGER g BEGIN SELECT 1", "END"]
+    );
+}
+
+#[test]
+fn mysql_delimiter_takes_its_first_token() {
+    assert_eq!(
+        texts(
+            my(),
+            "DELIMITER // ignored\nSELECT 1; SELECT 2//\nDELIMITER\t;\nSELECT 3;"
+        ),
+        vec!["SELECT 1; SELECT 2", "SELECT 3"]
+    );
+    // a word ends at the delimiter
+    assert_eq!(
+        texts(my(), "DELIMITER $$\nSELECT abc$$SELECT 2$$"),
+        vec!["SELECT abc", "SELECT 2"]
+    );
 }

@@ -10,9 +10,6 @@
   flex-direction: column;
   padding: 64px 16px 12px;
 }
-.sheet.cap-stacked .cmp-pane {
-  padding-top: 102px;
-}
 .cmp-body {
   flex: 1;
   min-height: 0;

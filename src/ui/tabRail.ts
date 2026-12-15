@@ -12,6 +12,9 @@ import { dbLabel } from "./redis";
 import { getSettings, onSettingsChange, updateSettings } from "./settings";
 import type { CustomTabGroup, TabGroup, TabPlacement, TabSort } from "./settings";
 import { shortcutLabel } from "./keymap";
+import type { TopMeasure } from "./capsuleLayout";
+import { setTip } from "./capTipData";
+import type { TipContent, TipRow } from "./capTipData";
 import { CONN_COLORS, connColor } from "./sqlutil";
 import { store } from "./state";
 import type { TabPane } from "./tabs";
@@ -168,6 +171,9 @@ export class TabStrip {
   private collapsed: Set<string>;
   private q = "";
   private hiddenTop: TabPane[] = [];
+  /** Natural widths of the top tabs and of the "+N more" button, measured for the capsule fit. */
+  private topW: number[] = [];
+  private moreW = 70;
   private closeAll: (() => void) | null = null;
   private editing = false;
   /** Tab being renamed inline (closing it must not leave the strip frozen). */
@@ -538,6 +544,17 @@ export class TabStrip {
     return h("span", { class: "tab-src", style: `--c:${c};--cs:${soft(c, 0.16)}` }, cfg.name);
   }
 
+  /** The capsule's tooltip card of a top tab: the full name and where it points (capTip.ts). */
+  private tabTip(t: TabPane): TipContent {
+    const cfg = connOf(t);
+    const db = dbText(t);
+    const rows: TipRow[] = [];
+    if (cfg) rows.push({ k: "Source", v: cfg.name });
+    if (db) rows.push({ k: "Database", v: db });
+    if (t.statusHint) rows.push({ k: "Status", v: t.statusHint, tone: "warn" });
+    return { kind: t.kind === "console" ? (t.table ? "Table tab" : "Console tab") : kindLabel(t), name: this.nameOf(t), rows, hint: getSettings().tabs.sort === "manual" ? "Double-click to rename · drag to reorder" : "Double-click to rename" };
+  }
+
   private tooltip(t: TabPane): string {
     const cfg = connOf(t);
     const server = cfg ? DRIVER_LABELS[cfg.driver].split(" / ")[0] + (store.conns.get(t.connId)?.session?.serverVersion ? " " + store.conns.get(t.connId)?.session?.serverVersion : "") : "";
@@ -581,6 +598,7 @@ export class TabStrip {
         t.dirty ? h("span", { class: "tab-dirty", title: "Unsaved changes", "aria-label": "Unsaved changes" }) : null,
         close,
       );
+      setTip(tab, () => this.tabTip(t));
       tab.addEventListener("click", () => {
         if (t !== this.host.active()) this.host.activate(t);
       });
@@ -630,43 +648,83 @@ export class TabStrip {
   }
 
   /**
-   * Top placement: shows the tabs that fit the strip (the active one always) and moves the rest behind "+N more".
-   * Called by the shell after the capsule's own layout pass.
+   * Capsule fit (board AG): widths of the strip's parts with every tab shown, measured by the capsule layout while
+   * everything is natural. Zeros when the tabs are on the side.
    */
-  fitTop(): void {
+  measureTop(): TopMeasure {
+    const zero: TopMeasure = { active: 0, title: 0, badge: 0, others: 0, more: 0, place: 0 };
+    this.topW = [];
+    if (this.vertical) return zero;
+    const list = this.ordered();
+    const els = list.map((t) => this.els.get(t)?.[0]);
+    for (const el of els) el?.classList.remove("off");
+    this.moreBtn.hidden = true;
+    this.hiddenTop = [];
+    this.tabsEl.scrollLeft = 0;
+    this.topW = els.map((el) => el?.offsetWidth ?? 0);
+    const active = this.host.active();
+    const ai = active ? list.indexOf(active) : -1;
+    const ael = ai >= 0 ? els[ai] : undefined;
+    const aw = ael?.offsetWidth ?? 0;
+    const title = ael?.querySelector<HTMLElement>(".tab-title")?.offsetWidth ?? 0;
+    const src = ael?.querySelector<HTMLElement>(".tab-src");
+    const badge = src && src.offsetWidth > 0 ? src.offsetWidth + 7 : 0;
+    let others = 0;
+    let more = 0;
+    if (list.length > 1) {
+      others = Math.max(0, this.tabsEl.offsetWidth - aw);
+      this.moreBtn.textContent = `+${list.length - 1} more ▾`;
+      this.moreBtn.hidden = false;
+      this.moreW = this.moreBtn.offsetWidth;
+      this.moreBtn.hidden = true;
+      more = this.moreW + 2;
+    }
+    const place = this.placeTop.offsetWidth > 0 ? this.placeTop.offsetWidth + 2 : 0;
+    return { active: aw, title, badge, others, more, place };
+  }
+
+  /**
+   * Top placement: shows the tabs that fit `budget` px (the strip with its "+N more" button), the active one always
+   * (`activeW` wide, it may have been shortened), and moves the rest behind "+N more". `fold`: only the active tab,
+   * the others are listed in the capsule's ⋯ menu instead. Widths come from measureTop(); nothing is read here.
+   */
+  fitTop(budget: number, activeW: number, fold: boolean): void {
     if (this.vertical) return;
     const list = this.ordered();
     const tabs = list.map((t) => this.els.get(t)?.[0]).filter((x): x is HTMLElement => !!x);
     for (const el of tabs) el.classList.remove("off");
     this.moreBtn.hidden = true;
     this.hiddenTop = [];
-    if (tabs.length === 0) return;
-    if (this.tabsEl.scrollWidth <= this.tabsEl.clientWidth + 1) return;
-    // Reserve room for the "+N more" button, then fill greedily.
-    this.moreBtn.textContent = `+${list.length} more ▾`;
-    this.moreBtn.hidden = false;
-    const avail = this.tabsEl.clientWidth;
+    if (tabs.length === 0 || tabs.length !== list.length) return;
     const gap = 2;
-    const w = tabs.map((el) => el.offsetWidth);
+    const w = this.topW.length === list.length ? this.topW.slice() : tabs.map((el) => el.offsetWidth);
     const active = this.host.active();
     const ai = active ? list.indexOf(active) : -1;
+    if (ai >= 0) w[ai] = activeW;
+    const total = w.reduce((a, b) => a + b, 0) + gap * (w.length - 1);
+    if (!fold && total <= budget + 0.5) return;
     const shown = new Set<number>();
-    let used = 0;
-    for (let i = 0; i < list.length; i++) {
-      if (used + w[i] + (shown.size ? gap : 0) > avail) break;
-      used += w[i] + (shown.size ? gap : 0);
-      shown.add(i);
-    }
-    if (ai >= 0 && !shown.has(ai)) {
-      const order = [...shown].sort((a, b) => b - a);
-      for (const i of order) {
-        if (used + w[ai] + gap <= avail) break;
-        shown.delete(i);
-        used -= w[i] + gap;
+    if (fold) shown.add(ai >= 0 ? ai : 0);
+    else {
+      // Reserve room for the "+N more" button, then fill greedily.
+      const avail = budget - (this.moreW + gap);
+      let used = 0;
+      for (let i = 0; i < list.length; i++) {
+        if (used + w[i] + (shown.size ? gap : 0) > avail) break;
+        used += w[i] + (shown.size ? gap : 0);
+        shown.add(i);
       }
-      shown.add(ai);
+      if (ai >= 0 && !shown.has(ai)) {
+        const order = [...shown].sort((a, b) => b - a);
+        for (const i of order) {
+          if (used + w[ai] + gap <= avail) break;
+          shown.delete(i);
+          used -= w[i] + gap;
+        }
+        shown.add(ai);
+      }
+      if (shown.size === 0) shown.add(ai >= 0 ? ai : 0);
     }
-    if (shown.size === 0 && list.length) shown.add(ai >= 0 ? ai : 0);
     list.forEach((t, i) => {
       if (!shown.has(i)) {
         tabs[i].classList.add("off");
@@ -674,10 +732,16 @@ export class TabStrip {
       }
     });
     const n = this.hiddenTop.length;
-    this.moreBtn.hidden = n === 0;
+    this.moreBtn.hidden = fold || n === 0;
     this.moreBtn.textContent = `+${n} more ▾`;
     this.moreBtn.title = `${n} more tab${n === 1 ? "" : "s"} — ${shortcutLabel("jumpToTab")} to search all tabs`;
     this.tabsEl.scrollLeft = 0;
+  }
+
+  /** The searchable list of every tab, under `anchor` (the capsule's ⋯ menu uses it when "+N more" is folded). */
+  showAll(anchor: HTMLElement): void {
+    if (this.closeAll) this.closeAll();
+    else this.openAll(anchor);
   }
 
   private renderRail(): void {

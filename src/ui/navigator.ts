@@ -21,6 +21,9 @@ import { store } from "./state";
 import { connColor } from "./sqlutil";
 import { openTableSql, routineFallback, routineSkeleton, sequenceSql } from "./sqlTemplates";
 import { toast } from "./toast";
+import { setTip } from "./capTipData";
+import type { TipContent } from "./capTipData";
+import { DRIVER_LABELS } from "../types";
 
 const IS_MAC = /Mac/.test(navigator.userAgent);
 const MOD = IS_MAC ? "⌘" : "Ctrl+";
@@ -65,6 +68,9 @@ const REDIS_GOTO: [string, string] = ["Go to key", "Search keys…"];
 const KAFKA_GOTO: [string, string] = ["Go to topic or consumer group", "Search topics and groups…"];
 const dbNav = (name: string): string => `db ${name}`;
 
+/** A crumb label: the full name is kept in data-full; capsuleLayout.ts cuts it to fit (middle for names, end otherwise). */
+const crumbLabel = (name: string, middle: boolean, extra = ""): HTMLElement => h("span", { class: "crumb-label" + extra, "data-full": name, "data-ell": middle ? "middle" : "end" }, name);
+
 const OBJ_ICON: Record<ObjKind, string> = { table: "table", view: "view", materialized: "matview", function: "func", procedure: "proc", sequence: "seq" };
 
 export class Navigator {
@@ -107,7 +113,7 @@ export class Navigator {
     const e = pane ? store.conns.get(pane.connId) : undefined;
     this.el.hidden = store.list().length === 0;
     if (!pane || !e) {
-      this.el.append(this.seg("source", "Choose data source", [h("span", { class: "crumb-label" }, "Choose data source")], "Choose data source"));
+      this.el.append(this.seg("source", "Choose data source", [crumbLabel("Choose data source", false)], "Choose data source"));
       return;
     }
     const driver = e.config.driver;
@@ -117,14 +123,14 @@ export class Navigator {
         this.seg(
           "source",
           `Data source: ${e.config.name}`,
-          [dataBadge(e.config, "crumb-badge", 10), h("span", { class: "crumb-label" }, e.config.name), caret()],
+          [dataBadge(e.config, "crumb-badge", 10), crumbLabel(e.config.name, true), caret()],
           `Data source: ${e.config.name}`,
         ),
-        h("span", { class: "crumb-sep", "aria-hidden": "true" }, "›"),
+        h("span", { class: "crumb-sep", "aria-hidden": "true", "data-for": "obj" }, "›"),
       );
       const ol = pane.objectLabel;
       if (ol) {
-        this.el.append(this.seg("obj", `${ol.glyph === "topic" ? "Topic" : "Consumer group"}: ${ol.name}`, [h("span", { class: "crumb-glyph " + ol.glyph }, icon(ol.glyph, 13)), h("span", { class: "crumb-label mono" }, ol.name), caret()], `Switch topic or consumer group (current: ${ol.name})`));
+        this.el.append(this.seg("obj", `${ol.glyph === "topic" ? "Topic" : "Consumer group"}: ${ol.name}`, [h("span", { class: "crumb-glyph " + ol.glyph }, icon(ol.glyph, 13)), crumbLabel(ol.name, false, " mono"), caret()], `Switch topic or consumer group (current: ${ol.name})`));
       } else {
         this.el.append(this.seg("obj", KAFKA_GOTO[0], [icon("search", 12), h("span", { class: "crumb-goto" }, "Go to…")], KAFKA_GOTO[0], "goto"));
       }
@@ -137,17 +143,17 @@ export class Navigator {
       this.seg(
         "source",
         `Data source: ${e.config.name}`,
-        [dataBadge(e.config, "crumb-badge", 10), h("span", { class: "crumb-label" }, e.config.name), caret()],
+        [dataBadge(e.config, "crumb-badge", 10), crumbLabel(e.config.name, true), caret()],
         `Data source: ${e.config.name}`,
       ),
-      h("span", { class: "crumb-sep", "aria-hidden": "true" }, "›"),
-      this.seg("db", `Database: ${dbName}`, [icon("database", 12), h("span", { class: "crumb-label" }, dbName), caret()], `Database: ${dbName}`),
+      h("span", { class: "crumb-sep", "aria-hidden": "true", "data-for": "db" }, "›"),
+      this.seg("db", `Database: ${dbName}`, [icon("database", 12), crumbLabel(dbName, true), caret()], `Database: ${dbName}`),
     );
     if (driver === "postgres" || driver === "mssql") {
       const sch = pane.currentSchemaName() ?? "schema";
       this.el.append(
-        h("span", { class: "crumb-sep", "aria-hidden": "true" }, "›"),
-        this.seg("schema", `Schema: ${sch}`, [icon("schema", 12), h("span", { class: "crumb-label" }, sch), caret()], `Schema: ${sch}`),
+        h("span", { class: "crumb-sep", "aria-hidden": "true", "data-for": "schema" }, "›"),
+        this.seg("schema", `Schema: ${sch}`, [icon("schema", 12), crumbLabel(sch, false), caret()], `Schema: ${sch}`),
       );
     }
     const gotoTitle = redis ? "Go to key" : "Go to table, view or routine";
@@ -164,12 +170,42 @@ export class Navigator {
         "aria-label": aria,
         "aria-haspopup": "dialog",
         "aria-expanded": String(this.kind === kind),
+        "data-k": kind,
+        "data-cap": extra === "goto" ? "goto" : undefined,
         onclick: () => (this.kind === kind ? this.close(true) : void this.open(kind)),
       },
       ...kids,
     );
     this.segs.set(kind, b);
+    setTip(b, () => this.tipFor(kind, extra === "goto"));
     return b;
+  }
+
+  /** The card of a crumb: the full name, what it is, where it lives (capTip.ts). */
+  private tipFor(kind: NavKind, goto: boolean): TipContent | null {
+    const pane = this.pane;
+    const e = this.entry();
+    if (!pane || !e) return null;
+    const c = e.config;
+    const redis = c.driver === "redis";
+    const dbName = redis ? dbNav(pane.effectiveDatabase ?? "0") : (pane.effectiveDatabase ?? "database");
+    const sch = pane.currentSchemaName();
+    if (goto) return { kind: "Go to…", name: redis ? "Key" : c.driver === "kafka" ? "Topic or consumer group" : "Table, view or routine", hint: `Search ${c.driver === "kafka" ? c.name : dbName}` };
+    if (kind === "source") {
+      const ver = e.session?.serverVersion ? " " + e.session.serverVersion : "";
+      const host = c.host ? c.host + (c.port ? ":" + c.port : "") : (c.filePath ?? "");
+      const status = e.status === "connected" ? { v: "● connected", tone: "ok" as const } : e.status === "error" ? { v: "failed", tone: "warn" as const } : { v: e.status, tone: undefined };
+      return {
+        kind: "Data source",
+        name: c.name,
+        rows: [{ k: "Engine", v: DRIVER_LABELS[c.driver].split(" / ")[0] + ver }, ...(host ? [{ k: "Host", v: host }] : []), { k: "Status", v: status.v, tone: status.tone }],
+        hint: "Click to switch data source",
+      };
+    }
+    if (kind === "db") return { kind: "Database", name: dbName, rows: [{ k: "On", v: c.name }, ...(sch ? [{ k: "Schema", v: sch }] : [])], hint: "Click to switch database" };
+    if (kind === "schema") return { kind: "Schema", name: sch ?? "schema", rows: [{ k: "In", v: dbName }], hint: "Click to switch schema" };
+    const ol = pane.objectLabel;
+    return ol ? { kind: ol.glyph === "topic" ? "Topic" : "Consumer group", name: ol.name, rows: [{ k: "On", v: c.name }], hint: "Click to switch topic or consumer group" } : null;
   }
 
   /** Opens a switcher programmatically (e.g. a keyboard shortcut). */

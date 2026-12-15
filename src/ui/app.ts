@@ -6,19 +6,19 @@ import { DRIVER_LABELS } from "../types";
 import { confirmDialog } from "./confirm";
 import { ConsolePane } from "./console";
 import type { ConsoleHost } from "./console";
-import { openConnectionDialog, openImportDialog, openSettings } from "./dialogs";
+import { openConnectionDialog, openDuplicateSource, openExportSources, openImportDialog, openImportSources, openSettings, placeDuplicate } from "./dialogs";
 import { brandMark, clear, copyText, errMsg, h, icon } from "./dom";
 import { Explorer } from "./explorer";
 import type { OpenConsoleOpts } from "./explorer";
 import { HistoryPanel } from "./history";
 import type { SavedController } from "./savedUi";
-import { GroupPane } from "./kafkaGroup";
+import type { GroupPane } from "./kafkaGroup";
 import { SessionsPane } from "./sessionsPane";
 import type { PerfPane } from "./perfPane";
 import type { Section as PerfSection } from "./perfSql";
 import { sourceFlags } from "./perfSettings";
 import { prodOptions } from "./prodSafety";
-import { TopicPane } from "./kafkaTopic";
+import type { TopicPane } from "./kafkaTopic";
 import { KeyPane } from "./keyView";
 import type { KeyHost } from "./keyView";
 import type { TabPane } from "./tabs";
@@ -31,7 +31,10 @@ import { addPaletteItems, isPaletteOpen, openPalette } from "./palette";
 import type { PaletteItem } from "./palette";
 import { pickCrossSources } from "./crossSource";
 import { FED_DRIVERS } from "./federation";
-import { closeMenu } from "./menu";
+import { closeMenu, showMenu } from "./menu";
+import type { MenuItem } from "./menu";
+import type { CapsuleLayout } from "./capsuleLayout";
+import type { TipHost } from "./capTip";
 import { openTableSql } from "./sqlTemplates";
 import { openVaultProfiles } from "./vaultLazy";
 import { openSshProfilesDialog } from "./sshDialog";
@@ -47,7 +50,6 @@ import { getSettings, onSettingsChange, updateSettings } from "./settings";
 import { RestoredPane, WorkspaceSaver, loadWorkspace } from "./workspace";
 import { initSqlFiles, openSqlFile, runSqlFileFlow } from "./sqlFiles";
 import { initHelp, isHelpOpen, openHelp } from "./help";
-import { maybeStartTour, startTour } from "./tour";
 import { checkForUpdates, initUpdates, setBeforeRestart } from "./updates";
 import { initDataTools } from "./dataTools";
 import { importData, openDesigner, showDdl } from "./dataActions";
@@ -88,6 +90,10 @@ async function waitWhileConnecting(id: string): Promise<void> {
   }
 }
 
+/** Kafka topic / group tabs load their code on first use (kafkaTopic.ts, kafkaGroup.ts); a restored placeholder has the same kind. */
+const isTopicPane = (t: TabPane): t is TopicPane => !(t instanceof RestoredPane) && t.kind === "topic";
+const isGroupPane = (t: TabPane): t is GroupPane => !(t instanceof RestoredPane) && t.kind === "group";
+
 export class App {
   private tabs: TabPane[] = [];
   private active: TabPane | null = null;
@@ -114,7 +120,8 @@ export class App {
   private shell!: HTMLElement;
   private capsule!: HTMLElement;
   private sheetEl!: HTMLElement;
-  private capFitQueued = false;
+  private capLayout: CapsuleLayout | null = null;
+  private btnOvf!: HTMLButtonElement;
   private sidebarHidden = false;
   /** Focus before the ☰ menu opened (its Edit commands act on it). */
   private menuFocus: HTMLElement | null = null;
@@ -132,6 +139,9 @@ export class App {
       openConsole: (id, o) => void this.openConsole(id, o),
       addConnection: () => this.addConnection(),
       importDataGrip: () => this.importDataGrip(),
+      importSources: () => this.importSources(),
+      exportSources: (ids) => openExportSources(ids),
+      duplicateConnection: (id) => this.duplicateSource(id),
       editConnection: (id) => this.editConnection(id),
       deleteConnection: (id) => void this.deleteConnection(id),
       copy: (t) => void copyText(t).then(() => toast("Copied to clipboard", "ok")),
@@ -150,7 +160,7 @@ export class App {
       openGroup: (id, group) => void this.openGroup(id, group),
       produceTo: (id, topic) => void this.openTopic(id, topic, true),
       topicDeleted: (id, topic) => {
-        for (const t of this.tabs.filter((x) => x instanceof TopicPane && x.matches(id, topic))) void this.closeTab(t);
+        for (const t of this.tabs.filter((x) => isTopicPane(x) && x.matches(id, topic))) void this.closeTab(t);
       },
       toggleHistory: () => this.toggleHistory(),
       openPalette: () => this.openCommandPalette(),
@@ -159,6 +169,10 @@ export class App {
       openSessions: (id) => void this.openSessions(id),
       openPerformance: (id) => void this.openPerformance(id),
       openHelp: () => openHelp(),
+      activeConsoleTarget: () => {
+        const c = this.activeConsole();
+        return c ? { connId: c.connId, database: c.effectiveDatabase, schema: c.currentSchemaName(), table: c.table } : null;
+      },
     });
     this.navigator = new Navigator({
       sheet: () => this.shell.querySelector<HTMLElement>(".sheet") ?? this.root,
@@ -336,6 +350,32 @@ export class App {
     return this.active instanceof ConsolePane ? this.active : null;
   }
 
+  /** v0.26 (board AF): Import data sources › From DataTrip file… (the DataGrip tab opens the DataGrip dialog). */
+  private importSources(): void {
+    openImportSources({
+      openDataGrip: () => this.importDataGrip(),
+      onImported: (ids) => {
+        if (ids.length) this.selectedConn = ids[0];
+        this.renderTabs();
+        this.renderEmpty();
+      },
+    });
+  }
+
+  /** v0.26 (board AF): Duplicate… — a dialog, never a silent copy; the copy is not connected. */
+  private duplicateSource(id: string | null): void {
+    if (!id || !store.conns.has(id)) {
+      toast("Select a data source first", "info");
+      return;
+    }
+    openDuplicateSource(id, (copyId, openEdit) => {
+      void placeDuplicate(id, copyId).then(() => {
+        this.selectedConn = copyId;
+        if (openEdit) this.editConnection(copyId);
+      });
+    });
+  }
+
   private importDataGrip(initialText = ""): void {
     if (document.querySelector(".import-dialog")) return;
     openImportDialog((n) => {
@@ -388,7 +428,7 @@ export class App {
     }
     this.wsReady = loaded;
     // First launch: the welcome tour (once; Help › Welcome tour restarts it).
-    maybeStartTour();
+    void import("./tour").then((m) => m.maybeStartTour());
     this.pruneHistory();
     let prev = getSettings().data;
     onSettingsChange((st) => {
@@ -436,8 +476,8 @@ export class App {
       if (t instanceof RestoredPane) tabs.push({ ...t.saved, key, name });
       else if (t instanceof ConsolePane) tabs.push({ kind: "console", key, name, connId: t.connId, title: t.title, database: t.database, console: t.snapshot() });
       else if (t instanceof KeyPane) tabs.push({ kind: "key", key, name, connId: t.connId, title: t.key, database: t.effectiveDatabase, keyType: t.keyType });
-      else if (t instanceof TopicPane) tabs.push({ kind: "topic", key, name, connId: t.connId, title: t.topic, database: null });
-      else if (t instanceof GroupPane) tabs.push({ kind: "group", key, name, connId: t.connId, title: t.groupId, database: null });
+      else if (isTopicPane(t)) tabs.push({ kind: "topic", key, name, connId: t.connId, title: t.topic, database: null });
+      else if (isGroupPane(t)) tabs.push({ kind: "group", key, name, connId: t.connId, title: t.groupId, database: null });
       else if (t instanceof SessionsPane) tabs.push({ kind: "sessions", key, name, connId: t.connId, title: t.title, database: null, sessions: t.snapshot() });
       else if (t instanceof DdlPane) tabs.push({ kind: "ddl", key, name, connId: t.connId, title: t.title, database: t.target.database, ddl: t.snapshot() });
     }
@@ -529,8 +569,8 @@ export class App {
     const s = p.saved;
     let next: TabPane;
     if (p.kind === "key") next = new KeyPane(p.connId, s.database ?? store.conns.get(p.connId)?.defaultDb ?? "0", s.title, this.keyHost, s.keyType ?? "");
-    else if (p.kind === "topic") next = new TopicPane(p.connId, s.title);
-    else next = new GroupPane(p.connId, s.title);
+    else if (p.kind === "topic") next = new (await import("./kafkaTopic")).TopicPane(p.connId, s.title);
+    else next = new (await import("./kafkaGroup")).GroupPane(p.connId, s.title);
     this.tabs[i] = next;
     this.strip.replace(p, next);
     p.el.replaceWith(next.el);
@@ -562,6 +602,11 @@ export class App {
       { class: "cap-icon", type: "button", title: `Saved queries (${shortcutLabel("savedQueries")})`, "aria-label": "Saved queries", "aria-pressed": "false", onclick: () => this.savedCmd("savedQueries") },
       icon("bookmark", 16),
     );
+    this.btnOvf = h(
+      "button",
+      { class: "cap-icon cap-ovf", type: "button", title: "More controls", "aria-label": "More controls", "aria-haspopup": "menu", hidden: true, onclick: () => this.openOverflow() },
+      icon("dots", 16),
+    );
     const capsule = h(
       "div",
       { class: "capsule", role: "toolbar", "aria-label": "Console" },
@@ -571,6 +616,7 @@ export class App {
       this.navigator.el,
       this.capSep2,
       this.capActions,
+      this.btnOvf,
       this.btnHistory,
       this.btnSaved,
     );
@@ -624,7 +670,39 @@ export class App {
 
     this.sheetEl = sheet;
     this.strip.mount(sheet);
-    new ResizeObserver(() => this.fitCapsule()).observe(sheet);
+    // The capsule fit and the tooltip card load right after the first paint (keeps the first download small).
+    let tips: TipHost | null = null;
+    const loadTips = (replay: (t: TipHost) => void): void => {
+      if (tips) return replay(tips);
+      void import("./capTip").then((m) => {
+        tips ??= new m.TipHost(capsule, () => this.sheetEl);
+        replay(tips);
+      });
+    };
+    const first = { over: true, focus: true };
+    capsule.addEventListener("pointerover", (e) => {
+      if (first.over && e.pointerType !== "touch") {
+        first.over = false;
+        loadTips((t) => t.over(e.target));
+      }
+    });
+    capsule.addEventListener("focusin", (e) => {
+      if (first.focus) {
+        first.focus = false;
+        loadTips((t) => t.focus(e.target));
+      }
+    });
+    void import("./capsuleLayout").then((m) => {
+      this.capLayout = new m.CapsuleLayout({
+        capsule,
+        wrap: sheet.querySelector<HTMLElement>(".cap-wrap") ?? capsule,
+        crumbs: () => this.navigator.el,
+        strip: this.strip,
+        overflow: this.btnOvf,
+        contentChanged: () => tips?.sync(),
+      });
+      this.capLayout.invalidate();
+    });
     this.shell = h("div", { class: "shell" }, this.explorer.el, sheet);
     this.applySidebar();
     clear(this.root);
@@ -632,19 +710,23 @@ export class App {
     this.explorer.render();
   }
 
-  /** Single-line capsule when it fits; otherwise breadcrumb on its own second row. */
+  /** The capsule's content changed: it is measured and fitted again at the next frame (one line at every width). */
   private fitCapsule(): void {
-    if (this.capFitQueued) return;
-    this.capFitQueued = true;
-    requestAnimationFrame(() => {
-      this.capFitQueued = false;
-      this.capsule.classList.remove("stacked");
-      const over = this.capsule.scrollWidth > this.capsule.clientWidth + 1;
-      this.capsule.classList.toggle("stacked", over);
-      this.sheetEl.classList.toggle("cap-stacked", over);
-      // Tabs on top: show the ones that fit, the rest go behind "+N more".
-      this.strip.fitTop();
-    });
+    this.capLayout?.invalidate();
+  }
+
+  /** ⋯ at the end of the controls: what the capsule folded, still one click away (the shortcuts keep working). */
+  private openOverflow(): void {
+    const fold = this.capLayout?.folded ?? { ids: [], tabs: false };
+    const r = this.btnOvf.getBoundingClientRect();
+    const items: MenuItem[] = [];
+    if (fold.tabs) items.push({ label: "All tabs", icon: "layers", hint: shortcutLabel("jumpToTab"), onClick: () => this.strip.showAll(this.btnOvf) });
+    const own = this.active?.foldedMenu?.(new Set(fold.ids)) ?? [];
+    if (fold.tabs && own.length) items.push({ sep: true });
+    items.push(...own);
+    if (items.length === 0) return;
+    this.btnOvf.classList.add("on");
+    showMenu(Math.max(8, r.right - 240), r.bottom + 8, items, { minWidth: 240, onClose: () => this.btnOvf.classList.remove("on") });
   }
 
   private applySidebar(): void {
@@ -868,7 +950,8 @@ export class App {
       return;
     }
     if (restored) await this.materialize(restored);
-    let pane = this.tabs.find((t): t is TopicPane => t instanceof TopicPane && t.matches(connId, topic));
+    const { TopicPane } = await import("./kafkaTopic");
+    let pane = this.tabs.find((t): t is TopicPane => isTopicPane(t) && t.matches(connId, topic));
     if (!pane) {
       pane = new TopicPane(connId, topic);
       this.tabs.push(pane);
@@ -943,7 +1026,8 @@ export class App {
       this.activate(restored);
       return;
     }
-    let pane = this.tabs.find((t): t is GroupPane => t instanceof GroupPane && t.matches(connId, groupId));
+    const { GroupPane } = await import("./kafkaGroup");
+    let pane = this.tabs.find((t): t is GroupPane => isGroupPane(t) && t.matches(connId, groupId));
     if (!pane) {
       pane = new GroupPane(connId, groupId);
       this.tabs.push(pane);
@@ -1199,6 +1283,15 @@ export class App {
       case "importDataGrip":
         this.importDataGrip();
         return;
+      case "importSources":
+        this.importSources();
+        return;
+      case "exportSources":
+        openExportSources(null);
+        return;
+      case "duplicateSource":
+        this.duplicateSource(this.active?.connId ?? this.selectedConn);
+        return;
       case "vaultProfiles":
         openVaultProfiles();
         return;
@@ -1285,7 +1378,7 @@ export class App {
         openDesigner(null, false);
         return;
       case "welcomeTour":
-        startTour();
+        void import("./tour").then((m) => m.startTour());
         return;
       case "signOut":
         // v0.21: unsaved SQL files are asked about first (board Y)
@@ -1503,6 +1596,9 @@ export class App {
     act("newConsole", "New console", "terminal", k("newConsole"));
     act("newConnection", "New connection…", "plus", "", "data source add");
     act("importDataGrip", "Import from DataGrip…", "download", "", "data sources");
+    act("importSources", "Import data sources", "download", "", "datatrip file json connections restore share");
+    act("exportSources", "Export data sources", "upload", "", "datatrip file json connections backup share");
+    act("duplicateSource", curName ? `Duplicate data source ${curName}…` : "Duplicate data source…", "copy", k("duplicateSource"), "copy clone connection", !cur);
     act("vaultProfiles", "Vault profiles…", "key", "", "token oidc hashicorp");
     act("sshProfiles", "SSH configurations…", "server", "", "tunnel jump host");
     act("queryHistory", "Query history", "clock", formatBinding("Mod-Shift-H"), "recent statements");
@@ -1620,7 +1716,10 @@ export class App {
           { id: "showDiagram", label: "Show diagram", hint: k("showDiagram") },
           { id: "compareSchemas", label: "Compare schemas…" },
           sep,
+          { id: "importSources", label: "Import data sources from DataTrip file…" },
           { id: "importDataGrip", label: "Import from DataGrip…" },
+          { id: "exportSources", label: "Export data sources…" },
+          { id: "duplicateSource", label: "Duplicate data source…", hint: k("duplicateSource") },
           { id: "vaultProfiles", label: "Vault profiles…" },
           { id: "sshProfiles", label: "SSH configurations…" },
           sep,
@@ -1756,6 +1855,11 @@ export class App {
         // v0.24: no default binding; a user binding opens the current data source's Performance tab
         e.preventDefault();
         this.runCommand("performance");
+        return;
+      case "duplicateSource":
+        // v0.26: no default binding (board AF); a user binding opens Duplicate for the current data source
+        e.preventDefault();
+        this.runCommand("duplicateSource");
         return;
       case "runStatement":
       case "runAll":

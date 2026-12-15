@@ -49,7 +49,7 @@ Passwords are stored in the system keychain (macOS Keychain, Windows Credential 
 ## Features (v1)
 
 - **Connections** with passwords stored in the OS keychain (never in the connection file).
-- **Schema explorer** showing schemas, tables, views, columns and primary keys.
+- **Schema explorer** showing schemas, tables, views, columns and primary keys: indent guides, one icon and tint per kind, count pills, muted row estimates, a pinned ancestor header (data source, path, parent) in deep trees, Collapse all / Reveal; a click selects a table, the chevron or → expands it, double-click or Enter opens its data.
 - **SQL editor** with schema-aware autocomplete (CodeMirror 6) and **Format SQL** for the selection or the statement at the cursor (PostgreSQL, MySQL, SQLite and SQL Server dialects).
 - **Statement-at-cursor execution**: run the statement under the cursor, or run the whole script.
 - **Results grid** that stays responsive on large result sets (virtualized), with in-place editing of rows.
@@ -60,6 +60,7 @@ Passwords are stored in the system keychain (macOS Keychain, Windows Credential 
 - **Auto-reconnect**: when a connection drops, read-only statements are reconnected and re-run once; other statements show the error with a Reconnect button.
 - **Export** of query results to CSV or JSON.
 - **Import from DataGrip**: paste copied data-source settings (`#DataSourceSettings#`) or pick a project's `.idea/dataSources.xml`.
+- **Duplicate, export and import data sources**: Duplicate… copies a data source (the password only when you ask, into the copy's own keychain entry; PROD stays PROD). Export writes a readable `.datatrip-sources.json` with no passwords — or, opt-in, passwords encrypted with a passphrase (scrypt + AES-256-GCM). Import skips identical data sources, keeps same-name ones as “(imported)”, validates the file strictly and never connects.
 - **HashiCorp Vault authentication**: token from `~/.vault-token`, `VAULT_TOKEN` or the keychain; KV v1/v2 and dynamic database credentials.
 - **Command palette** (Cmd+K / Ctrl+K): every action with its shortcut, plus your data sources, the tables the explorer has loaded and the open tabs; fuzzy filter, arrow keys, Enter to run.
 - **App menu**: a native menu bar on macOS (DataTrip, File, Edit, View, Console, Window, Help; Settings… sits under DataTrip); on Windows and Linux the same menus open from the ☰ button at the left of the tab bar. A toolbar at the bottom of the sidebar opens Settings, Vault profiles, SSH configurations, Query history and Import from DataGrip.

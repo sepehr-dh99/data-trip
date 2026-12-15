@@ -35,6 +35,10 @@ pub struct Config {
     /// Opt-in: let users connect to private, loopback and link-local addresses (default deny).
     #[serde(default)]
     pub allow_private_networks: bool,
+    /// v0.26 admin policy: users may export their saved passwords (passphrase-encrypted) in a data source file and
+    /// import passwords from one. Default off: exported files never contain passwords and imported ones are ignored.
+    #[serde(default)]
+    pub allow_password_export: bool,
     /// Proxies (IP or CIDR) whose `X-Forwarded-For` header names the client. Default: none.
     #[serde(default)]
     trusted_proxies: Vec<String>,

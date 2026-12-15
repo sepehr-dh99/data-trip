@@ -685,7 +685,8 @@ Backend `src-tauri/src/sqlfile.rs` (commands registered as `sqlfile::…`, state
 - **run_sql_file**: SQL drivers only. A blocking thread reads the file line by line (never whole), splits it
   (`sqlfile::Splitter`: '…' / "…" / `…` / [..] quotes, -- and nested /* */ comments, PostgreSQL `$tag$` bodies and
   E'…', MySQL backslash escapes, `#` comments, `/*! … */` kept as content, client `DELIMITER x`; SQL Server lines
-  `GO` / `GO n` end a batch, and a file containing GO is split on GO only), counts the statements in a first pass,
+  `GO` / `GO n` end a batch, and a file containing GO is split on GO only; 0.7.0: a `;` inside an open BEGIN … END
+  block is part of the statement — see "0.7.0 — compound statements"), counts the statements in a first pass,
   then streams them through a channel. Each statement runs with `Session::execute(sql, 1)` (no history). Options
   `SqlRunOptions { stopOnError, batchTx: number|null (statements per transaction; null/0 = auto-commit), singleTx }`:
   DataTrip sends `begin_sql` / `commit_sql` around batches (or the whole file); a failure inside a transaction rolls
@@ -1632,7 +1633,8 @@ unchanged. Pure logic with node tests (`node scripts/test-sqlsplit.mjs`): `src/s
   check (one SELECT). Redis / Kafka consoles keep one ▶ per command line. Callers without options (SQL file
   statement counts, `console.ts` drag and drop) split on `;` only, as before.
 - **`;` is unchanged**: a `;` (outside strings, quoted names, comments, `$tag$` bodies, `[…]`) always ends a statement
-  exactly as before; blank lines only split *inside* what `;` leaves together.
+  exactly as before (0.7.0: except inside a BEGIN … END block / under a MySQL `DELIMITER`); blank lines only split
+  *inside* what `;` leaves together.
 - **A blank-line split** happens at a run of whitespace containing ≥ 2 line breaks (at least one whitespace-only
   line; comments around it are fine, blank lines inside a comment / string don't count) after the statement has
   content, only when **all** of these hold:
@@ -1660,8 +1662,7 @@ unchanged. Pure logic with node tests (`node scripts/test-sqlsplit.mjs`): `src/s
      ELSIF ELSEIF WHILE RETURN RETURNS DIV MOD TEMP TEMPORARY MATERIALIZED VIEW FETCH FILTER WITHIN OUTPUT
      DISTINCTROW; also `DUPLICATE KEY` / `NO KEY` (→ UPDATE), `END TRY` (→ BEGIN CATCH). Not: `DEFAULT VALUES`, and ON
      after `=` or in a SET / PRAGMA statement (`SET NOCOUNT ON`). A word after `.` is a name, never a keyword;
-  5. not a SQL Server `GO` line: a statement whose last line is `GO` / `GO n` (alone at its line start) never splits
-     there — GO lines stay inside the statement text as before (the console doesn't split batches on GO);
+  5. (0.7.0: SQL Server `GO` / `GO n` lines end the statement themselves — "0.7.0 — compound statements");
   6. the first token after the blank lines (comments skipped) starts a statement in the dialect:
      - all: SELECT WITH INSERT UPDATE DELETE CREATE ALTER DROP VALUES BEGIN COMMIT ROLLBACK SAVEPOINT RELEASE EXPLAIN;
      - PostgreSQL also MERGE TRUNCATE GRANT REVOKE COMMENT ANALYZE VACUUM SET SHOW START CALL EXECUTE PREPARE
@@ -1685,13 +1686,8 @@ unchanged. Pure logic with node tests (`node scripts/test-sqlsplit.mjs`): `src/s
      after an object kind / COLUMN / CONSTRAINT (`DROP TABLE ↵ IF EXISTS`); MySQL: SELECT / WITH / VALUES / TABLE /
      REPLACE never split from a CREATE TABLE that has no query / LIKE yet (`CREATE TABLE t (…) SELECT …`). TABLE and
      DESC are not statement starts (ORDER BY x ↵ DESC).
-- **Blocks**: BEGIN opens a block — PostgreSQL only `BEGIN ATOMIC`; MySQL only inside a routine / an open block /
-  after a `label:`; SQLite only in a trigger / open block; SQL Server and generic unless followed by TRANSACTION, TRAN,
-  WORK, DEFERRED, IMMEDIATE, EXCLUSIVE, ISOLATION, READ, DISTRIBUTED, DIALOG, CONVERSATION (or `;`). Open BEGIN blocks
-  carry past `;` (a procedure body with `;`s keeps its blank lines together until its END); CASE counts within its
-  statement. END closes the innermost CASE, else BEGIN; END CASE closes a CASE; END IF / LOOP / WHILE / REPEAT / FOR /
-  CONVERSATION close nothing counted. A MySQL `DELIMITER x` line (x ≠ `;`, at a line start) turns blank-line splitting
-  off until `DELIMITER ;` (the text is still split on `;` exactly as before).
+- **Blocks** (0.7.0: they also keep `;` inside the statement — "0.7.0 — compound statements"): no blank-line split
+  inside an open BEGIN … END block or CASE … END, nor while a MySQL client `DELIMITER` other than `;` is active.
 - **The split**: the first statement ends at its last token / trailing comment before the blank run (`terminated:
   false`, `endWithTerminator = end`); the next starts at the first non-whitespace after it (a comment there is its
   leading comment), its ▶ on its first non-comment line (`contentStart`, v0.20). Run at the cursor on the blank lines
@@ -1699,7 +1695,8 @@ unchanged. Pure logic with node tests (`node scripts/test-sqlsplit.mjs`): `src/s
   the gutter highlights no statement there (`activeRunStmt`).
 - **Incremental**: `Statement` gains `decidedBy` (the text before it decided the statement and its following boundary;
   `endWithTerminator` for a `;`, past the next statement's first token(s) for blank lines, length + 1 for the last) and
-  `carry` (open BEGIN blocks × 2 + 1 for an active DELIMITER, after the `;`). `resplitStatements` keeps the statements
+  `carry` (0.7.0: the active MySQL client delimiter after the terminator when it isn't `;`, else ""; blocks never
+  cross a boundary). `resplitStatements` keeps the statements
   with `decidedBy ≤ change.fromA`, resumes at the boundary after them (after the `;` with its carry, or at the next
   statement's start with neutral state) and stops at the first boundary after the change that was an old boundary with
   the same state. Equal to a full split (randomized edit tests per dialect); a plain full split costs about the same
@@ -2184,8 +2181,10 @@ MigrationScript { text, lines: { text, kind }[], statements: string[], statement
 - Dialects: PostgreSQL `SET search_path TO <target>, public` (+ `check_function_bodies = false` when routines are
   created), `BEGIN` / `COMMIT`, names qualified with the target schema; MySQL `USE`, no transaction, `MODIFY COLUMN`
   with the full definition (the target's column comment kept), `AFTER` for added columns, bodies with `;` between
-  `DELIMITER $$` lines in the text (`statements` without them); SQL Server `BEGIN TRANSACTION`, modules with
-  `EXEC sp_executesql N'CREATE OR ALTER …'` (target schema), `DEFAULT … FOR`; SQLite `PRAGMA foreign_keys = OFF`
+  `DELIMITER $$` lines in the text (`statements` without them; 0.7.0: both the console's Run all and Run SQL file split
+  the text into exactly `statements`); SQL Server `BEGIN TRANSACTION`, modules with
+  `CREATE OR ALTER …` (target schema) each in its own batch — a `GO` line before and after, as SSMS scripts them (0.7.0;
+  before: `EXEC sp_executesql N'…'`), `DEFAULT … FOR`; SQLite `PRAGMA foreign_keys = OFF`
   around the transaction, table rebuild (create `<t>_new` from the source text → copy common columns → drop →
   rename → indexes and triggers of the table), `PRAGMA foreign_key_check` after.
 - The script only opens in a console on the target (`openConsole` with `title: "migration.sql"`); the console's
@@ -2256,3 +2255,177 @@ refreshed (`store.onSchema`).
   `goTo`: explorer (default) or DDL; ⌘B stays Toggle sidebar. Keys: `quickFix` ⌥↵ (keymap), fixed ⌥⇧↵ (apply first fix)
   and ⇧F6 (rename alias); ⌥⌘D on a name in the editor shows that table's DDL.
 - Initial web bundle: ≈560 bytes gzip of hooks; everything else is in the lazy chunk.
+
+## 0.7.0 — compound statements (splitters)
+
+Bug (release blocker): both statement splitters cut at every `;` outside strings / comments, so a routine or trigger
+body with several statements (schema-compare migrations: MySQL / MariaDB procedures, functions, triggers, events;
+SQLite triggers; PostgreSQL `BEGIN ATOMIC`) was sent in fragments — the script failed part-way (MySQL: half-applied,
+DDL commits on its own) and fragments of the body could run on their own. The console also sent `DELIMITER $$` lines
+to the server. Fixed in both splitters with the same rules: `src/sqlsplit.ts` (console: Run all, run at cursor, the
+gutter, selections — whenever `SplitOptions.dialect` is set, i.e. `splitOptionsFor`) and
+`crates/datatrip-core/src/script_split.rs` (Run SQL file; `SplitConfig.blocks: Blocks`, set by
+`SplitConfig::for_driver`). Callers without a dialect (SQL file statement counts, drag and drop) still split on `;` only.
+
+- **Tokens**: words, quoted names / strings / dollar bodies (opaque), punctuation; comments and whitespace skipped. A
+  word right after `.` is a name, never a keyword. Digit- / `$`-led words are numbers.
+- **Routine head**: the statement starts with CREATE / ALTER and, at parenthesis depth 0 and before an object kind
+  (TABLE, VIEW, INDEX, …) settles it, has TRIGGER / FUNCTION / PROCEDURE / PROC / EVENT / RULE / PACKAGE (DEFINER = …,
+  OR REPLACE, TEMP … may come before). `… AS WITH` before that ends the head.
+- **BEGIN** opens a block, decided by the next token: never before the terminator or TRANSACTION, TRAN, WORK, DEFERRED,
+  IMMEDIATE, EXCLUSIVE, ISOLATION, READ, DISTRIBUTED, DIALOG, CONVERSATION (transactions: `BEGIN;`, `BEGIN WORK`,
+  `BEGIN IMMEDIATE`, `BEGIN TRAN` …); PostgreSQL: only `BEGIN ATOMIC`; MySQL / MariaDB: in a routine head, an open
+  block, after `label:`, or `BEGIN NOT ATOMIC`; SQLite: in a trigger (routine head) or an open block; SQL Server:
+  always (IF … BEGIN … END, BEGIN TRY … END TRY are blocks).
+- **SQL Server batches**: a line holding only `GO` / `GO n` (any case, outside strings / comments / `[names]`) ends the
+  statement — open block or not — and belongs to none (console too; before 0.7.0 the console kept GO lines in the
+  text). A **module** — the routine head is PROC / PROCEDURE / FUNCTION / TRIGGER (CREATE, CREATE OR ALTER, ALTER) —
+  is never ended by `;`: it runs to the next GO line or the end, as T-SQL compiles a module's body to the end of its
+  batch (`CREATE PROCEDURE p AS UPDATE t SET a = 1; DELETE FROM t2;` is one statement: the DELETE is part of p, never
+  run on its own). Views / other statements end at `;` as before. Run SQL file then sends a file that has GO lines
+  batch by batch (unchanged).
+- **CASE** opens a CASE (not `END CASE`). **END** is decided by the next token: END CASE closes a CASE; END IF / LOOP /
+  WHILE / REPEAT / FOR / CONVERSATION close nothing; otherwise END closes the innermost CASE, or the innermost block —
+  PostgreSQL, SQL Server: always (END is reserved); SQLite: only right before the terminator (`END;`, the end);
+  MySQL / MariaDB: right before the terminator or `END label` + terminator (END is not reserved there:
+  `SELECT start, end FROM t` inside a body stays a name).
+- **`;`** ends the statement only when no block is open (open CASEs alone don't hold it; they are reset at the
+  boundary). Blocks never cross a boundary.
+- **MySQL `DELIMITER x`** (client command): a line whose first word is DELIMITER, followed by blanks and an argument,
+  when no statement has started (comments before it belong to no statement; console: blank lines before it end the
+  statement above). x = the first whitespace-separated token (the rest of the line is ignored); the line is never
+  sent. While x ≠ `;`, x (outside quotes / comments; a word ends where x starts: `END$$`) always ends the statement —
+  open block or not, exactly as the mysql client — and `;` is ordinary text. `DELIMITER ;` restores `;`.
+- **Unbalanced / malformed** (conservative): an unclosed block keeps the rest of the text (up to a client delimiter or
+  GO line) in that one statement — the server rejects it as a whole and no body fragment runs on its own; extra ENDs
+  close nothing. Known limits: an END used as a plain name right before `;` inside a MySQL / SQLite body (`SELECT a, end;`)
+  closes the block early — quote it; a BEGIN used as a name inside a body opens a block (the rest stays together);
+  a T-SQL module without a GO after it swallows the statements below it (as in T-SQL: they'd be part of its body —
+  the console shows one ▶ for all of it); PostgreSQL CREATE RULE with several parenthesized actions isn't recognised.
+- **Tests**: shared golden corpus `scripts/fixtures/split-corpus.txt` (13 cases × dialects) run by both
+  `scripts/test-sqlsplit.mjs` (with and without blank-line rules) and `script_split_tests.rs` (fed line by line);
+  per-splitter unit tests; incremental re-split through DELIMITER blocks. Real databases:
+  `crates/datatrip-core/tests/sql_compound_migration.rs` builds the objects on MySQL / MariaDB / SQLite / PostgreSQL /
+  SQL Server (a procedure and a trigger with two-statement bodies, no BEGIN … END),
+  generates the schema-compare migration, checks the Run SQL file splitter yields exactly `script.statements`, runs it
+  with `run_sql_file`, then: no failures, rows unchanged, re-compare empty, objects work (CALL / trigger / function).
+  The same test keeps the golden migrations `scripts/fixtures/migration-compound-{mysql,sqlite,postgres,mssql}.sql` current
+  (`DATATRIP_BLESS=1`); `scripts/emit-sql-fixtures.mjs` splits them with the console splitter (`ts-compound.jsonl`:
+  objects created, no row changed; objects work) — `__datatrip_ns__` in fixture statements is the test namespace.
+- **UI**: schema compare's footer and help no longer send MySQL / SQLite users to Run SQL file.
+
+
+## v0.26 — data source Duplicate / Export / Import (board AF · Explorer tree)
+
+Pure: `crates/datatrip-core/src/source_transfer.rs` (file format, strict parse, classify, plan) and `source_crypto.rs`
+(passphrase encryption). I/O: `source_ops.rs`. Desktop adapter `src-tauri/src/sources.rs`; hosted operations in
+`src-web/src/operations.rs`. No SQL is built or run; nothing connects.
+
+### Commands (camelCase args)
+
+| Command | Args | Returns |
+| --- | --- | --- |
+| `duplicate_connection` | `id, name, folder, copySecrets` | the copy (`ConnectionConfig`, new id) |
+| `export_data_sources` | `ids, options {folders, scope, production, profiles}, passphrase \| null, exportedBy` | file text |
+| `import_sources_preview` | `text, passphrase \| null` | `ImportPreview {version, exportedBy, exportedAt, encrypted, sealed, unlocked, secretsBlocked, rows[]}` |
+| `import_data_sources` | `text, passphrase \| null, choices [{index, action}], folders "keep" \| "one"` | `ImportOutcome {added, keptBoth, replaced, skipped, secretsSaved, sshAdded, vaultAdded, folders[], ids[]}` |
+| `data_source_transfer_policy` | — | `{passwordExport}` (desktop: true) |
+
+`ImportRow`: `index, name, driver, target, production, folder, status "new"|"same"|"diff", differs
+"type"|"file"|"host"|"port"|"database"|"user"|null, existingId, existingProduction, action (default), bothName, secrets,
+ssh/vault {name, kind "adds"|"uses"|"differs"|"missing"} | null`.
+
+### Secrets
+
+- **Duplicate**: `copySecrets` false (the dialog's default, “Ask me for the password”) copies no secret. True copies the
+  stored password / Kafka SASL password, Redis sentinel password and schema-registry secret into **new** entries of the
+  copy (desktop keychain users `<new id>`, `<new id>:sentinel`, `<new id>:registry`; hosted: the copy's own record), so
+  deleting or changing either never affects the other. Per-connection Vault tokens are never copied; SSH and Vault
+  profiles are shared references (reused, never duplicated). The copy keeps `production`.
+- **Export**: no passphrase → no secret at all (`"password": null` on every entry). With a passphrase (8–1024
+  characters) each stored secret is sealed: key = scrypt(passphrase, 16-byte random salt, N=2^17, r=8, p=1, 32 bytes);
+  value = `dt1:<hex 12-byte random nonce>:<hex AES-256-GCM ciphertext+tag>` with AAD
+  `"datatrip.data-sources/v1\0<kind>\0<data source name>"` (kind `password` / `sentinel` / `registry`), so secrets cannot be
+  swapped between entries. `encryption.check` seals the constant `"datatrip"` (AAD `"datatrip.data-sources/check"`).
+  Crates: `scrypt` 0.11 (no default features) and `aes-gcm` 0.10, both already in every lockfile (no new crate).
+- **Import**: a wrong passphrase (check or any secret fails) is an error and nothing is written. Imported secrets are saved
+  like typed ones (keychain / hosted encrypted store). Plain-text `password` values are refused.
+- Hosted policy: instance config `allowPasswordExport` (default `false`). Off: export with a passphrase is refused (403);
+  import ignores the file's secrets (`secretsBlocked`). Duplicate's copy stays inside the encrypted store and is allowed.
+
+### File format (version 1, `*.datatrip-sources.json`, UTF-8 JSON, optional BOM)
+
+```json
+{
+  "format": "datatrip.data-sources", "version": 1, "exportedBy": "DataTrip 0.26.0", "exportedAt": "2026-12-15T10:00:00Z",
+  "encryption": { "kdf": "scrypt", "logN": 17, "r": 8, "p": 1, "salt": "<32 hex>", "cipher": "aes-256-gcm", "check": "dt1:…" },
+  "folders": [{ "name": "Production", "color": "#ff453a", "icon": null }],
+  "sshProfiles": [ /* SshProfile, no secret */ ], "vaultProfiles": [ /* VaultProfile, no token */ ],
+  "dataSources": [ { /* ConnectionConfig fields without "id" */ "password": null, "passwordEnc": "dt1:…", "sentinelPasswordEnc": "dt1:…", "registrySecretEnc": "dt1:…" } ]
+}
+```
+
+`encryption` and the `*Enc` keys exist only with a passphrase; `folders` only with `options.folders` (folders of the
+exported sources), `sshProfiles` / `vaultProfiles` only with `options.profiles` (the ones they reference). Unticked
+options strip `folder`/`color`/`icon`, `scope`, `production` from each entry.
+
+**Validation** (all-or-nothing): ≤ 4 MiB; `format` exact; `version` 1 (higher → “written by a newer DataTrip”); no unknown
+key at the top level or at any depth of an entry / profile / folder (an entry is deserialized, serialized again and every
+input key must survive); known enum values only (driver, auth method, …); ≤ 500 data sources, ≤ 200 profiles of each
+kind, ≤ 500 folders; entry ≤ 64 KiB, profile ≤ 16 KiB; names (sources, folders, profiles) trimmed, non-empty, ≤ 512 bytes,
+no control (except tab) or bidi-override characters; SQLite ⇔ `filePath`; unique profile ids; `*Enc` shape-checked and
+only with `encryption`; scrypt `logN` 15–17, `r` 8, `p` 1, 16-byte salt (a hostile file cannot ask for more memory than
+export uses).
+
+### Import rules
+
+- Rows are matched by exact name: none → **new** (Add); same type, file, host, port, database and user → **same** (Skip);
+  otherwise **diff** (Keep both, named `<name> (imported)`, `(imported 2)`, …). Replace is never a default, keeps the
+  target's id and its PROD flag when the file has none, and clears stored secrets when the destination changed (unless
+  the file brings them). Add is refused for an existing name, Replace for a new one.
+- Imported data sources get new ids, keep the file's `production`, and are never connected. Folder mode `one` puts all in
+  “Imported”. SSH / Vault profiles resolve by name: an existing one is used (never overwritten, `differs` when its
+  settings differ); otherwise added (new id, no secret). A reference with no profile in the file and none here is dropped.
+- Hosted: at most 100 data sources per workspace (checked before writing); every planned config passes the Save
+  validation (endpoints, workspace files, Vault server policy) and every new SSH profile the SSH endpoint list.
+
+### UI (`src/ui/sourceTransfer.ts` + `sourceTransferText.ts` + `styles/sources.css`, one lazy chunk)
+
+Data source menu: **Duplicate…** under Edit…, **Export data source…** in its own group; folder menu **Export folder “…”…**;
+multi-selection **Export N data sources…**. File › Import data sources ▸ From DataTrip file… / From DataGrip… (native
+macOS submenu; flat entries in the ☰ menu), File › Export data sources…, Duplicate data source…; ⌘K “Import data
+sources”, “Export data sources”, “Duplicate data source…”; keymap action `duplicateSource` (no default binding). The
+sidebar's download button offers the two import choices. Desktop saves with the system dialog; web downloads (the server
+keeps no copy) and reads the import file in the browser. Tests: `source_transfer_tests.rs` (round trips with hostile
+names, malformed files, swapped / tampered secrets), `tests/source_transfer.rs` (hosted store: duplicate secrets
+independence, export → import between workspaces, wrong passphrase, skip / keep both / replace),
+`scripts/test-source-transfer.mjs` (dialog texts and rules).
+
+## v0.26 — explorer tree (board AF)
+
+Frontend only (`src/ui/explorer.ts`, pure logic in `src/ui/treeModel.ts` and `src/ui/treeReveal.ts`, styles `src/styles/tree.css`;
+tests `scripts/test-tree.mjs`). No backend change.
+
+- **Structure**: the *Columns* and *Keys* folders are gone. A table's children are its columns (key icon = primary key,
+  arrow = foreign key with the target in the tooltip, trailing `?` after the type = nullable), then the *Foreign keys* and
+  *Indexes* groups (collapsed). Row keys of columns are unchanged (`t:…:col:<name>`); `…:cols` / `…:keys` keys no longer exist.
+- **Click behaviour** (`clickAction`): tables / views select on click (also the first click of a double-click); the chevron
+  toggles; double-click or ↵ opens data and never touches expansion (a double-click on the chevron does not open).
+  Containers (data sources, databases, schemas, folders, group headers) keep click-to-toggle; the second click of a
+  double-click on them is ignored. Keys (`navCommand`): ↑ ↓ move; → expands, on an open row selects the first child;
+  ← collapses, on a closed or leaf row selects the parent; ↵ activates.
+- **Row estimates**: base tables of SQL sources show `~83M` as muted meta, from `tableStats.ts` (`peekTableStats`); the
+  first visible table of a (data source, database) triggers one `getTableStats` (in flight and failures — 5 min — are
+  remembered), then the rows repaint. Never a query per render or scroll; views show none.
+- **Kind tints**: CSS tokens `--tint-db / -schema / -table / -view / -routine / -seq / -index / -fk / -key / -col / -topic /
+  -cgroup / -server` (+ `--tree-guide*`, `--tree-count-bg`, `--tree-pin-*`) in `tree.css`, with dark values on `:root` and
+  light values on `:root[data-theme="light"]` (the app ships the dark theme only today). Every kind keeps its own icon.
+- **Indent guides**: the `.indent` span's background (no extra DOM); the selected row's parent level is brighter along its run.
+- **Pinned header** (`pinnedHeader`): always on; up to 3 rows (more ancestors → first, the middle as one `a › b` line,
+  nearest parent); user folders never pin; none while the first ancestor is still in view. Click scrolls the ancestor to just
+  below its own header and selects it; its chevron toggles it. Rows are virtualized as before (the header is a 0-height
+  sticky element in `.tree`).
+- **Header buttons**: *Collapse all* (clears every expanded key except user folders; connections stay connected) and
+  *Reveal* (`ExplorerHost.activeConsoleTarget` → `planReveal`, loaded on first use: opens data source › database › schema ›
+  Tables / Views group, selects the table, scrolls it to the middle; disabled when the console has no table).
+- **Data source row** shows the server version as muted meta (`shortVersion`).

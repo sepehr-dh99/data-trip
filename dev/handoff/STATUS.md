@@ -17,6 +17,8 @@ Nothing here has been compiled by CI yet.
 | AA | Schema compare | schemacompare.py | **Implemented** (wave 2) |
 | AB | Smarter SQL editor | smarteditor.py | **Implemented** (wave 2) |
 | AE | Saved queries & quick charts | savedcharts.py | **Implemented** (wave 2) |
+| AF | Explorer tree, click behaviour, duplicate/export/import data sources | sourcetree.py | **Implemented** (polish) |
+| AG | Console toolbar on one line | toolbar.py | **Implemented** (polish) |
 
 Owner's approved answers to the boards' open questions:
 1. ERD double-click opens data. 2. Diagram layouts saved locally per data source (+ database + scope).
@@ -47,3 +49,13 @@ API + Apicurio via ccompat with 8-byte global id / header detection. 11. Saved q
 - CI: release.yml (check job on every push; installers only on v* tags / workflow_dispatch / "[build]" in the
   head commit message), web.yml, sql-safety.yml (real PG 13/16, MySQL 8.4, MariaDB 11, SQL Server 2022,
   SQLite; 100% coverage gates for SQL modules).
+
+## AF / AG approved answers (2026-12-15: owner approved every recommendation)
+AF: Columns/Keys folders removed; per-kind tint tokens; row estimates in tree; pinned ancestor header always on, 3 rows;
+table click selects, chevron/arrow expands, double-click/Enter opens data without toggling; containers keep click-to-toggle;
+duplicate asks for password by default (copy is explicit), PROD copy stays PROD; export plain JSON without secrets,
+passwords opt-in and passphrase-encrypted (scrypt + AES-256-GCM), hosted web needs admin policy allowPasswordExport;
+import skips identical, keeps both on name clash.
+AG: no second row; middle ellipsis for source/database names, end ellipsis elsewhere; labels shrink first, then controls
+fold into the overflow menu (Results switch first); tooltip after 400 ms and on focus; label cap 200 px; keep source badge
+in tabs; tabs fold into +N more early.

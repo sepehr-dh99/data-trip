@@ -29,7 +29,7 @@ fn registry_key(id: &str) -> String {
 
 /// Where a registry secret may be sent: URL, API, auth kind and user. A stored secret is dropped (hosted) or
 /// ignored when these change, so a secret never follows a connection to another registry.
-fn registry_destination(cfg: &ConnectionConfig) -> Option<serde_json::Value> {
+pub fn registry_destination(cfg: &ConnectionConfig) -> Option<serde_json::Value> {
     let r = cfg.kafka.as_ref()?.schema_registry.as_ref()?;
     Some(serde_json::json!([r.url.trim(), r.api, r.auth, r.username]))
 }
@@ -90,7 +90,8 @@ fn kafka_brokers(c: &ConnectionConfig) -> Option<crate::model::KafkaConfig> {
     })
 }
 
-fn same_destination(a: &ConnectionConfig, b: &ConnectionConfig) -> bool {
+/// Where a stored password may be sent: a secret never follows a connection to another destination.
+pub fn same_destination(a: &ConnectionConfig, b: &ConnectionConfig) -> bool {
     a.driver == b.driver
         && a.host == b.host
         && a.port == b.port

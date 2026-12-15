@@ -12,6 +12,8 @@
 //! listed tables ("*": every table of the namespace) have the same rows afterwards. `rollback: true`: `sql`
 //! runs between BEGIN and ROLLBACK, and every table must be unchanged afterwards. `when: {sql, rows}` (v0.24): the
 //! line runs only on servers where that probe returns exactly those rows (others count as "not applicable").
+//! 0.7.0: `__datatrip_ns__` in `setup` / `sql` / `verify` is replaced with the namespace's name (PostgreSQL schema,
+//! MySQL database), for scripts that name their target (schema-compare migrations: `USE`, `SET search_path`).
 
 mod common;
 
@@ -174,8 +176,12 @@ async fn applies(ns: &Ns, case: &Case) -> Result<bool, String> {
     Ok(got? == want)
 }
 
+/// The namespace placeholder of a line's statements.
+const NS_PLACEHOLDER: &str = "__datatrip_ns__";
+
 async fn run_in(ns: &Ns, case: &Case) -> Result<(), String> {
     let v = &case.v;
+    let sub = |s: &str| s.replace(NS_PLACEHOLDER, &ns.catalog_schema);
     let mut conn = ns.conn().await;
     match v["fixture"].as_str().unwrap_or("none") {
         "standard" => {
@@ -185,6 +191,7 @@ async fn run_in(ns: &Ns, case: &Case) -> Result<(), String> {
         other => return Err(format!("unknown fixture {}", other)),
     }
     for s in strings(v, "setup")? {
+        let s = sub(&s);
         conn.execute(&s, 100_000)
             .await
             .map_err(|e| format!("setup failed: {}\n  {}", e.message, s))?;
@@ -209,6 +216,7 @@ async fn run_in(ns: &Ns, case: &Case) -> Result<(), String> {
     }
     let mut failure: Option<(String, String)> = None;
     for s in strings(v, "sql")? {
+        let s = sub(&s);
         if let Err(e) = conn.execute(&s, 100_000).await {
             failure = Some((s, e.message));
             break;
@@ -248,7 +256,7 @@ async fn run_in(ns: &Ns, case: &Case) -> Result<(), String> {
     }
     if let Value::Array(checks) = &v["verify"] {
         for c in checks {
-            let sql = c["sql"].as_str().ok_or("verify.sql must be a string")?;
+            let sql = &sub(c["sql"].as_str().ok_or("verify.sql must be a string")?);
             let want = want_rows(c).map_err(|e| format!("verify.{}", e))?;
             let got = rows_of(&mut conn, sql)
                 .await

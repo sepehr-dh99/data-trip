@@ -1,3 +1,5 @@
+import type { MenuItem } from "./menu";
+
 // What the shell needs from anything that lives in a capsule tab (SQL / Redis console, Redis key viewer).
 export interface TabPane {
   /** v0.16: "ddl" = Show DDL tab, "design" = table designer. v0.17: sessions and DDL tabs are restored on launch, designers aren't.
@@ -6,6 +8,8 @@ export interface TabPane {
   readonly el: HTMLElement;
   /** Controls shown in the capsule while this tab is active (may be empty). */
   readonly controls: HTMLElement;
+  /** Board AG: items for the capsule's ⋯ menu for the controls it folded (ids: res, fed, tx, expl, all). */
+  foldedMenu?(fold: ReadonlySet<string>): MenuItem[];
   title: string;
   connId: string;
   database: string | null;

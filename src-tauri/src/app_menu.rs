@@ -64,6 +64,11 @@ fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
                 .build(app)?,
         )
         .build()?;
+    // v0.26 (board AF): File › Import data sources ▸ From DataTrip file… / From DataGrip…
+    let import_sources = SubmenuBuilder::new(app, "Import data sources")
+        .text("importSources", "From DataTrip file…")
+        .text("importDataGrip", "From DataGrip…")
+        .build()?;
     let file = SubmenuBuilder::new(app, "File")
         .text("newConnection", "New connection…")
         .text("newConsole", "New console")
@@ -83,7 +88,9 @@ fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .text("showDiagram", "Show diagram")
         .text("compareSchemas", "Compare schemas…")
         .separator()
-        .text("importDataGrip", "Import from DataGrip…")
+        .item(&import_sources)
+        .text("exportSources", "Export data sources…")
+        .text("duplicateSource", "Duplicate data source…")
         .text("vaultProfiles", "Vault profiles…")
         .text("sshProfiles", "SSH configurations…")
         .separator()

@@ -5,6 +5,7 @@ import { loadSettings } from "./ui/settings";
 import "./styles/settings.css";
 import "./styles/shell.css";
 import "./styles/nav.css";
+import "./styles/capsule.css";
 
 export async function start(platform: Platform): Promise<void> {
   setPlatform(platform);

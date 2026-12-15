@@ -8,6 +8,7 @@ import { clear, errMsg, h, icon } from "./dom";
 import { DRIVER_LABELS } from "../types";
 import { confirmDialog } from "./confirm";
 import { showMenu } from "./menu";
+import type { MenuItem } from "./menu";
 import { SqlEditor } from "./editor";
 import { kafkaNames, loadOverview } from "./kafka";
 import { ResultGrid } from "./grid";
@@ -373,24 +374,25 @@ export class ConsolePane implements TabPane {
     this.btnRun = h("button", { class: "cap-btn run", type: "button", title: `Run selection or statement at cursor (${mod}Enter)`, onclick: () => void this.runCurrent() }, icon("run", 10), "Run");
     this.btnStop = h("button", { class: "cap-btn stop", type: "button", title: "Cancel running statement", onclick: () => void this.cancel() }, icon("stop", 13), "Cancel");
     this.btnStop.disabled = true;
-    this.btnRunAll = h("button", { class: "cap-btn ghost icon-only", type: "button", title: `Run all statements (${mod}Shift+Enter)`, "aria-label": "Run all statements", onclick: () => void this.runAll() }, icon("playAll", 15));
-    this.btnTx = h("button", { class: "cap-btn fill tx", type: "button", title: "Transaction mode", "aria-haspopup": "menu", onclick: () => this.openTxMenu() });
+    this.btnRunAll = h("button", { class: "cap-btn ghost icon-only", "data-cap": "all", type: "button", title: `Run all statements (${mod}Shift+Enter)`, "aria-label": "Run all statements", onclick: () => void this.runAll() }, icon("playAll", 15));
+    this.btnTx = h("button", { class: "cap-btn fill tx", "data-cap": "tx", type: "button", title: "Transaction mode", "aria-haspopup": "menu", onclick: () => this.openTxMenu() });
     this.btnFed = h(
       "button",
-      { class: "cap-btn ghost icon-only fed-btn", type: "button", title: "Sources: query several data sources in this console", "aria-label": "Attach data sources", "aria-pressed": "false", onclick: () => this.onFedButton() },
+      { class: "cap-btn ghost icon-only fed-btn", "data-cap": "fed", type: "button", title: "Sources: query several data sources in this console", "aria-label": "Attach data sources", "aria-pressed": "false", onclick: () => this.onFedButton() },
       icon("layers", 15),
     );
     this.btnAi = h(
       "button",
-      { class: "cap-btn ai-ask", type: "button", title: `Ask AI to write SQL (${shortcutLabel("askAi") || "Ask AI"})`, onclick: () => this.askAi() },
+      { class: "cap-btn ai-ask", "data-cap": "ai", type: "button", title: `Ask AI to write SQL (${shortcutLabel("askAi") || "Ask AI"})`, "aria-label": "Ask AI", onclick: () => this.askAi() },
       h("span", { class: "ai-spark", "aria-hidden": "true" }, "✦"),
-      "Ask AI",
+      h("span", { class: "cap-lbl" }, "Ask AI"),
       h("span", { class: "ai-kbd" }, shortcutLabel("askAi")),
     );
     this.btnExplain = h(
       "button",
-      { class: "cap-btn ghost explain-btn", type: "button", title: `Explain plan (${shortcutLabel("explain") || "⌥⌘E"})`, onclick: () => void this.explain() },
-      "Explain",
+      { class: "cap-btn ghost explain-btn", "data-cap": "expl", type: "button", title: `Explain plan (${shortcutLabel("explain") || "⌥⌘E"})`, "aria-label": "Explain", onclick: () => void this.explain() },
+      h("span", { class: "cap-ico", "aria-hidden": "true" }, icon("chart", 15)),
+      h("span", { class: "cap-lbl" }, "Explain"),
     );
     // v0.21: Results switch (Panel | Under statements)
     const resultsSeg = h("div", { class: "seg", role: "radiogroup", "aria-label": "Show results" });
@@ -398,11 +400,11 @@ export class ConsolePane implements TabPane {
       ["panel", "Panel", "Results in the panel below the editor"],
       ["under", "Under statements", "Each statement's result right below it in the editor"],
     ] as [ResultsMode, string, string][]) {
-      const b = h("button", { class: "seg-btn", type: "button", role: "radio", title: tip, onclick: () => this.setResultsMode(m) }, label);
+      const b = h("button", { class: "seg-btn", type: "button", role: "radio", title: tip, "aria-label": label, onclick: () => this.setResultsMode(m) }, m === "under" ? [h("span", { class: "l-long" }, label), h("span", { class: "l-short", "aria-hidden": "true" }, "Under")] : label);
       this.resultsBtns.push({ mode: m, btn: b });
       resultsSeg.appendChild(b);
     }
-    const resultsSwitch = h("div", { class: "cap-results" }, h("span", { class: "cap-results-label", "aria-hidden": "true" }, "Results"), resultsSeg);
+    const resultsSwitch = h("div", { class: "cap-results", "data-cap": "res" }, h("span", { class: "cap-results-label", "aria-hidden": "true" }, "Results"), resultsSeg);
     this.controls = h("div", { class: "cap-controls" }, this.file.button, this.btnAi, this.btnRun, this.btnStop, this.btnRunAll, this.btnExplain, this.btnFed, this.btnTx, resultsSwitch);
     this.btnTx.hidden = driver === "redis" || driver === "kafka";
     this.syncTxLabel();
@@ -1155,6 +1157,39 @@ export class ConsolePane implements TabPane {
         },
       },
     );
+  }
+
+  /** Board AG: the controls the capsule folded into its ⋯ menu (they keep their shortcuts, which are global). */
+  foldedMenu(fold: ReadonlySet<string>): MenuItem[] {
+    const out: MenuItem[] = [];
+    if (fold.has("res")) {
+      out.push({
+        label: `Results: ${this.mode === "panel" ? "Panel" : "Under statements"}`,
+        icon: "sliders",
+        submenu: [
+          { label: "Panel", checked: this.mode === "panel", onClick: () => this.setResultsMode("panel") },
+          { label: "Under statements", checked: this.mode === "under", onClick: () => this.setResultsMode("under") },
+        ],
+      });
+    }
+    if (fold.has("fed")) out.push({ label: "Sources…", icon: "layers", onClick: () => this.onFedButton() });
+    if (fold.has("tx")) {
+      const manualIdle = !this.autoCommit && !this.running;
+      out.push({
+        label: `Transaction: ${this.autoCommit ? "Auto" : "Manual"}`,
+        icon: "commit",
+        submenu: [
+          { label: "Auto-commit", checked: this.autoCommit, onClick: () => void this.setAuto(true) },
+          { label: "Manual", checked: !this.autoCommit, onClick: () => void this.setAuto(false) },
+          { sep: true },
+          { label: "Commit", icon: "commit", disabled: !manualIdle, onClick: () => void this.endTx(true) },
+          { label: "Rollback", icon: "undo", disabled: !manualIdle, onClick: () => void this.endTx(false) },
+        ],
+      });
+    }
+    if (fold.has("expl")) out.push({ label: "Explain plan", icon: "chart", hint: shortcutLabel("explain"), onClick: () => void this.explain() });
+    if (fold.has("all")) out.push({ label: "Run all statements", icon: "playAll", hint: shortcutLabel("runAll"), onClick: () => void this.runAll() });
+    return out;
   }
 
   // ---------------------------------------------------------------- running

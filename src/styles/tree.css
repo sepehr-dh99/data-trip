@@ -1,0 +1,246 @@
+/* DataTrip v0.26 (board AF) — explorer tree: per-kind tints, indent guides, count pills, pinned ancestor header,
+   Collapse all / Reveal buttons. Builds on the node-row rules of glass.css (sections 5 and 20); behaviour lives in
+   src/ui/explorer.ts and src/ui/treeModel.ts.
+
+   Themes: the app ships one dark theme today (glass.css: color-scheme dark). The tint tokens below carry both sets, so
+   a light theme only has to set data-theme="light" on the root element. Never colour alone: every kind also has its own icon. */
+:root {
+  --tint-db: #b9a2ff;
+  --tint-schema: #7fd1c9;
+  --tint-table: #8fb4ff;
+  --tint-view: #6ee0d0;
+  --tint-routine: #ffb36b;
+  --tint-seq: #ffb36b;
+  --tint-index: #c8c8ce;
+  --tint-fk: #8fb4ff;
+  --tint-fk-text: #d3e0ff;
+  --tint-key: #ffc56b;
+  --tint-col: #6e6e76;
+  --tint-topic: #8fd9a8;
+  --tint-cgroup: #d9a6ff;
+  --tint-server: #9a9aa2;
+  --tree-guide: rgba(255, 255, 255, 0.1);
+  --tree-guide-hi: rgba(255, 255, 255, 0.3);
+  --tree-count-bg: rgba(255, 255, 255, 0.07);
+  --tree-sep: rgba(255, 255, 255, 0.07);
+  --tree-pin-bg: rgba(38, 37, 44, 0.97);
+  --tree-pin-shadow: 0 1px 0 rgba(255, 255, 255, 0.1), 0 10px 18px rgba(0, 0, 0, 0.35);
+}
+:root[data-theme="light"] {
+  --tint-db: #6d4fd6;
+  --tint-schema: #138a80;
+  --tint-table: #2c5fd1;
+  --tint-view: #0f8f84;
+  --tint-routine: #c4620c;
+  --tint-seq: #c4620c;
+  --tint-index: #5a5a63;
+  --tint-fk: #2c5fd1;
+  --tint-fk-text: #1f4fb8;
+  --tint-key: #b27200;
+  --tint-col: #9a9aa2;
+  --tint-topic: #1f8a4f;
+  --tint-cgroup: #8f45d1;
+  --tint-server: #6a6a72;
+  --tree-guide: rgba(0, 0, 0, 0.1);
+  --tree-guide-hi: rgba(0, 0, 0, 0.3);
+  --tree-count-bg: rgba(0, 0, 0, 0.06);
+  --tree-sep: rgba(0, 0, 0, 0.08);
+  --tree-pin-bg: rgba(246, 246, 249, 0.97);
+  --tree-pin-shadow: 0 1px 0 rgba(0, 0, 0, 0.1), 0 10px 18px rgba(0, 0, 0, 0.12);
+}
+
+/* ------------------------------------------------------------------ one shape and one tint per kind */
+.node-row.tint-db {
+  --tint: var(--tint-db);
+}
+.node-row.tint-schema {
+  --tint: var(--tint-schema);
+}
+.node-row.tint-table {
+  --tint: var(--tint-table);
+}
+.node-row.tint-view {
+  --tint: var(--tint-view);
+}
+.node-row.tint-routine {
+  --tint: var(--tint-routine);
+}
+.node-row.tint-seq {
+  --tint: var(--tint-seq);
+}
+.node-row.tint-index {
+  --tint: var(--tint-index);
+}
+.node-row.tint-fk {
+  --tint: var(--tint-fk);
+}
+.node-row.tint-key {
+  --tint: var(--tint-key);
+}
+.node-row.tint-col {
+  --tint: var(--tint-col);
+}
+.node-row.tint-topic {
+  --tint: var(--tint-topic);
+}
+.node-row.tint-cgroup {
+  --tint: var(--tint-cgroup);
+}
+.node-row.tint-server {
+  --tint: var(--tint-server);
+}
+.sidebar .node-row[class*="tint-"] > .ico {
+  color: var(--tint);
+  opacity: 0.85;
+}
+.sidebar .node-row[class*="tint-"]:hover > .ico,
+.sidebar .node-row[class*="tint-"].selected > .ico {
+  opacity: 1;
+}
+
+/* ------------------------------------------------------------------ names win, facts are muted */
+.sidebar .node-row.group .label {
+  font-weight: 600;
+}
+.sidebar.compact .node-row.group .label {
+  font-size: 11.5px;
+}
+.sidebar .node-row.table .meta {
+  font-variant-numeric: tabular-nums;
+}
+.sidebar .node-row.column.is-pk .label {
+  color: var(--text);
+}
+.sidebar .node-row.column.is-fk .label {
+  color: var(--tint-fk-text);
+}
+.sidebar .node-row.column.selected .label {
+  color: #fff;
+}
+
+/* group headers and user folders: a count pill instead of a loose digit */
+.count-pill {
+  flex: none;
+  margin-left: 8px;
+  min-width: 18px;
+  height: 16px;
+  padding: 0 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  background: var(--tree-count-bg);
+  color: var(--text-2);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+.sidebar.compact .count-pill {
+  height: 15px;
+}
+.sidebar .node-row.folder .label {
+  font-size: 10.5px;
+  letter-spacing: 0.07em;
+}
+.sidebar .node-row.folder.sep-top:not(.selected):not(.drop-target) {
+  box-shadow: inset 0 1px 0 var(--tree-sep);
+}
+/* the count pill sits at the end of the row; it takes the meta's flexible space when there is no meta */
+.node-row .label + .count-pill {
+  margin-left: auto;
+}
+
+/* ------------------------------------------------------------------ indent guides (no extra DOM: the existing .indent span) */
+.sidebar.compact .node-row .indent {
+  background-image: repeating-linear-gradient(90deg, transparent 0 6px, var(--tree-guide) 6px 7px, transparent 7px 12px);
+}
+.sidebar.compact .node-row .indent.hi {
+  background-image:
+    linear-gradient(var(--tree-guide-hi), var(--tree-guide-hi)),
+    repeating-linear-gradient(90deg, transparent 0 6px, var(--tree-guide) 6px 7px, transparent 7px 12px);
+  background-size: 1px 100%, auto;
+  background-position: var(--gx) 0, 0 0;
+  background-repeat: no-repeat, repeat;
+}
+.sidebar.comfortable .node-row .indent {
+  background-image:
+    linear-gradient(90deg, transparent 0 7px, var(--tree-guide) 7px 8px, transparent 8px 16px),
+    linear-gradient(90deg, transparent 0 7px, var(--tree-guide) 7px 8px, transparent 8px 14px);
+  background-size: 16px 100%, 14px 100%;
+  background-position: 0 0, 16px 0;
+  background-repeat: no-repeat, repeat-x;
+}
+.sidebar.comfortable .node-row .indent.hi {
+  background-image:
+    linear-gradient(var(--tree-guide-hi), var(--tree-guide-hi)),
+    linear-gradient(90deg, transparent 0 7px, var(--tree-guide) 7px 8px, transparent 8px 16px),
+    linear-gradient(90deg, transparent 0 7px, var(--tree-guide) 7px 8px, transparent 8px 14px);
+  background-size: 1px 100%, 16px 100%, 14px 100%;
+  background-position: var(--gx) 0, 0 0, 16px 0;
+  background-repeat: no-repeat, no-repeat, repeat-x;
+}
+.tree-pin .node-row .indent {
+  background-image: none !important;
+}
+
+/* chevrons: a pointer says the chevron itself does something (tables and views: it is the only way to expand) */
+.sidebar .node-row .twisty:not(.none) {
+  cursor: pointer;
+}
+.sidebar .node-row .twisty:not(.none) .ico {
+  transition-duration: 0.12s;
+}
+
+/* ------------------------------------------------------------------ pinned ancestor header */
+.tree-pin {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  height: 0;
+}
+.tree-pin-box {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  background: var(--tree-pin-bg);
+  box-shadow: var(--tree-pin-shadow);
+  border-radius: 0 0 10px 10px;
+}
+.tree-pin .node-row {
+  position: relative;
+  overflow: hidden;
+  margin: 0 6px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.sidebar.comfortable .tree-pin .node-row {
+  margin: 0 10px;
+}
+.tree-pin .node-row.pin-path .label {
+  color: var(--text-3);
+  font-size: 11.5px;
+  font-weight: 400;
+}
+
+/* ------------------------------------------------------------------ Collapse all / Reveal */
+.side-ibtn {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: var(--pill);
+  background: transparent;
+  color: var(--text-dim);
+  transition: background 0.12s, color 0.12s;
+}
+.side-ibtn:hover:not(:disabled) {
+  background: var(--fill-hover);
+  color: var(--text);
+}
+.side-ibtn:disabled {
+  opacity: 0.4;
+}

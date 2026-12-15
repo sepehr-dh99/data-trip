@@ -61,7 +61,23 @@ export const ARTICLES: HelpArticle[] = [
 Passwords and tokens are kept in your system keychain, never in DataTrip's files. Open tabs come back the next time you start DataTrip (Settings › Data & history).`,
     keywords: "intro welcome first steps overview",
     tryIt: { label: "Add a connection", command: "newConnection" },
-    related: ["connect", "consoles", "shortcuts"],
+    related: ["connect", "consoles", "shortcuts", "explorer-tree"],
+  },
+  {
+    id: "explorer-tree",
+    topic: "start",
+    title: "Reading and navigating the explorer tree",
+    lead: "Click selects, the chevron expands, double-click opens data. Deep trees keep their context pinned at the top.",
+    body: `- **Tables and views**: a click only selects. Expand with the chevron or →, collapse with ←. **Double-click** or **Enter** opens the data and never changes what is expanded, so a double-click doesn't make the table flash open and shut.
+- **Data sources, databases, schemas, folders and groups** keep click-to-toggle.
+- **Arrow keys**: ↑ ↓ move; → expands, and on an open row selects its first child; ← collapses, and on a closed row selects its parent.
+- **Columns** sit directly under their table: a key is the primary key, an arrow a foreign key (hover for the target), a trailing **?** a nullable column. **Foreign keys** and **Indexes** are groups below them.
+- **Icons and colours**: every kind has its own shape and tint (database, schema, table, view, routine, index, topic…). Group headers show a count pill; a table shows its row estimate (~83M) in grey, from the same statistics as the editor hover. Views have none.
+- **Indent guides** show how deep a row is; the guide of the selected row's parent is brighter.
+- **Pinned header**: scroll down a long tree and the data source (so PROD stays in sight), the path and the nearest parent stay at the top, at most three rows. Click one to scroll back to it.
+- **Collapse all** (next to the filter) folds everything to the data source rows without disconnecting anything. **Reveal** selects the active console's table in the tree.`,
+    keywords: "explorer tree click double-click enter chevron expand collapse pinned sticky header indent guides reveal collapse all row estimate columns primary key foreign key nullable",
+    related: ["start", "consoles"],
   },
 
   // ------------------------------------------------------------------ connect
@@ -903,10 +919,10 @@ Rows are written with bound parameters in multi-row INSERTs, kept under each ser
 - **Differences**: grouped by kind — **+** only in the source (would be created), **−** only in the target (would be dropped), **≠** different. Pick an object for a side-by-side diff of its DDL in a canonical form (one clause per line), with the changed part of a line highlighted; **Next difference** steps through them.
 - **Migration script**: the steps that make the target like the source (or the reverse). Everything that removes or narrows — DROP TABLE / COLUMN, a narrower type, NOT NULL on existing rows — is red and **unticked** until you tick it; steps that need each other tick together. Renamed columns show as drop + add. **Pre-checks** are read-only counts that tell whether a risky step would fail. The order handles dependencies: foreign keys, views and triggers in the way are dropped first and created again after; tables before the keys between them.
 - **Open in console** puts the script in a new console on the target — it never runs by itself. On a production data source it opens under the PRODUCTION bar, where Run asks for confirmation (and the name, for DROP). **Copy** and **Save .sql…** too.
-- PostgreSQL, SQL Server and SQLite scripts run in one transaction; MySQL commits each DDL statement on its own. SQLite can't alter a table in place: it is rebuilt (copy → drop → rename). SQL Server modules (views, functions, triggers) are created with \`CREATE OR ALTER\` through \`sp_executesql\`.
+- PostgreSQL, SQL Server and SQLite scripts run in one transaction; MySQL commits each DDL statement on its own. SQLite can't alter a table in place: it is rebuilt (copy → drop → rename). SQL Server modules (views, procedures, functions, triggers) are created with \`CREATE OR ALTER\`, each in its own batch between \`GO\` lines — the console and Run SQL file both run a module up to its next \`GO\`.
 - When DDL runs on either side the comparison is marked out of date: **Re-compare** shows what was resolved and what you left.
 
-> **Save as comparison profile** keeps the pair (data sources, database, schema) and the options on this computer — never passwords. Profiles show up under Saved comparisons and in ⌘K as “Compare: …”. MySQL trigger / routine bodies with several statements and SQLite triggers are written with DELIMITER / as one statement: run them with **Run SQL file…** (the console splits at every ;).`,
+> **Save as comparison profile** keeps the pair (data sources, database, schema) and the options on this computer — never passwords. Profiles show up under Saved comparisons and in ⌘K as “Compare: …”. Routine and trigger bodies with several statements (MySQL \`DELIMITER $$\` blocks, SQLite triggers, PostgreSQL \`BEGIN ATOMIC\`) run as one statement both from the console (Run all) and with **Run SQL file…**.`,
     keywords: "schema compare diff migration sync stage production drift alter script deploy differences ddl",
     tryIt: { label: "Compare schemas…", command: "compareSchemas" },
     related: ["erd-diagram", "show-ddl", "table-designer"],
@@ -925,6 +941,21 @@ Rows are written with bound parameters in multi-row INSERTs, kept under each ser
     keywords: "saved queries library favourites bookmark folders import export sql file header git charts chart quick chart bar line pie scatter png svg parameters defaults palette",
     tryIt: { label: "Open saved queries", command: "savedQueries" },
     related: ["snippets", "consoles"],
+  },
+  {
+    id: "duplicate-export-import",
+    topic: "connect",
+    title: "Duplicate, export and import data sources",
+    lead: "Copy a data source, or move data sources to another computer or colleague as a readable JSON file — passwords only when you ask, and then encrypted.",
+    body: `- **Duplicate…** (right-click a data source, or ⌘K): a small dialog with the name, folder and what happens to the credentials. The default is **Ask me for the password**: nothing is read from the OS keychain and the copy asks on its first connect. **Copy the saved password** is an explicit second choice; the copy gets its **own** keychain entry (on the web build: its own record in your encrypted store), so changing or deleting one never affects the other. Kafka copies the SASL and schema registry passwords the same way. A copy of a PROD source stays PROD. SSH and Vault configurations are shared: the copy uses the same one. A SQLite copy opens the same file.
+- **Export…**: on a data source, a folder (**Export folder…**) or a ⌘-click selection (**Export N data sources…**), or File › Export data sources…. Pick the data sources and what goes in: folders, colours and icons; visible databases; production safeguards; the SSH and Vault configurations they use (hosts, secret paths and key file locations — never tokens, private keys or passwords). The file (\`.datatrip-sources.json\`) contains **no passwords** unless you tick **Include saved passwords**; then they are encrypted with a passphrase you choose (scrypt + AES-256-GCM). DataTrip cannot recover a forgotten passphrase.
+- **Import** (File › Import data sources ▸ From DataTrip file…, or the download button under the explorer): every data source is sorted before anything is written — **New**, **Already here · same settings** (skipped, so importing twice is harmless) or **Same name · different …** (kept as both: “Name (imported)”). **Replace** is never the default and asks again for a PROD data source. PROD markers in the file are kept. An SSH or Vault configuration is added only when none of that name exists. A file with encrypted passwords asks for its passphrase (or **Import without passwords**); a wrong passphrase imports nothing.
+- Import only writes configuration: **nothing connects and nothing runs**. The file is checked strictly (format and version, sizes, known kinds and fields only, never a plain-text password).
+
+> On the hosted web build the browser downloads the export (the server keeps no copy), and exporting or importing passwords needs the administrator's **allowPasswordExport** policy (off by default).`,
+    keywords: "duplicate copy clone export import share backup json file datatrip-sources passwords passphrase encrypted move computer colleague",
+    tryIt: { label: "Export data sources…", command: "exportSources" },
+    related: ["connect", "production-safety", "ssh", "vault"],
   },
 ];
 

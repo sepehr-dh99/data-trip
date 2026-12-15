@@ -1,6 +1,9 @@
 // Left sidebar card: brand, filter and a lazy, virtualized DataGrip-style tree:
 // connection -> databases (+ System databases) / Server objects -> schemas -> Tables / Views /
-// Materialized views / Routines / Sequences -> table -> Columns / Keys / Foreign keys / Indexes.
+// Materialized views / Routines / Sequences -> table -> columns (PK / FK / nullable marked) / Foreign keys / Indexes.
+// v0.26 (board AF): indent guides, one icon + tint per kind, count pills, row estimates, a pinned ancestor header,
+// Collapse all / Reveal; a table click only selects (chevron / → expands, double-click / ↵ opens data).
+import "../styles/tree.css";
 import { api } from "../api";
 import type { DatabaseNode, ForeignKeyNode, IndexNode, RedisKey, RoutineNode, SchemaNode, TableNode } from "../types";
 import { DRIVER_LABELS } from "../types";
@@ -45,6 +48,9 @@ import { importData, openDesigner, showDdl } from "./dataActions";
 import { openDiagram } from "./erdOpen";
 import type { TableRef } from "./erdOpen";
 import type { DbTarget } from "./dataTools";
+import { getTableStats, peekTableStats, statKey } from "./tableStats";
+import type { NavKey, PinItem } from "./treeModel";
+import { activeRun, ancestorsOf, clickAction, formatRowEstimate, guideX, navCommand, parentIndexes, pinnedHeader, shortVersion } from "./treeModel";
 
 /** Board AA: schema compare, loaded on first use (`source`: the schema it was opened from). */
 export const openCompare = (r?: import("./comparePane").CompareRequest): void =>
@@ -80,6 +86,10 @@ export interface ExplorerHost {
   openConsole(connId: string, opts?: OpenConsoleOpts): void;
   addConnection(): void;
   importDataGrip(): void;
+  /** v0.26 (board AF): Import data sources (DataTrip file), Export (ids pre-ticked) and Duplicate…, lazily loaded dialogs. */
+  importSources?(): void;
+  exportSources?(ids: string[]): void;
+  duplicateConnection?(id: string): void;
   editConnection(id: string): void;
   deleteConnection(id: string): void;
   copy(text: string): void;
@@ -111,6 +121,8 @@ export interface ExplorerHost {
   openPerformance?(connId: string): void;
   /** Sidebar toolbar: ? (help center). */
   openHelp(): void;
+  /** v0.26 (board AF): where the active console is — the header's Reveal button selects its table in the tree. */
+  activeConsoleTarget?(): { connId: string; database: string | null; schema: string | null; table: string | null } | null;
 }
 
 /** Per (connection, database) Redis scan state behind the namespace tree. */
@@ -176,6 +188,26 @@ interface RowSpec {
   multiTable?: MultiTable;
   /** Folder appearance: icon stroked and name tinted in the folder's color. */
   look?: { color: string | null; icon: string | null };
+  /** v0.26 (board AF): per-kind icon tint (CSS token --tint-<name>, src/styles/tree.css). */
+  tint?: string;
+  /** Group headers / user folders: the count, drawn as a pill instead of a loose digit. */
+  count?: string;
+  /** Icon size override (px, compact density): plain columns use a small diamond. */
+  iconSize?: number;
+  /** Tables / views: a click only selects; the chevron or → expands; double-click or ↵ opens (`onEnter`). */
+  selectOnClick?: boolean;
+  /** ↵ on the row (tables: open data). Without it ↵ behaves like a click. */
+  onEnter?: () => void;
+  /** A base table of a SQL source: its row estimate is shown as muted meta once the cached statistics are there. */
+  stat?: StatRef;
+}
+
+interface StatRef {
+  connId: string;
+  /** The database as the tree knows it, and as `getTableStats` wants it (null = the connection's default). */
+  database: string | null;
+  schema: string;
+  table: string;
 }
 
 interface MultiTable {
@@ -230,6 +262,16 @@ export class Explorer {
   private multi: string[] = [];
   /** v0.24: ⌘/Ctrl-click multi-selection of tables (one database), by row key, in the order picked. */
   private multiTables = new Map<string, MultiTable>();
+  /** v0.26 (board AF): parent row of every flat row, the selected row's guide run, and the pinned ancestor header. */
+  private parents: Int32Array = new Int32Array(0);
+  private run: ReturnType<typeof activeRun> = null;
+  private pin: HTMLElement = h("div", { class: "tree-pin", "aria-hidden": "true" });
+  private pinKey = "";
+  private pinRows = 0;
+  private revealBtn: HTMLButtonElement | null = null;
+  /** Row estimates: statistics requests in flight / failed (never one query per render or scroll). */
+  private statsBusy = new Set<string>();
+  private statsFailed = new Map<string, number>();
 
   constructor(private host: ExplorerHost) {
     this.filterInput = h("input", {
@@ -247,7 +289,7 @@ export class Explorer {
       },
     });
     this.inner = h("div", { class: "tree-inner" });
-    this.tree = h("div", { class: "tree", role: "tree", tabindex: "0", "aria-label": "Connections" }, this.inner);
+    this.tree = h("div", { class: "tree", role: "tree", tabindex: "0", "aria-label": "Connections" }, this.pin, this.inner);
     this.tree.addEventListener("keydown", (ev) => this.onTreeKey(ev));
     this.tree.addEventListener("dragover", (ev) => this.onDragOver(ev));
     this.tree.addEventListener("dragleave", (ev) => {
@@ -279,6 +321,15 @@ export class Explorer {
       { class: "side-plus", type: "button", title: "New connection", "aria-label": "New connection", onclick: () => host.addConnection() },
       icon("plus", 14),
     );
+    // v0.26 (board AF): fold the whole tree to the data source rows / select the active console's table in it.
+    const collapseBtn = h("button", { class: "side-ibtn", type: "button", title: "Collapse all", "aria-label": "Collapse all", onclick: () => this.collapseAll() }, icon("collapse", 14));
+    const revealBtn = h(
+      "button",
+      { class: "side-ibtn", type: "button", title: "Reveal the active console's table in the tree", "aria-label": "Reveal the active console's table in the tree", onclick: () => void this.revealActive() },
+      icon("locate", 14),
+    );
+    this.revealBtn = revealBtn;
+    this.syncReveal();
     // macOS draws the traffic lights over this strip (titleBarStyle Overlay); it doubles as a drag handle and
     // carries the logo mark. Windows/Linux have native title bars: the strip is hidden and the logo moves
     // into the filter row.
@@ -289,9 +340,11 @@ export class Explorer {
       strip,
       h(
         "div",
-        { class: "side-top" },
+        { class: "side-top", onpointerenter: () => this.syncReveal(), onfocusin: () => this.syncReveal() },
         h("span", { class: "side-logo", "aria-hidden": "true" }, brandMark(18)),
         h("label", { class: "side-search" }, icon("search", 12), this.filterInput),
+        collapseBtn,
+        revealBtn,
         addBtn,
       ),
       new VaultChips().el,
@@ -346,22 +399,70 @@ export class Explorer {
     let i = this.flat.findIndex((f) => f.spec.key === this.selected);
     if (i < 0) i = 0;
     const cur = this.flat[i];
-    if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
-      const n = Math.max(0, Math.min(this.flat.length - 1, i + (ev.key === "ArrowDown" ? 1 : -1)));
-      this.selected = this.flat[n].spec.key;
-      const top = n * this.rowH;
-      if (top < this.tree.scrollTop) this.tree.scrollTop = top;
-      else if (top + this.rowH > this.tree.scrollTop + this.tree.clientHeight) this.tree.scrollTop = top + this.rowH - this.tree.clientHeight;
+    const next = this.flat[i + 1];
+    const cmd = navCommand(ev.key as NavKey, {
+      idx: i,
+      count: this.flat.length,
+      expandable: !!cur.spec.expandable,
+      open: cur.open,
+      parent: this.parents[i] ?? -1,
+      child: next && next.depth > cur.depth ? i + 1 : -1,
+    });
+    if (cmd.cmd === "select") {
+      this.selected = this.flat[cmd.idx].spec.key;
+      this.scrollIntoView(cmd.idx);
       this.render();
-    } else if (ev.key === "ArrowRight") {
-      if (cur.spec.expandable && !cur.open) this.toggle(cur.spec);
-    } else if (ev.key === "ArrowLeft") {
-      if (cur.spec.expandable && cur.open) this.toggle(cur.spec);
-    } else {
+    } else if (cmd.cmd === "toggle") {
+      this.toggle(cur.spec);
+    } else if (cmd.cmd === "activate") {
       this.selected = cur.spec.key;
-      if (cur.spec.onClick) cur.spec.onClick(new MouseEvent("click"), cur.spec);
+      if (cur.spec.onEnter) cur.spec.onEnter();
+      else if (cur.spec.onClick) cur.spec.onClick(new MouseEvent("click"), cur.spec);
       else if (cur.spec.expandable) this.toggle(cur.spec);
     }
+  }
+
+  /** Scrolls row `n` into view, below the pinned header (which covers the first rows of the viewport). */
+  private scrollIntoView(n: number): void {
+    const top = n * this.rowH;
+    const pinH = this.pinRows * this.rowH;
+    if (top < this.tree.scrollTop + pinH) this.tree.scrollTop = Math.max(0, top - pinH);
+    else if (top + this.rowH > this.tree.scrollTop + this.tree.clientHeight) this.tree.scrollTop = top + this.rowH - this.tree.clientHeight;
+  }
+
+  /** Header button: folds everything to the data source rows. Connections stay connected; nothing reloads. */
+  collapseAll(): void {
+    for (const k of [...this.expanded]) if (!k.startsWith("fo:")) this.expanded.delete(k);
+    this.tree.scrollTop = 0;
+    this.render();
+  }
+
+  /** Header button: opens the path to the active console's table, selects it and scrolls it to the middle. */
+  async revealActive(): Promise<void> {
+    const t = this.host.activeConsoleTarget?.();
+    const e = t ? store.conns.get(t.connId) : undefined;
+    if (!t || !t.table || !e) return void toast("The active console has no table to reveal", "info");
+    if (e.status !== "connected") return void toast(`${e.config.name} isn't connected`, "info");
+    const db = t.database ?? e.defaultDb;
+    if (!db) return;
+    await store.ensureDb(t.connId, db);
+    const { planReveal } = await import("./treeReveal");
+    const plan = planReveal({ connId: t.connId, database: db, schema: t.schema, table: t.table }, e.dbs.get(db)?.schemas ?? [], this.skipSchemaLevel(e));
+    if (!plan.ok) return void toast(`${t.table} isn't in the tree (hidden, or not loaded)`, "info");
+    const keys = plan.keys;
+    const dataSource = connFolder(e);
+    if (dataSource && !this.folderOpen(dataSource)) {
+      setFolderCollapsed(dataSource, false);
+      keys.push("fo:" + dataSource);
+    }
+    this.filterInput.value = "";
+    this.applyFilter();
+    if (!this.revealKey(keys, plan.want)) toast(`${t.table} isn't in the tree`, "info");
+  }
+
+  /** Enables / disables Reveal: only a console with a table can be revealed. */
+  private syncReveal(): void {
+    if (this.revealBtn) this.revealBtn.disabled = !this.host.activeConsoleTarget?.()?.table;
   }
 
   private applyDensity(): void {
@@ -475,6 +576,8 @@ export class Explorer {
         )
       : null;
     const metaParts = [e.status === "connecting" ? "connecting…" : e.config.readOnly ? "read-only" : "", custom ? DRIVER_ABBR[e.config.driver] : ""].filter(Boolean);
+    // v0.26 (board AF): the server version, muted, behind the name ("PostgreSQL 16.2").
+    const version = connected && e.session ? shortVersion(DRIVER_LABELS[e.config.driver], e.session.serverVersion) : "";
     const actions: HTMLElement[] = [];
     if (connected) {
       actions.push(h("button", { class: "icon-btn xs", type: "button", title: "New console", "aria-label": "New console", onclick: (ev: Event) => (ev.stopPropagation(), this.host.openConsole(id)) }, icon("terminal", 13)));
@@ -486,7 +589,7 @@ export class Explorer {
       key: ckey,
       label: e.config.name,
       badge,
-      meta: metaParts.length ? metaParts.reverse().join(" · ") : undefined,
+      meta: version || metaParts.length ? [version, ...metaParts.reverse()].filter(Boolean).join(" · ") : undefined,
       metaCls: custom ? "drv" : undefined,
       // v0.16: production data sources carry a colored PROD tag
       tag: prodOptions(e.config) ? "PROD" : undefined,
@@ -547,7 +650,7 @@ export class Explorer {
         key: `sd:${id}`,
         label: "System databases",
         icon: "folder",
-        meta: String(sys.length),
+        count: String(sys.length),
         expandable: true,
         cls: "group",
         children: () => sys.map((d) => this.dbSpec(e, d)),
@@ -562,6 +665,7 @@ export class Explorer {
       key: `so:${e.config.id}`,
       label: "Server objects",
       icon: "server",
+      tint: "server",
       expandable: true,
       cls: "group",
       children: () => this.serverObjectGroups(e),
@@ -577,7 +681,7 @@ export class Explorer {
         key: `sg:${id}:${g.label}`,
         label: g.label,
         icon: "folder",
-        meta: g.error ? undefined : String(g.items.length),
+        count: g.error ? undefined : String(g.items.length),
         expandable: true,
         cls: "group",
         children: () =>
@@ -606,6 +710,7 @@ export class Explorer {
       key,
       label: d.name,
       icon: "database",
+      tint: "db",
       meta: humanSize(d.sizeBytes),
       expandable: true,
       cls: "db" + (isDefault ? " current" : ""),
@@ -671,6 +776,7 @@ export class Explorer {
       key,
       label: s.name,
       icon: "schema",
+      tint: "schema",
       meta: isDefault ? "default" : undefined,
       expandable: true,
       cls: "schema",
@@ -704,7 +810,8 @@ export class Explorer {
       key: base + k,
       label,
       icon: ic,
-      meta: String(n),
+      tint: ic === "func" ? "routine" : ic === "matview" ? "view" : ic,
+      count: String(n),
       expandable: true,
       cls: "group",
       children: kids,
@@ -721,6 +828,7 @@ export class Explorer {
             key: `${base}seq:${q}`,
             label: q,
             icon: "seq",
+            tint: "seq",
             cls: "leaf",
             target,
             onContext: (ev: MouseEvent) =>
@@ -749,6 +857,7 @@ export class Explorer {
       key: `${base}r:${sig}`,
       label: r.name,
       icon: r.kind === "procedure" ? "proc" : "func",
+      tint: "routine",
       meta: r.arguments ? `(${r.arguments})` : "()",
       metaMono: true,
       title: `${r.kind} ${sig}${r.returnType ? " → " + r.returnType : ""}`,
@@ -765,7 +874,6 @@ export class Explorer {
       pushRecent(id, { db, schema: s.name, name: t.name, kind: t.kind });
       this.host.openConsole(id, { sql: openTableSql(e.config.driver, s.name, t.name), run: true, title: t.name, table: t.name, database: consoleDb, schema: s.name });
     };
-    const colsKey = `${key}:cols`;
     const fkLabel = (fk: ForeignKeyNode): string => `→ ${fk.refSchema && fk.refSchema !== s.name ? fk.refSchema + "." : ""}${fk.refTable}(${fk.refColumns.join(", ")})`;
     const ixTag = (ix: IndexNode): string | undefined => (ix.primary ? "PK" : ix.unique ? "unique" : undefined);
     const hasKids = t.columns.length > 0;
@@ -776,22 +884,18 @@ export class Explorer {
       key,
       label: t.name,
       icon: t.kind === "view" ? "view" : t.kind === "materialized" ? "matview" : "table",
+      tint: t.kind === "table" ? "table" : "view",
       expandable: hasKids,
       cls: "table",
+      selectOnClick: true,
+      onEnter: openData,
+      stat: sqlSrc && isTable ? { connId: id, database: consoleDb, schema: s.name, table: t.name } : undefined,
       title: t.comment ? `${s.name}.${t.name} — ${t.comment}` : `${s.name}.${t.name}`,
       dragTable: FED_DRIVERS.has(e.config.driver) ? { connId: id, database: db, schema: s.name, table: t.name } : undefined,
       target: FED_DRIVERS.has(e.config.driver) ? ddlTarget : undefined,
       multiTable: sqlSrc && isTable ? { connId: id, database: db, schema: s.name, name: t.name } : undefined,
-      onOpen: () => this.expanded.add(colsKey),
-      onClick: (ev, spec) => {
-        if (ev.detail > 1) return;
-        this.toggle(spec);
-      },
-      onDbl: () => {
-        this.expanded.delete(key);
-        this.render();
-        openData();
-      },
+      // Board AF: click selects only, chevron / → expands, double-click / ↵ opens data and never touches expansion.
+      onDbl: openData,
       onContext: (ev) =>
         this.multiTables.size > 1 && this.multiTables.has(key)
           ? this.tableMultiMenu(ev)
@@ -820,37 +924,39 @@ export class Explorer {
         ]),
       children: () => {
         const out: RowSpec[] = [];
-        const folder = (k: string, label: string, ic: string, n: number, kids: () => RowSpec[]): void => {
-          out.push({ key: `${key}:${k}`, label, icon: ic, meta: String(n), expandable: true, cls: "group", children: kids });
+        const folder = (k: string, label: string, ic: string, tint: string, n: number, kids: () => RowSpec[]): void => {
+          out.push({ key: `${key}:${k}`, label, icon: ic, tint, count: String(n), expandable: true, cls: "group", children: kids });
         };
-        folder("cols", "Columns", "column", t.columns.length, () =>
-          t.columns.map((c) => {
-            const pk = t.primaryKey.includes(c.name);
-            return {
-              key: `${key}:col:${c.name}`,
-              label: c.name,
-              icon: pk ? "key" : "column",
-              iconCls: pk ? "pk" : "",
-              meta: c.dataType + (c.nullable ? "?" : ""),
-              metaMono: true,
-              cls: "column leaf" + (pk ? " is-pk" : ""),
-              title: `${c.name} ${c.dataType}${c.nullable ? "" : " NOT NULL"}${c.defaultValue ? " DEFAULT " + c.defaultValue : ""}${pk ? " (primary key)" : ""}`,
-              onContext: (ev: MouseEvent) => showMenu(ev.clientX, ev.clientY, [{ label: "Copy name", icon: "copy", onClick: () => this.host.copy(c.name) }]),
-            };
-          }),
-        );
-        if (t.primaryKey.length) {
-          const pkIx = t.indexes?.find((i) => i.primary);
-          folder("keys", "Keys", "key", 1, () => [
-            { key: `${key}:pk`, label: pkIx?.name ?? "primary key", icon: "key", iconCls: "pk", meta: t.primaryKey.join(", "), metaMono: true, cls: "leaf", title: `PRIMARY KEY (${t.primaryKey.join(", ")})` },
-          ]);
+        // Board AF: columns sit directly under the table (no Columns / Keys folders); key = primary key, arrow =
+        // foreign key (target in the tooltip), trailing ? = nullable.
+        const fkOf = new Map<string, ForeignKeyNode>();
+        for (const fk of t.foreignKeys ?? []) for (const col of fk.columns) if (!fkOf.has(col)) fkOf.set(col, fk);
+        for (const c of t.columns) {
+          const pk = t.primaryKey.includes(c.name);
+          const fk = fkOf.get(c.name);
+          const fkIx = fk ? fk.columns.indexOf(c.name) : -1;
+          const target = fk ? `${fk.refSchema && fk.refSchema !== s.name ? fk.refSchema + "." : ""}${fk.refTable}.${fk.refColumns[fkIx] ?? fk.refColumns[0] ?? ""}` : "";
+          out.push({
+            key: `${key}:col:${c.name}`,
+            label: c.name,
+            icon: pk ? "key" : fk ? "fk" : "column",
+            tint: pk ? "key" : fk ? "fk" : "col",
+            iconSize: pk || fk ? undefined : 11,
+            iconCls: pk ? "pk" : "",
+            meta: c.dataType + (c.nullable ? " ?" : ""),
+            metaMono: true,
+            cls: "column leaf" + (pk ? " is-pk" : "") + (fk ? " is-fk" : ""),
+            title: `${c.name} ${c.dataType}${c.nullable ? " · nullable" : " · NOT NULL"}${c.defaultValue ? " DEFAULT " + c.defaultValue : ""}${pk ? " · primary key" : ""}${fk ? " · foreign key → " + target : ""}`,
+            onContext: (ev: MouseEvent) => showMenu(ev.clientX, ev.clientY, [{ label: "Copy name", icon: "copy", onClick: () => this.host.copy(c.name) }]),
+          });
         }
         if (t.foreignKeys?.length) {
-          folder("fks", "Foreign keys", "fk", t.foreignKeys.length, () =>
+          folder("fks", "Foreign keys", "fk", "fk", t.foreignKeys.length, () =>
             t.foreignKeys.map((fk) => ({
               key: `${key}:fk:${fk.name}`,
               label: fk.name,
               icon: "fk",
+              tint: "fk",
               meta: fkLabel(fk),
               metaMono: true,
               cls: "leaf",
@@ -859,11 +965,12 @@ export class Explorer {
           );
         }
         if (t.indexes?.length) {
-          folder("ix", "Indexes", "index", t.indexes.length, () =>
+          folder("ix", "Indexes", "index", "index", t.indexes.length, () =>
             t.indexes.map((ix) => ({
               key: `${key}:ix:${ix.name}`,
               label: ix.name,
               icon: "index",
+              tint: "index",
               meta: ix.columns.join(", "),
               metaMono: true,
               tag: ixTag(ix),
@@ -905,6 +1012,7 @@ export class Explorer {
       key,
       label: dbLabel(d.name),
       icon: "database",
+      tint: "db",
       meta: meta || undefined,
       expandable: true,
       redisDb: true,
@@ -1017,7 +1125,7 @@ export class Explorer {
       key: `rf:${id}:${db}:${f.path}`,
       label: f.name || "(empty)",
       icon: "folder",
-      meta: f.count.toLocaleString(),
+      count: f.count.toLocaleString(),
       expandable: true,
       cls: "group rfolder",
       title: `${f.path}* — ${f.count.toLocaleString()} loaded key${f.count === 1 ? "" : "s"}`,
@@ -1161,6 +1269,7 @@ export class Explorer {
             key: `kf:tp:${id}:${t.name}`,
             label: t.name,
             icon: "topic",
+            tint: "topic",
             meta: `${t.partitions}p`,
             cls: "leaf ktopic" + (t.internal ? " internal" : ""),
             title: `${t.name} — ${t.partitions} partition${t.partitions === 1 ? "" : "s"} · RF ${t.replicationFactor}${t.internal ? " · internal" : ""}`,
@@ -1181,6 +1290,7 @@ export class Explorer {
             key: `kf:gp:${id}:${g.groupId}`,
             label: g.groupId,
             icon: "group",
+            tint: "cgroup",
             meta: stateLabel(g.state),
             metaCls: stateClass(g.state),
             cls: "leaf kgroup",
@@ -1197,6 +1307,7 @@ export class Explorer {
         key: `kf:br:${id}:${b.id}`,
         label: `${b.id} · ${b.host}:${b.port}`,
         icon: "server",
+        tint: "server",
         meta: b.isController ? "controller" : undefined,
         cls: "leaf kbroker",
         title: `Broker ${b.id} — ${b.host}:${b.port}${b.isController ? " (controller)" : ""}`,
@@ -1206,7 +1317,8 @@ export class Explorer {
         key: `kf:t:${id}`,
         label: "Topics",
         icon: "topic",
-        meta: String(topics.length),
+        tint: "topic",
+        count: String(topics.length),
         expandable: true,
         cls: "group",
         children: topicRows,
@@ -1217,8 +1329,8 @@ export class Explorer {
           ]),
       },
       this.schemasSpec(e),
-      { key: `kf:g:${id}`, label: "Consumer groups", icon: "group", meta: String(groups.length), expandable: true, cls: "group", children: groupRows },
-      { key: `kf:b:${id}`, label: "Brokers", icon: "server", meta: String(o.brokers.length), expandable: true, cls: "group", children: brokerRows },
+      { key: `kf:g:${id}`, label: "Consumer groups", icon: "group", tint: "cgroup", count: String(groups.length), expandable: true, cls: "group", children: groupRows },
+      { key: `kf:b:${id}`, label: "Brokers", icon: "server", tint: "server", count: String(o.brokers.length), expandable: true, cls: "group", children: brokerRows },
     ];
   }
 
@@ -1304,7 +1416,7 @@ export class Explorer {
         key,
         label: name,
         icon: "folder",
-        meta: String(list.length),
+        count: String(list.length),
         expandable: true,
         cls: "folder",
         title: `${name} — ${list.length} data source${list.length === 1 ? "" : "s"}`,
@@ -1360,12 +1472,18 @@ export class Explorer {
       return;
     }
     this.flat = this.flatten();
+    // Board AF: parents (pinned header), the selected row's guide run.
+    this.parents = parentIndexes(this.flat);
+    this.run = activeRun(this.flat, this.selected ? this.flat.findIndex((f) => f.spec.key === this.selected) : -1);
+    this.pinKey = "";
+    this.syncReveal();
     const entries = store.list();
     const n = this.flat.length;
     if (entries.length === 0) {
       this.inner.style.height = "";
       this.rendered.clear();
       clear(this.inner);
+      this.paintPin();
       this.inner.appendChild(
         h(
           "div",
@@ -1390,6 +1508,7 @@ export class Explorer {
       if (n === 0) {
         this.inner.style.height = "";
         this.inner.appendChild(h("div", { class: "empty-note" }, "Nothing matches the filter."));
+        this.paintPin();
         return;
       }
     }
@@ -1412,9 +1531,83 @@ export class Explorer {
       this.rendered.set(i, el);
       this.inner.appendChild(el);
     }
+    this.paintPin();
   }
 
-  private rowEl(fr: Flat, idx: number): HTMLElement {
+  // ------------------------------------------------------------------ pinned ancestor header (board AF)
+
+  /** The pinned header: the ancestors (data source, path, nearest parent) of the first row under it. Always on, up to 3 rows. */
+  private paintPin(): void {
+    const layout = this.drag || this.flat.length === 0 ? [] : pinnedHeader(this.parents, this.flat.length, this.tree.scrollTop, this.rowH, (i) => this.flat[i].spec.dropFolder !== undefined);
+    const sig = layout.map((x) => ("row" in x ? x.row : "p" + x.path.join("."))).join(",");
+    if (sig === this.pinKey && this.pinKey !== "") return;
+    if (sig === "" && this.pinKey === "" && this.pinRows === 0) return;
+    this.pinKey = sig;
+    this.pinRows = layout.length;
+    clear(this.pin);
+    if (layout.length === 0) return;
+    const box = h("div", { class: "tree-pin-box" });
+    for (const it of layout) box.appendChild("row" in it ? this.rowEl(this.flat[it.row], it.row, true) : this.pinPathEl(it));
+    this.pin.appendChild(box);
+  }
+
+  /** The middle of a long path (database › schema › group) as one muted line. */
+  private pinPathEl(it: Extract<PinItem, { path: number[] }>): HTMLElement {
+    const names = it.path.map((i) => this.flat[i].spec.label);
+    const first = it.path[0];
+    return h(
+      "div",
+      { class: "node-row pin-path", title: names.join(" › "), onclick: () => this.scrollToRow(first) },
+      h("span", { class: "indent", style: `width:${indentOf(this.flat[first].depth, this.density) + 14}px` }),
+      h("span", { class: "label" }, names.join("  ›  ")),
+    );
+  }
+
+  /** Scrolls row `idx` to just below its own pinned header, and selects it. */
+  private scrollToRow(idx: number): void {
+    const above = ancestorsOf(this.parents, idx).filter((i) => this.flat[i].spec.dropFolder === undefined);
+    const pinned = Math.min(above.length, 3);
+    this.selected = this.flat[idx].spec.key;
+    this.tree.scrollTop = Math.max(0, (idx - pinned) * this.rowH);
+    this.render();
+  }
+
+  // ------------------------------------------------------------------ row estimates (board AF)
+
+  /** "~83M" for a base table, from the cached table statistics (tableStats.ts). Never queries by itself. */
+  private estimateOf(st: StatRef): string {
+    const e = store.conns.get(st.connId);
+    if (!e) return "";
+    const map = peekTableStats(st.connId, st.database);
+    if (!map) {
+      this.wantStats(st);
+      return "";
+    }
+    return formatRowEstimate(map.get(statKey(e.config.driver, st.schema, st.table))?.rows);
+  }
+
+  /** Reads the statistics of one (data source, database) once — in flight and failures are remembered — then repaints. */
+  private wantStats(st: StatRef): void {
+    const k = `${st.connId}\u0000${st.database ?? ""}`;
+    if (this.statsBusy.has(k)) return;
+    const failed = this.statsFailed.get(k);
+    if (failed !== undefined && Date.now() - failed < 5 * 60_000) return;
+    if (store.conns.get(st.connId)?.status !== "connected") return;
+    this.statsBusy.add(k);
+    getTableStats(st.connId, st.database).then(
+      () => {
+        this.statsFailed.delete(k);
+        this.statsBusy.delete(k);
+        this.paintWindow(true);
+      },
+      () => {
+        this.statsFailed.set(k, Date.now());
+        this.statsBusy.delete(k);
+      },
+    );
+  }
+
+  private rowEl(fr: Flat, idx: number, pinned = false): HTMLElement {
     const s = fr.spec;
     const expandable = !!s.expandable;
     const compact = this.density === "compact";
@@ -1423,30 +1616,63 @@ export class Explorer {
     if (!lead && s.look) {
       lead = svgIcon(hasIcon(s.look.icon) ? s.look.icon : "folder", compact ? 14 : 16, s.look.color ?? "currentColor", 2);
     } else if (!lead && s.icon) {
-      lead = icon(s.icon, compact ? 13 : 15);
+      const base = compact ? 14 : 16;
+      const size = s.iconSize ? (compact ? s.iconSize : s.iconSize + 2) : base;
+      lead = icon(s.icon, size);
       if (s.iconCls) lead.classList.add(s.iconCls);
+      // a smaller glyph keeps the label column aligned with its full-size siblings
+      if (size < base) {
+        lead.style.marginLeft = 2 + (base - size) / 2 + "px";
+        lead.style.marginRight = 7 + (base - size) / 2 + "px";
+      }
     }
-    const dragging = this.drag !== null && s.dragKey === this.drag.key;
+    const dragging = !pinned && this.drag !== null && s.dragKey === this.drag.key;
+    // Indent guides: one hairline per ancestor level (the .indent span's background); the selected row's parent
+    // level is brighter along its run of rows.
+    const hi = !pinned && this.run !== null && idx > this.run.a && idx <= this.run.b;
+    const indentCls = "indent" + (hi ? " hi" : "");
+    const indentStyle = `width:${indentOf(fr.depth, this.density)}px` + (hi && this.run ? `;--gx:${guideX(this.run.lvl, compact)}px` : "");
+    const meta = s.stat ? this.estimateOf(s.stat) : s.meta;
     const r = h(
       "div",
       {
-        class: "node-row " + (s.cls ?? "") + (this.selected === s.key || (s.multiConn !== undefined && this.multi.includes(s.multiConn)) || this.multiTables.has(s.key) ? " selected" : "") + (s.actions && s.actions.length ? " has-actions" : "") + (dragging ? " dragging" : ""),
-        role: "treeitem",
-        "aria-level": String(fr.depth + 1),
-        "aria-expanded": expandable ? String(fr.open) : undefined,
-        "aria-selected": this.selected === s.key ? "true" : undefined,
-        title: s.title ?? (s.meta ? `${s.label} — ${s.meta}` : s.label),
-        style: `top:${idx * this.rowH}px`,
+        class:
+          "node-row " +
+          (s.cls ?? "") +
+          (s.tint ? " tint-" + s.tint : "") +
+          (this.selected === s.key || (s.multiConn !== undefined && this.multi.includes(s.multiConn)) || this.multiTables.has(s.key) ? " selected" : "") +
+          (s.actions && s.actions.length ? " has-actions" : "") +
+          (dragging ? " dragging" : "") +
+          (s.cls === "folder" && fr.depth === 0 && idx > 0 ? " sep-top" : ""),
+        role: pinned ? undefined : "treeitem",
+        "aria-level": pinned ? undefined : String(fr.depth + 1),
+        "aria-expanded": expandable && !pinned ? String(fr.open) : undefined,
+        "aria-selected": this.selected === s.key && !pinned ? "true" : undefined,
+        title: s.title ?? (s.meta || s.count ? `${s.label} — ${s.meta ?? s.count}` : s.label),
+        style: pinned ? undefined : `top:${idx * this.rowH}px`,
       },
-      h("span", { class: "indent", style: `width:${indentOf(fr.depth, this.density)}px` }),
+      h("span", { class: indentCls, style: indentStyle }),
       caret,
       lead,
       h("span", { class: "label", style: s.look?.color ? `color:${s.look.color}` : undefined }, s.label),
       s.tag ? h("span", { class: "badge-tag" + (s.tagCls ? " " + s.tagCls : "") }, s.tag) : null,
-      s.meta ? h("span", { class: "meta" + (s.metaMono ? " mono" : "") + (s.metaCls ? " " + s.metaCls : "") }, s.meta) : null,
-      s.actions && s.actions.length ? h("span", { class: "node-actions" }, s.actions) : null,
-      s.chip ?? null,
+      meta ? h("span", { class: "meta" + (s.metaMono ? " mono" : "") + (s.metaCls ? " " + s.metaCls : "") }, meta) : null,
+      s.count ? h("span", { class: "count-pill" }, s.count) : null,
+      !pinned && s.actions && s.actions.length ? h("span", { class: "node-actions" }, s.actions) : null,
+      !pinned ? (s.chip ?? null) : null,
     );
+    if (pinned) {
+      // A pinned row: click scrolls the ancestor back into view and selects it; its chevron collapses it.
+      r.addEventListener("click", (e) => {
+        const onTwisty = e.target instanceof Element && e.target.closest(".twisty") !== null;
+        if (onTwisty && expandable) {
+          this.selected = s.key;
+          this.toggle(s);
+          this.scrollToRow(idx);
+        } else this.scrollToRow(idx);
+      });
+      return r;
+    }
     if (s.dragKey && !this.filter) {
       const dk = s.dragKey;
       r.draggable = true;
@@ -1488,11 +1714,20 @@ export class Explorer {
       if (this.multi.length) this.multi = [];
       if (this.multiTables.size) this.multiTables.clear();
       this.selected = s.key;
-      if (s.onClick) s.onClick(e, s);
-      else if (expandable) this.toggle(s);
-      else this.render();
+      if (s.onClick) return void s.onClick(e, s);
+      // Containers keep click-to-toggle; tables / views only select (chevron / → expands, double-click / ↵ opens).
+      const act = clickAction({ expandable, selectOnly: !!s.selectOnClick, onTwisty: e.target instanceof Element && e.target.closest(".twisty") !== null, detail: e.detail });
+      if (act === "toggle") this.toggle(s);
+      else if (act === "select") this.render();
     });
-    if (s.onDbl) r.addEventListener("dblclick", s.onDbl);
+    if (s.onDbl) {
+      const onDbl = s.onDbl;
+      // A double-click on the chevron is two expand / collapse clicks, not "open".
+      r.addEventListener("dblclick", (e) => {
+        if (e.target instanceof Element && e.target.closest(".twisty") !== null) return;
+        onDbl();
+      });
+    }
     if (s.onContext) {
       r.addEventListener("contextmenu", (e) => {
         e.preventDefault();
@@ -1717,7 +1952,14 @@ export class Explorer {
     const bVault = btn("key", "Vault profiles", () => openVaultProfiles());
     const bSsh = btn("server", "SSH configurations", () => openSshProfilesDialog());
     const bHistory = btn("clock", "Query history", () => this.host.toggleHistory());
-    const bImport = btn("download", "Import from DataGrip", () => this.host.importDataGrip());
+    // v0.26 (board AF): the same two choices as File › Import data sources.
+    const bImport: HTMLButtonElement = btn("download", "Import data sources", () => {
+      const r = bImport.getBoundingClientRect();
+      showMenu(r.left, r.top, [
+        { label: "From DataTrip file…", icon: "file", onClick: () => (this.host.importSources ? this.host.importSources() : this.host.importDataGrip()) },
+        { label: "From DataGrip…", icon: "download", onClick: () => this.host.importDataGrip() },
+      ]);
+    });
     const pill = h("button", { class: "side-k", type: "button", "aria-label": "Command palette", onclick: () => this.host.openPalette() });
     const bHelp = h("button", { class: "side-tool side-help", type: "button", "aria-label": "Help", onclick: () => this.host.openHelp() }, "?");
     const label = (name: string, key: string): string => (key ? `${name} (${key})` : name);
@@ -1726,7 +1968,7 @@ export class Explorer {
       bVault.title = "Vault profiles — tokens, OIDC sign-in, which data sources use them";
       bSsh.title = "SSH configurations — jump hosts and keys";
       bHistory.title = label("Query history", formatBinding("Mod-Shift-H"));
-      bImport.title = "Import data sources from DataGrip";
+      bImport.title = "Import data sources (DataTrip file or DataGrip)";
       bHelp.title = label("Help", shortcutLabel("help"));
       const k = shortcutLabel("commandPalette");
       pill.textContent = k || "⌘K";
@@ -1822,6 +2064,8 @@ export class Explorer {
         },
         ...(sql.length >= 2 ? [{ label: `Query ${names.slice(0, -1).join(", ")} and ${names[names.length - 1]} together`, disabled: true }] : []),
         { sep: true },
+        { label: `Export ${ents.length} data sources…`, icon: "upload", onClick: () => this.host.exportSources?.(ents.map((e) => e.config.id)) },
+        { sep: true },
         { label: "Reconnect all", icon: "refresh", onClick: () => ents.forEach((e) => void this.reconnect(e.config.id)) },
         {
           label: "Disconnect all",
@@ -1860,7 +2104,10 @@ export class Explorer {
       { label: "Refresh", icon: "refresh", disabled: !connected, onClick: () => void this.refresh(id) },
       { sep: true },
       { label: "Edit…", icon: "pencil", onClick: () => this.host.editConnection(id) },
+      { label: "Duplicate…", icon: "copy", hint: shortcutLabel("duplicateSource"), onClick: () => this.host.duplicateConnection?.(id) },
       { label: "Color & icon…", icon: "palette", onClick: () => this.openLook(ev, this.connLookTarget(e)) },
+      { sep: true },
+      { label: "Export data source…", icon: "upload", onClick: () => this.host.exportSources?.([id]) },
       { sep: true },
       { label: "Move up", icon: "up", hint: ALT_UP, disabled: !canShift(connKey(id), -1), onClick: () => this.moveSelected(connKey(id), -1) },
       { label: "Move down", icon: "down", hint: ALT_DOWN, disabled: !canShift(connKey(id), 1), onClick: () => this.moveSelected(connKey(id), 1) },
@@ -1943,6 +2190,7 @@ export class Explorer {
           }
         },
       },
+      { label: `Export folder “${name}”…`, icon: "upload", onClick: () => this.host.exportSources?.(ids) },
       { label: "Use Vault profile", icon: "key", hint: "▸", onClick: () => window.setTimeout(() => this.vaultProfileMenu(ev.clientX, ev.clientY, members), 0) },
       { sep: true },
       {

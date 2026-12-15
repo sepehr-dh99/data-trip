@@ -1360,8 +1360,9 @@ body.resizing-row .c-split::after {
   color: var(--text-3);
   font-size: 11.5px;
   font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+  letter-spacing: 0.02em;
+  /* column titles are database identifiers: show them exactly as returned */
+  text-transform: none;
   cursor: pointer;
   transition: color 0.12s;
 }
@@ -3274,7 +3275,7 @@ html.os-linux .overlay::before {
 }
 .crumb-label {
   min-width: 0;
-  max-width: 170px;
+  max-width: 200px;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -3316,41 +3317,7 @@ html.os-linux .overlay::before {
   justify-content: center;
   color: var(--text-2);
 }
-/* Wide: one line (tabs may shrink to 120px). When the line does not fit, app.ts adds .stacked: the tab
-   strip and run controls stay on the first row and the breadcrumb moves to a second row. */
-.capsule:not(.stacked) .crumbs {
-  flex-shrink: 0;
-}
-.capsule:not(.stacked) .cap-tabs-wrap {
-  min-width: 120px;
-}
-.capsule.stacked {
-  flex-wrap: wrap;
-  justify-content: center;
-  row-gap: 4px;
-  border-radius: 24px;
-}
-.capsule.stacked > .cap-sep {
-  display: none;
-}
-.capsule.stacked > .cap-tabs-wrap {
-  order: 1;
-  flex: 1 1 0;
-}
-.capsule.stacked > .cap-actions {
-  order: 2;
-}
-.capsule.stacked > .cap-icon {
-  order: 3;
-}
-.capsule.stacked > .crumbs {
-  order: 4;
-  flex: 1 0 100%;
-  justify-content: center;
-}
-.sheet.cap-stacked .console {
-  padding-top: 102px;
-}
+/* The capsule is one line at every width (board AG): capsuleLayout.ts decides what gives way (see capsule.css). */
 .nav-catcher {
   position: absolute;
   inset: 0;
@@ -3982,9 +3949,6 @@ html.os-linux .scope-pop {
   flex-direction: column;
   padding-top: 60px;
   outline: none;
-}
-.sheet.cap-stacked .kafkaview {
-  padding-top: 102px;
 }
 .spinner.sm {
   width: 12px;

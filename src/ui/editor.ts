@@ -29,6 +29,7 @@ import { findAnchor, normSql, relocateAnchors, statementFor } from "./inlineResu
 import type { ChangedRange, InlineAnchor } from "./inlineResults";
 import type { Driver } from "../types";
 import { filterCompletions, splitOptionsFor } from "./sqlutil";
+import { sectionedKeyword } from "./keywordSection";
 import { codeMirrorKey, matchAction, shortcutLabel } from "./keymap";
 import { onSettingsChange } from "./settings";
 import { REDIS_COMMANDS, redisLinesAt, splitRedisLines } from "./redis";
@@ -843,6 +844,8 @@ export class SqlEditor {
         dialect: DIALECTS[this.driver],
         schema: this.schemaOwned ? {} : this.schema,
         upperCaseKeywords: true,
+        // code insight's completions are sectioned; unsectioned keywords would rank above all of them
+        ...(this.schemaOwned ? { keywordCompletion: sectionedKeyword } : {}),
       }),
       autocompletion({ icons: false }),
       placeholder("Write SQL here — Ctrl/Cmd+Enter runs the statement at the cursor."),
