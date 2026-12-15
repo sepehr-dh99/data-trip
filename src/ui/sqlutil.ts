@@ -638,7 +638,8 @@ export function statementColumns(sql: string, driver: Driver, schema: Record<str
   const masked = maskCode(sql, driver);
   for (const m of masked.matchAll(TABLE_REF)) {
     const raw = sql.slice(m.index + m[0].length - m[1].length, m.index + m[0].length);
-    const parts = (raw.match(PART) ?? []).map(unquotePart).slice(-2);
+    // TABLE_REF matched at least one name part
+    const parts = (raw.match(PART) as RegExpMatchArray).map(unquotePart).slice(-2);
     const key = parts.join(".");
     const cols = schema[key] ?? lower.get(key.toLowerCase());
     for (const c of cols ?? []) out.add(c);

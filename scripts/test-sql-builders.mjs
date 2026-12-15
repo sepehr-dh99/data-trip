@@ -1092,6 +1092,7 @@ test("statementColumns: columns of quoted / bare / three-part table names, case-
   assert.deepEqual(U.statementColumns("select * from mydb.public.refund", "postgres", sch), ["id", "service"]);
   assert.deepEqual(U.statementColumns("SELECT * FROM PUBLIC.REFUND", "postgres", sch), ["id", "service"]);
   assert.deepEqual(U.statementColumns("update refund set ", "postgres", sch), ["id", "service"]);
+  assert.deepEqual(U.statementColumns("select * from nowhere join public.missing m on", "postgres", sch), []);
 });
 
 console.log(`${passed} passed, ${failed} failed`);
