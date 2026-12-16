@@ -165,8 +165,24 @@ export function pinnedHeader(parents: Int32Array, count: number, scrollTop: numb
 
 // ------------------------------------------------------------------ row offsets
 
-/** Extra height of a separator row (a top-level folder after the first row): the line sits in the middle of it. */
-export const SEP_GAP = 8;
+/** Extra height of a separator row (see separatorRows): the line sits in the middle of it. */
+export const SEP_GAP = 12;
+
+/** Which rows get a separator line above them: every top-level folder after the first row, and the first top-level
+ *  row that follows a folder's block (an ungrouped connection after a folder otherwise reads as the folder's child). */
+export function separatorRows(rows: readonly (TreeRow & { folder: boolean })[]): boolean[] {
+  const out = new Array<boolean>(rows.length).fill(false);
+  let prevTopFolder = false;
+  let seenTop = false;
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (r.depth !== 0) continue;
+    out[i] = seenTop && (r.folder || prevTopFolder);
+    prevTopFolder = r.folder;
+    seenTop = true;
+  }
+  return out;
+}
 
 /** Top offset of each of `count` rows plus the total height last; `sep(i)` rows are `gap` taller. */
 export function rowTops(count: number, rowH: number, gap: number, sep: (i: number) => boolean): number[] {

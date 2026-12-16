@@ -193,18 +193,28 @@ test("planReveal: keys to open and the table row to select", () => {
 test("rowTops / rowAtOffset: separator rows are SEP_GAP taller, every offset maps back to its row", () => {
   const sep = (i) => i === 2 || i === 5;
   const tops = M.rowTops(7, 22, M.SEP_GAP, sep);
-  assert.equal(M.SEP_GAP, 8);
-  assert.deepEqual(tops, [0, 22, 44, 74, 96, 118, 148, 170]);
+  assert.equal(M.SEP_GAP, 12);
+  assert.deepEqual(tops, [0, 22, 44, 78, 100, 122, 156, 178]);
   assert.equal(M.rowAtOffset(tops, -5), 0);
   assert.equal(M.rowAtOffset(tops, 0), 0);
   assert.equal(M.rowAtOffset(tops, 21.9), 0);
   assert.equal(M.rowAtOffset(tops, 44), 2);
-  assert.equal(M.rowAtOffset(tops, 73), 2);
-  assert.equal(M.rowAtOffset(tops, 74), 3);
-  assert.equal(M.rowAtOffset(tops, 169), 6);
+  assert.equal(M.rowAtOffset(tops, 77), 2);
+  assert.equal(M.rowAtOffset(tops, 78), 3);
+  assert.equal(M.rowAtOffset(tops, 177), 6);
   assert.equal(M.rowAtOffset(tops, 10_000), 6);
   assert.equal(M.rowAtOffset([0], 50), 0);
   for (let i = 0; i < 7; i++) assert.equal(M.rowAtOffset(tops, tops[i]), i);
+});
+
+test("separatorRows: top-level folders after the first row, and the first top-level row after a folder's block", () => {
+  const r = (depth, folder = false) => ({ depth, folder });
+  // folder A (+2 children), folder B (+1 child), ungrouped X (+1 child), ungrouped Y, folder C
+  const rows = [r(0, true), r(1), r(2), r(0, true), r(1), r(0), r(1), r(0), r(0, true)];
+  assert.deepEqual(M.separatorRows(rows), [false, false, false, true, false, true, false, false, true]);
+  // ungrouped rows first: no line between them, a line before the first folder
+  assert.deepEqual(M.separatorRows([r(0), r(1), r(0), r(0, true)]), [false, false, false, true]);
+  assert.deepEqual(M.separatorRows([]), []);
 });
 
 test("pinnedHeader: takes the first visible row from the variable offsets when given", () => {

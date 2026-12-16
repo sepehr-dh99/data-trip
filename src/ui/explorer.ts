@@ -50,7 +50,7 @@ import type { TableRef } from "./erdOpen";
 import type { DbTarget } from "./dataTools";
 import { getTableStats, peekTableStats, statKey } from "./tableStats";
 import type { NavKey, PinItem } from "./treeModel";
-import { SEP_GAP, activeRun, ancestorsOf, clickAction, formatRowEstimate, guideX, navCommand, parentIndexes, pinnedHeader, rowAtOffset, rowTops, shortVersion } from "./treeModel";
+import { SEP_GAP, activeRun, separatorRows, ancestorsOf, clickAction, formatRowEstimate, guideX, navCommand, parentIndexes, pinnedHeader, rowAtOffset, rowTops, shortVersion } from "./treeModel";
 
 /** Board AA: schema compare, loaded on first use (`source`: the schema it was opened from). */
 export const openCompare = (r?: import("./comparePane").CompareRequest): void =>
@@ -260,6 +260,8 @@ export class Explorer {
   private rowH = ROW_HEIGHT[getDensity()];
   /** Top of every flat row (+ the total height last): separator rows are SEP_GAP taller (render() rebuilds it). */
   private tops: number[] = [0];
+  /** Rows drawn with a separator above them (separatorRows; render() rebuilds it with `tops`). */
+  private seps: boolean[] = [];
   /** ⌘/Ctrl-click multi-selection of data sources, in the order they were picked. */
   private multi: string[] = [];
   /** v0.24: ⌘/Ctrl-click multi-selection of tables (one database), by row key, in the order picked. */
@@ -1475,6 +1477,7 @@ export class Explorer {
       return;
     }
     this.flat = this.flatten();
+    this.seps = separatorRows(this.flat.map((f) => ({ depth: f.depth, folder: f.spec.cls === "folder" })));
     this.tops = rowTops(this.flat.length, this.rowH, SEP_GAP, (i) => this.isSep(i));
     // Board AF: parents (pinned header), the selected row's guide run.
     this.parents = parentIndexes(this.flat);
@@ -1611,10 +1614,10 @@ export class Explorer {
     );
   }
 
-  /** A top-level folder after the first row: drawn with a separator line above it, in a gap of its own. */
+  /** Drawn with a separator line above it, in a gap of its own (separatorRows: top-level folders and the first
+   *  top-level row after a folder's block). */
   private isSep(i: number): boolean {
-    const f = this.flat[i];
-    return i > 0 && !!f && f.spec.cls === "folder" && f.depth === 0;
+    return this.seps[i] === true;
   }
 
   /** Top of flat row `i` (i = length: the total height). */
