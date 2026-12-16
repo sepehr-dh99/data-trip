@@ -4,15 +4,19 @@
 /* ================================================================== sidebar toolbar */
 .side-tools {
   flex: none;
+  container-type: inline-size;
   display: flex;
   align-items: center;
   gap: 4px;
   height: 48px;
   padding: 0 10px;
   border-top: 1px solid var(--hair);
+  overflow: hidden;
 }
+/* buttons give up width before anything is clipped (the sidebar can be dragged down to 200px) */
 .side-tool {
-  flex: none;
+  flex: 0 1 34px;
+  min-width: 24px;
   width: 34px;
   height: 34px;
   padding: 0;
@@ -47,8 +51,15 @@
   height: 42px;
 }
 .sidebar.compact .side-tool {
+  flex-basis: 30px;
   width: 30px;
   height: 30px;
+}
+/* too narrow for the ⌘K pill as well: the shortcut and the menu still open the palette */
+@container (max-width: 230px) {
+  .side-k {
+    display: none;
+  }
 }
 
 /* ================================================================== ☰ app menu (Windows / Linux) */
