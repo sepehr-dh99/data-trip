@@ -5,6 +5,7 @@ import { api } from "../api";
 import { getPlatform, isDesktop } from "../platform";
 import { DEFAULT_THEME, TOKEN_KEYS, getTheme } from "./themes";
 import type { TokenKey } from "./themes";
+import { APP_THEME_TOKENS, DEFAULT_APP_THEME, appThemeVars, getAppTheme } from "./appThemes";
 import { getDensity, setDensity } from "./prefs";
 import type { Density } from "./prefs";
 import { defaultSnippetSettings, mergeSnippetSettings } from "./snippets";
@@ -56,6 +57,8 @@ export interface AppSettings {
     tokenColors: Partial<Record<TokenKey, string>>;
   };
   appearance: {
+    /** App theme id (appThemes.ts). */
+    theme: string;
     accent: string;
     glow: number;
     uiSize: UiSize;
@@ -165,7 +168,7 @@ export const PAGE_SIZES: PageSize[] = [100, 500, 1000, 0];
 export function defaultSettings(): AppSettings {
   return {
     editor: { fontFamily: "jetbrains", fontSize: 13, lineHeight: "normal", ligatures: true, colorTheme: DEFAULT_THEME, tokenColors: {} },
-    appearance: { accent: "#FF1A3C", glow: 55, uiSize: "m", reduceTransparency: false, density: getDensity() },
+    appearance: { theme: DEFAULT_APP_THEME, accent: "#FF1A3C", glow: 55, uiSize: "m", reduceTransparency: false, density: getDensity() },
     results: { pageSize: 500, borders: true, typeColors: true, countRows: false, nullText: "NULL", maxColWidth: 320 },
     tabs: { placement: "top", sort: "manual", group: "source", naming: "table", customGroups: [], pinned: [] },
     keymap: { preset: "datatrip", overrides: {} },
@@ -251,6 +254,7 @@ export function mergeSettings(raw: unknown): AppSettings {
       tokenColors,
     },
     appearance: {
+      theme: getAppTheme(str(a.theme, DEFAULT_APP_THEME)).id,
       accent: typeof a.accent === "string" && HEX.test(a.accent) ? a.accent : d.appearance.accent,
       glow: Math.round(num(a.glow, d.appearance.glow, 0, 100)),
       uiSize: oneOf<UiSize>(a.uiSize, ["s", "m", "l"], d.appearance.uiSize),
@@ -438,6 +442,11 @@ export function applySettings(s: AppSettings): void {
   st.setProperty("--syn-punct", tc.punct);
   st.setProperty("--syn-type", tc.type);
   st.setProperty("--syn-text", tc.text);
+  // app theme (tokens of glass.css §1; the default theme sets none)
+  for (const k of APP_THEME_TOKENS) st.removeProperty(k);
+  const tv = appThemeVars(s.appearance.theme, s.appearance.reduceTransparency);
+  for (const k of Object.keys(tv)) st.setProperty(k, tv[k]);
+  root.dataset.appTheme = s.appearance.theme;
   // accent
   const fam = accentFamily(s.appearance.accent);
   for (const k of Object.keys(fam)) st.setProperty(k, fam[k]);

@@ -10,7 +10,8 @@ import { ACTIONS, PRESET_LABELS, bindingOf, conflictFor, eventToBinding, formatB
 import type { ActionId } from "./keymap";
 import { FONT_LABELS, FONT_STACKS, HIBERNATE_ROWS, IDLE_MINUTES, defaultSettings, effectiveTokenColors, getSettings, lineHeightPx, onSettingsChange, updateSettings } from "./settings";
 import type { AppSettings, EditorFont, IdleMinutes, KeymapPreset, LineHeight, PageSize } from "./settings";
-import { THEMES, TOKEN_KEYS, TOKEN_PALETTE } from "./themes";
+import { THEMES, TOKEN_KEYS, TOKEN_PALETTE, getTheme } from "./themes";
+import { APP_THEMES } from "./appThemes";
 import type { TokenKey } from "./themes";
 import { buildAiSettings } from "./aiSettings";
 import { buildSnippetSettings } from "./snippetSettings";
@@ -34,7 +35,7 @@ interface SectionDef {
 const SECTIONS: SectionDef[] = [
   { id: "editor", label: "Editor", short: "Ed", color: "#ff3b5c", sub: "Font, size and color theme for SQL consoles" },
   { id: "insight", label: "Code insight", short: "Ci", color: "#30d158", sub: "Completion and inspections in SQL consoles" },
-  { id: "appearance", label: "Appearance", short: "Ap", color: "#5e5ce6", sub: "Accent, glass and density" },
+  { id: "appearance", label: "Appearance", short: "Ap", color: "#5e5ce6", sub: "Theme, accent, glass and density" },
   { id: "results", label: "Results grid", short: "Rs", color: "#0a84ff", sub: "Paging, borders and value display" },
   { id: "console", label: "Console", short: "Cn", color: "#ff6b3d", sub: "Where results show" },
   { id: "tabs", label: "Console tabs", short: "Tb", color: "#ff9f0a", sub: "Placement, sorting and names" },
@@ -442,6 +443,52 @@ class SettingsWindow {
 
   private buildAppearance(): void {
     const S = (): AppSettings => getSettings();
+    // v0.7.5: app themes — a card shows the canvas with its glow, a glass bar, the accent and two text levels
+    const cards = APP_THEMES.map((t) => {
+      const look = h(
+        "span",
+        {
+          class: "st-at-look",
+          "aria-hidden": "true",
+          style:
+            `background:radial-gradient(60% 80% at 12% 0%, ${t.accent}55, transparent 70%),` +
+            `radial-gradient(70% 90% at 100% 100%, ${t.glow[0]}66, transparent 70%),` +
+            `radial-gradient(50% 70% at 55% 110%, ${t.glow[1]}44, transparent 70%),${t.bg}`,
+        },
+        h(
+          "span",
+          { class: "st-at-glass", style: `background:${t.surface}cc` },
+          h("span", { class: "st-at-line", style: `background:${t.text}` }),
+          h("span", { class: "st-at-line short", style: `background:${t.text}66` }),
+          h("span", { class: "st-at-dot", style: `background:${t.accent}` }),
+        ),
+      );
+      const b = h(
+        "button",
+        {
+          class: "st-apptheme",
+          type: "button",
+          title: `${t.name} — also sets the ${t.accent} accent and ${getTheme(t.editor).name} editor colors`,
+          onclick: () =>
+            updateSettings((s) => {
+              s.appearance.theme = t.id;
+              s.appearance.accent = t.accent;
+              s.editor.colorTheme = t.editor;
+            }),
+        },
+        look,
+        h("span", { class: "st-at-name" }, t.name),
+      );
+      this.syncs.push(() => b.classList.toggle("on", S().appearance.theme === t.id));
+      return b;
+    });
+    const themeEl = h(
+      "div",
+      { class: "st-row col" },
+      h("div", { class: "st-row-text" }, h("div", { class: "st-row-title" }, "Theme"), h("div", { class: "st-row-desc" }, "Canvas, glass and glow colors. Picking one also sets its accent and editor text colors — change either below or in Editor.")),
+      h("div", { class: "st-appthemes" }, cards),
+    );
+    const theme = { el: themeEl, text: ("theme themes appearance dark color scheme " + APP_THEMES.map((t) => t.name).join(" ")).toLowerCase() };
     const dots = ACCENTS.map(([c, name]) => {
       const b = h("button", { class: "st-accent", type: "button", "aria-label": name, style: `background:${c};--ring:${c}`, onclick: () => updateSettings((s) => (s.appearance.accent = c)) });
       this.syncs.push(() => b.classList.toggle("on", S().appearance.accent.toLowerCase() === c.toLowerCase()));
@@ -460,7 +507,7 @@ class SettingsWindow {
     const ui = this.row("Interface size", "Sidebar, tabs and menus", this.seg("Interface size", [["s", "Small"], ["m", "Medium"], ["l", "Large"]], () => S().appearance.uiSize, (v) => updateSettings((s) => (s.appearance.uiSize = v))));
     const reduce = this.row("Reduce transparency", "Solid panels instead of glass (faster on older GPUs)", this.toggle("Reduce transparency", () => S().appearance.reduceTransparency, (v) => updateSettings((s) => (s.appearance.reduceTransparency = v))));
     const dens = this.row("Tree density", "Row height in the database explorer", this.seg("Tree density", [["compact", "Compact"], ["comfortable", "Comfortable"]], () => S().appearance.density, (v) => updateSettings((s) => (s.appearance.density = v))));
-    this.section("appearance", [accent, glow, ui, reduce, dens]);
+    this.section("appearance", [theme, accent, glow, ui, reduce, dens]);
   }
 
   // ------------------------------------------------------------------ Results grid

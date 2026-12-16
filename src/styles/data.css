@@ -999,7 +999,7 @@ select.input.iw-in {
   top: 0;
   height: 28px;
   padding: 0 8px;
-  background: rgba(40, 40, 46, 0.97);
+  background: rgba(var(--surface-rgb), 0.97);
   font: 600 11.5px var(--font-ui);
   text-align: left;
   white-space: nowrap;
@@ -1297,7 +1297,7 @@ select.input.iw-in {
 }
 .iw-failrow.head {
   border-top: 0;
-  background: rgba(40, 40, 46, 0.9);
+  background: rgba(var(--surface-rgb), 0.9);
   font: 600 11.5px var(--font-ui);
 }
 .iw-failrow .msg {

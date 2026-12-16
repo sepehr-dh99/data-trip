@@ -2452,3 +2452,15 @@ tests `scripts/test-tree.mjs`). No backend change.
   without passwords; no passphrase is asked. Wrong passphrase, tampered secrets and malformed files are still refused.
 - UI: the import dialog shows a file error in the file bar (error style) and in full in the table; Export and Duplicate
   toasts say how many passwords were included / copied and warn (error toast) when none were, or some could not be read.
+
+### App themes (Settings › Appearance › Theme)
+
+- `appearance.theme` (id from `src/ui/appThemes.ts`, unknown ids → `datatrip`). Themes: DataTrip (default), Graphite,
+  Abyss, Nord, Dracula, Tokyo Night, Catppuccin, Rosé Pine, Gruvbox, Evergreen, Ember, Synthwave — all dark.
+- A theme is a small palette (canvas, glass surface, text, three glow colors) that `appThemeVars` derives into the
+  glass.css §1 tokens (`--bg`, `--surface-rgb`, text levels, fills, selection, glass backgrounds, solids, `--glow-b/c/d`),
+  set inline on `<html>` by `applySettings`; all `APP_THEME_TOKENS` are cleared first. The default theme sets none, so it
+  is exactly the stylesheet. With Reduce transparency the glass backgrounds are opaque mixes of the same palette.
+- Picking a theme card also sets the theme's accent and its editor text-color preset (both stay editable). Appearance ›
+  Reset returns to DataTrip. `--surface-rgb` replaces the hardcoded `rgba(40, 40, 46, a)` popover backgrounds.
+- Test: `node --experimental-strip-types scripts/test-app-themes.mjs`.

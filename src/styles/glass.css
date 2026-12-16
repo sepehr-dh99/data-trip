@@ -23,6 +23,8 @@
 
   /* canvas */
   --bg: #111114;
+  /* glass surface tint as r, g, b (themes change it; used as rgba(var(--surface-rgb), a)) */
+  --surface-rgb: 40, 40, 46;
 
   /* accent */
   --accent: #ff1a3c;
@@ -74,7 +76,7 @@
   --muted-soft: rgba(142, 142, 150, 0.18);
 
   /* glass recipes (spec) */
-  --card-bg: rgba(40, 40, 46, 0.48);
+  --card-bg: rgba(var(--surface-rgb), 0.48);
   --card-blur: blur(30px) saturate(150%);
   --card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), inset 0 0 0 0.5px rgba(255, 255, 255, 0.07), 0 10px 30px rgba(0, 0, 0, 0.35);
   --sheet-bg: linear-gradient(160deg, rgba(28, 26, 34, 0.58), rgba(20, 20, 26, 0.66));
@@ -84,7 +86,7 @@
   --float-blur: blur(24px) saturate(160%);
   --float-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), inset 0 0 0 0.5px rgba(255, 255, 255, 0.08), 0 8px 28px rgba(0, 0, 0, 0.45);
   /* dialogs & menus: the card recipe, a little denser so text stays legible over the scrim */
-  --pop-bg: rgba(40, 40, 46, 0.78);
+  --pop-bg: rgba(var(--surface-rgb), 0.78);
   --pop-blur: blur(30px) saturate(150%);
   --pop-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), inset 0 0 0 0.5px rgba(255, 255, 255, 0.08), 0 24px 70px rgba(0, 0, 0, 0.55);
   --menu-bg: rgba(48, 48, 54, 0.82);
@@ -1570,6 +1572,15 @@ body.resizing-row .c-split::after {
   white-space: nowrap;
 }
 .g-pill {
+  /* last resort when even the narrowest layout below does not fit: scroll inside the pill, never spill past it */
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.g-pill::-webkit-scrollbar {
+  display: none;
+}
+.g-pill {
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), inset 0 0 0 0.5px rgba(255, 255, 255, 0.08), 0 8px 28px rgba(0, 0, 0, 0.5);
 }
 .pill-stat {
@@ -1772,6 +1783,23 @@ body.resizing-row .c-split::after {
     display: none;
   }
 }
+/* narrow result (e.g. console tabs docked on the right): drop the least useful pager parts first */
+@container (max-width: 1100px) {
+  .g-pill .pg-page {
+    display: none;
+  }
+}
+@container (max-width: 860px) {
+  .g-pill .pg-nav .pg-btn:first-child,
+  .g-pill .pg-nav .pg-btn:last-child {
+    display: none;
+  }
+}
+@container (max-width: 640px) {
+  .g-pill .pg-size {
+    display: none;
+  }
+}
 
 /* v0.21 (board Y): "⌘C copies as" chip and the Copy as preview panel at the bottom of the result */
 .g-copyfmt {
@@ -1795,7 +1823,7 @@ body.resizing-row .c-split::after {
     display: none;
   }
 }
-@container (max-width: 700px) {
+@container (max-width: 780px) {
   .g-copyfmt {
     display: none;
   }
@@ -2193,7 +2221,7 @@ select.input {
   background-position: right 13px center;
 }
 select.input option {
-  background: #2a2a30;
+  background: var(--solid-pop);
   color: var(--text);
 }
 input[type="number"].input::-webkit-inner-spin-button {
@@ -2838,13 +2866,13 @@ html.desktop.mac .side-logo {
 }
 /* Linux / WebKitGTK: smaller blur radii and denser surfaces keep compositing smooth. */
 html.os-linux {
-  --card-bg: rgba(40, 40, 46, 0.62);
+  --card-bg: rgba(var(--surface-rgb), 0.62);
   --card-blur: blur(16px) saturate(140%);
   --sheet-bg: linear-gradient(160deg, rgba(28, 26, 34, 0.7), rgba(20, 20, 26, 0.76));
   --sheet-blur: blur(16px) saturate(150%);
   --float-bg: rgba(48, 48, 54, 0.84);
   --float-blur: blur(12px) saturate(140%);
-  --pop-bg: rgba(40, 40, 46, 0.9);
+  --pop-bg: rgba(var(--surface-rgb), 0.9);
   --pop-blur: blur(16px) saturate(140%);
   --menu-bg: rgba(48, 48, 54, 0.92);
 }
@@ -3039,7 +3067,7 @@ html.os-linux .overlay::before {
   width: 330px;
   max-width: calc(100vw - 16px);
   border-radius: 18px;
-  background: rgba(40, 40, 46, 0.82);
+  background: rgba(var(--surface-rgb), 0.82);
   -webkit-backdrop-filter: blur(30px) saturate(160%);
   backdrop-filter: blur(30px) saturate(160%);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), inset 0 0 0 0.5px rgba(255, 255, 255, 0.09), 0 20px 50px rgba(0, 0, 0, 0.55);
@@ -4273,7 +4301,7 @@ button.kf-name {
   flex-direction: column;
   overflow: hidden;
   border-radius: 16px;
-  background: rgba(40, 40, 46, 0.55);
+  background: rgba(var(--surface-rgb), 0.55);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), inset 0 0 0 0.5px rgba(255, 255, 255, 0.07);
   font-size: 12px;
 }
@@ -4472,7 +4500,7 @@ button.kf-name {
   flex: 1;
   padding: 14px 16px;
   border-radius: 14px;
-  background: rgba(40, 40, 46, 0.5);
+  background: rgba(var(--surface-rgb), 0.5);
 }
 .kf-card-k {
   color: var(--text-3);
@@ -4589,7 +4617,7 @@ button.kf-name {
   gap: 6px;
   padding: 12px 14px;
   border-radius: 14px;
-  background: rgba(40, 40, 46, 0.5);
+  background: rgba(var(--surface-rgb), 0.5);
 }
 .kf-member-top {
   display: flex;
@@ -4940,7 +4968,7 @@ button.kf-name {
   gap: 10px;
   padding: 14px;
   border-radius: 18px;
-  background: rgba(40, 40, 46, 0.86);
+  background: rgba(var(--surface-rgb), 0.86);
   -webkit-backdrop-filter: blur(30px) saturate(160%);
   backdrop-filter: blur(30px) saturate(160%);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), inset 0 0 0 0.5px rgba(255, 255, 255, 0.09), 0 20px 50px rgba(0, 0, 0, 0.55);
@@ -5726,7 +5754,7 @@ button.kf-name {
   transform: scale(1.12);
 }
 .look-sw.on {
-  box-shadow: 0 0 0 2px #111114, 0 0 0 4px #fff;
+  box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px #fff;
 }
 .look-sw:focus-visible,
 .look-ic:focus-visible {

@@ -140,7 +140,7 @@
 .ir-table th {
   height: 26px;
   padding: 0 10px;
-  background: rgba(40, 40, 46, 0.7);
+  background: rgba(var(--surface-rgb), 0.7);
   color: var(--text-body);
   font: 600 11.5px var(--font-ui);
   text-align: left;
