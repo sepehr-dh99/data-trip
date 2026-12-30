@@ -2464,3 +2464,26 @@ tests `scripts/test-tree.mjs`). No backend change.
 - Picking a theme card also sets the theme's accent and its editor text-color preset (both stay editable). Appearance ›
   Reset returns to DataTrip. `--surface-rgb` replaces the hardcoded `rgba(40, 40, 46, a)` popover backgrounds.
 - Test: `node --experimental-strip-types scripts/test-app-themes.mjs`.
+
+### Result grid: cell menu actions, edited rows keep their place
+
+- **Set Now** (cell menu, only on date / time columns of an editable result): writes the current value into the clicked
+  column of the selected rows, as a pending edit; the menu shows the value. `nowValue` (`src/ui/rowEdits.ts`): columns
+  without a time zone get the computer's clock, zone-aware ones (and MySQL `TIMESTAMP`, sessions run in UTC) the instant
+  in UTC. **Set Now (UTC)** (only when it differs) writes UTC into a column without a zone. Whole seconds. Not for intervals, ranges, arrays, `year`, SQL Server `timestamp` (rowversion).
+- Like Set Now, these write the clicked column of the selected rows as pending edits: **Set Default** (disabled without a
+  default), **Generate UUID** (uuid, uniqueidentifier, guid, char(36); one per row), **Toggle true / false** (boolean, bit,
+  tinyint(1); NULL → true).
+- **Set Default** adds `RowEdit.defaults: string[]` (optional, updates only): `SET c = DEFAULT`; the pending cell shows
+  DEFAULT. A new row leaves the column out instead. SQLite has no DEFAULT in UPDATE: constant defaults are sent as their
+  value, expression defaults are disabled, and the backend refuses `defaults`.
+- **Revert cell(s)** drops the pending changes of the selected cells. **Duplicate row** adds pending new rows with the
+  selected rows' values, without primary key and computed / binary columns. **Filter by this value** (results with a filter
+  bar) adds `col = value` / `col IS NULL` to the WHERE and runs it (`whereWithValue`; `whereColumns` refuses expressions
+  and renamed columns).
+- Every action on several rows takes the selected rows before changing the first one (with a row filter or a sort, each
+  change can re-order the shown rows; Set NULL used to hit the wrong ones).
+- **After Submit** a simple SELECT without ORDER BY keeps the rows in the order shown before (PostgreSQL returns an updated
+  row last): matched by primary key, new rows after them. Shown rows the reload pushed off the page are read by key within
+  the statement's WHERE (up to 500, not in the history), so the page can hold a few more rows than its size. With an ORDER
+  BY the server's order stands. Scroll position and selection stay. Running the query again shows the server's order.

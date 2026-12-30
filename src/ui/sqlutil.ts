@@ -71,6 +71,8 @@ export interface EditContext {
   colMap: (string | null)[];
   pkIdx: number[];
   types: Record<string, string>;
+  /** Column defaults by name, as the catalog reports them (null = none). */
+  defaults: Record<string, string | null>;
 }
 
 const IDENT = String.raw`(?:"(?:[^"]|"")+"|` + "`(?:[^`]|``)+`" + String.raw`|\[(?:[^\]]|\]\])+\]|[\w$\u0080-￿]+)`;
@@ -208,9 +210,27 @@ export function detectEditContext(
     pkIdx.push(i);
   }
   const types: Record<string, string> = {};
-  for (const c of t.columns) types[c.name] = c.dataType;
+  const defaults: Record<string, string | null> = {};
+  for (const c of t.columns) {
+    types[c.name] = c.dataType;
+    defaults[c.name] = c.defaultValue;
+  }
   const schemaName = s.name;
-  return { ctx: { schema: schemaName, table: t.name, pk: t.primaryKey, colMap, pkIdx, types }, reason: "" };
+  return { ctx: { schema: schemaName, table: t.name, pk: t.primaryKey, colMap, pkIdx, types, defaults }, reason: "" };
+}
+
+/**
+ * Per result column of a simple SELECT (`names` as the server returned them): the name its WHERE can use, or null for
+ * expressions and renamed columns (an alias isn't visible in WHERE, or would mean another column there).
+ */
+export function whereColumns(p: ParsedSelect, names: string[]): (string | null)[] {
+  const m = SIMPLE_SELECT.exec(p.head);
+  if (!m) return names.map(() => null);
+  const items = splitSelectList(m[1]).map(parseSelectItem);
+  const renamed = (it: SelectItem): boolean => it.alias !== null && it.alias.toLowerCase() !== it.col?.toLowerCase();
+  if (!items.some((it) => it.col === "*") && items.length === names.length) return names.map((n, i) => (items[i].col === null || renamed(items[i]) ? null : n));
+  const blocked = new Set(items.filter(renamed).map((it) => (it.alias as string).toLowerCase()));
+  return names.map((n) => (blocked.has(n.toLowerCase()) ? null : n));
 }
 
 // ---------------------------------------------------------------------------------------------

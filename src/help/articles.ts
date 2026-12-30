@@ -216,7 +216,13 @@ With **Settings › Data & history › Restore consoles on launch** on, DataTrip
     body: `## Editing
 1. Double-click a cell, or select it and press Enter / F2.
 2. Change the value. **Set NULL** sets the selected cells to NULL; **Delete** marks rows for deletion. Edited cells are highlighted and the tab shows a dot.
-3. **Submit** (or {bind:Mod-S} with the grid focused) runs all edits in one transaction; **Revert** discards them.
+3. **Submit** (or {bind:Mod-S} with the grid focused) runs all edits in one transaction; **Revert** discards them. Edited rows keep their place in the grid unless the query has an ORDER BY.
+
+Right-click a cell for more. These change the clicked column in every selected row:
+- **Set Default** — the column's default value.
+- **Set Now** on date and time columns (your computer's clock; **Set Now (UTC)** writes the UTC time), **Generate UUID** on uuid columns, **Toggle true / false** on booleans.
+
+**Revert cell** undoes the pending change of the selected cells only. **Duplicate row** copies the selected rows as new rows without the primary key. **Filter by this value** adds the cell's value to the WHERE of the filter bar.
 
 Read-only data sources and results of several tables can't be edited.
 

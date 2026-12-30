@@ -91,7 +91,7 @@ DETACH / virtual tables, no `load_extension` / `readfile` / `writefile`, only th
 | Statement | Can do | Invariants | Tests |
 |---|---|---|---|
 | `INSERT INTO t (cols) VALUES (…)`, `INSERT INTO t DEFAULT VALUES` / MySQL `() VALUES ()` | add a row | values always bound; names quoted per dialect | U golden per driver, I `sql_edits.rs` |
-| `UPDATE t SET … WHERE k1 = ? AND …` | change one row | refused without a key, with an empty change set or with a NULL key value; the WHERE names every key column; **the statement must affect exactly one row, otherwise every edit of the batch is rolled back** (savepoint in a user transaction); PostgreSQL casts only through a validated type name (`pg_cast_type`); bound parameters ≤ the server limit | U, I `sql_edits.rs` (exactly one row changes; ambiguous / missing / NULL keys refused; a refused edit rolls back the good edits before it; manual transaction keeps its own work) |
+| `UPDATE t SET … WHERE k1 = ? AND …` (`SET c = DEFAULT` for `defaults`; refused on SQLite) | change one row | refused without a key, with an empty change set or with a NULL key value; the WHERE names every key column; **the statement must affect exactly one row, otherwise every edit of the batch is rolled back** (savepoint in a user transaction); PostgreSQL casts only through a validated type name (`pg_cast_type`); bound parameters ≤ the server limit | U, I `sql_edits.rs` (exactly one row changes; ambiguous / missing / NULL keys refused; a refused edit rolls back the good edits before it; manual transaction keeps its own work) |
 | `DELETE FROM t WHERE …` | delete one row | same | same |
 | SQL Server: rows affected | — | taken from the statement's own DONE count (the last one), not including trigger counts | I |
 

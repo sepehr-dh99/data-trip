@@ -39,6 +39,7 @@ fn edit(
             .map(|(k, v)| (k.to_string(), v.clone()))
             .collect(),
         column_types,
+        defaults: Vec::new(),
     }
 }
 
@@ -317,6 +318,50 @@ async fn scenario(t: &Target) {
 async fn grid_edits_change_exactly_the_addressed_rows() {
     for t in targets() {
         scenario(&t).await;
+    }
+}
+
+/// "Set Default": `SET c = DEFAULT` writes the column's default into the addressed row only; SQLite refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn update_to_the_column_default() {
+    for t in targets() {
+        let ns = Ns::create(&t).await;
+        let mut conn = ns.conn().await;
+        let table = ns.q("with_default");
+        exec(
+            &mut conn,
+            &format!("CREATE TABLE {table} (id int NOT NULL PRIMARY KEY, n int DEFAULT 5)"),
+        )
+        .await;
+        exec(
+            &mut conn,
+            &format!("INSERT INTO {table} (id, n) VALUES (1, 10), (2, 20)"),
+        )
+        .await;
+        let e = RowEdit {
+            kind: EditKind::Update,
+            schema: ns.schema.clone(),
+            table: "with_default".into(),
+            key: [("id".to_string(), json!(1))].into_iter().collect(),
+            changes: BTreeMap::new(),
+            column_types: [("id".to_string(), "int".to_string())]
+                .into_iter()
+                .collect(),
+            defaults: vec!["n".into()],
+        };
+        let done = apply(&mut conn, &[e], false).await;
+        let rows = table_rows(&ns, &mut conn, "with_default").await;
+        let expected = if ns.driver() == datatrip_core::model::Driver::Sqlite {
+            assert!(done.unwrap_err().contains("SQLite"));
+            "10"
+        } else {
+            assert_eq!(done, Ok(1), "[{}]", t.label);
+            "5"
+        };
+        assert_eq!(row_with(&rows, "1")[1].as_deref(), Some(expected));
+        assert_eq!(row_with(&rows, "2")[1].as_deref(), Some("20"));
+        conn.close().await;
+        ns.drop().await;
     }
 }
 

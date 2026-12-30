@@ -16,6 +16,8 @@ import type { PageSize } from "./settings";
 import { toast } from "./toast";
 import type { ValueViewer, ViewerCell } from "./valueViewer";
 import { wantsViewer } from "./valueFormat";
+import { USE_DEFAULT, columnDefault, isBoolType, isUuidType, newUuid, nowValue, toggled } from "./rowEdits";
+import type { KeyedRows } from "./rowEdits";
 import { cellPaint, doubleClickAction, moveSelection, rowClass, rowPaint, selRect, windowDiff } from "./gridSelection";
 
 const ROW_H = 34;
@@ -55,6 +57,8 @@ export interface GridCallbacks {
    * its own client-side sort. `append` is true for shift-click.
    */
   onHeaderSort?(column: string, append: boolean): boolean;
+  /** "Filter by this value" for result column `c`: null = the result has no filter bar, `why` = not this column. */
+  filterBy?(c: number): { run: (v: Cell) => void } | { why: string } | null;
   /** v0.25: the "Chart" button of the result pill (Quick charts; the console loads the chart view lazily). */
   onChart?(): void;
 }
@@ -187,7 +191,7 @@ export class ResultGrid {
   // editing
   private ctx: EditContext | null = null;
   private reason = "";
-  private overrides = new Map<number, Map<number, Cell>>();
+  private overrides = new Map<number, Map<number, Cell | typeof USE_DEFAULT>>();
   private inserts: InsertRow[] = [];
   private deleted = new Set<number>();
   private editor: HTMLInputElement | null = null;
@@ -550,6 +554,12 @@ export class ResultGrid {
     this.updateBar();
   }
 
+  /** The loaded rows with their primary key (null = the result can't be edited). */
+  keyedRows(): KeyedRows | null {
+    const ctx = this.ctx;
+    return ctx ? { rows: this.rows, pk: ctx.pk, pkIdx: ctx.pkIdx, types: ctx.types } : null;
+  }
+
   hasPending(): boolean {
     return this.pendingCount() > 0;
   }
@@ -640,7 +650,10 @@ export class ResultGrid {
     const n = this.n();
     if (ri >= n) return this.inserts[ri - n].cells[c];
     const o = this.overrides.get(ri);
-    if (o && o.has(c)) return o.get(c) as Cell;
+    if (o && o.has(c)) {
+      const v = o.get(c) as Cell | typeof USE_DEFAULT;
+      return v === USE_DEFAULT ? "DEFAULT" : v;
+    }
     return this.rows[ri][c];
   }
 
@@ -903,7 +916,7 @@ export class ResultGrid {
         const cell = cells[c];
         const v = this.getCell(ri, c);
         let cls = "g-cell" + this.colCls[c];
-        if (v === null) cls += " null";
+        if (v === null || ov?.get(c) === USE_DEFAULT) cls += " null";
         else cls += typeof v === "boolean" ? " k-bool" : " k-" + this.kinds[c];
         if (ov && ov.has(c)) cls += " dirty";
         else if (isNew && this.inserts[ri - n].touched.has(c)) cls += " dirty";
@@ -1377,6 +1390,7 @@ export class ResultGrid {
       showMenu(e.clientX, e.clientY, this.copyMenuItems(), { minWidth: 230 });
       return;
     }
+    const changed = this.pendingCells().length;
     showMenu(e.clientX, e.clientY, [
       ...this.copyMenuItems(),
       { sep: true },
@@ -1384,8 +1398,13 @@ export class ResultGrid {
       { sep: true },
       { label: "Open value", icon: "view", hint: "⇧↵", disabled: !cell || cell.c < 0, onClick: () => this.openValueViewer() },
       { label: "Edit cell", icon: "pencil", hint: "↵", disabled: !canEditCell, onClick: () => cell && this.startEdit(cell) },
+      ...(changed ? [{ label: changed > 1 ? "Revert cells" : "Revert cell", icon: "undo", onClick: () => this.revertCells() }] : []),
       { label: "Set NULL", icon: "x", disabled: !editable, onClick: () => this.nullSelected() },
+      ...this.columnItems(p),
+      ...this.filterItems(p),
+      { sep: true },
       { label: anyDeleted ? "Restore row" : "Delete row", icon: anyDeleted ? "undo" : "minus", danger: !anyDeleted, disabled: !editable, onClick: () => this.deleteSelected() },
+      { label: "Duplicate row", icon: "copy", disabled: !editable, title: "Copies the selected rows as new rows, without the primary key", onClick: () => this.duplicateSelected() },
       { label: "Add row", icon: "plus", disabled: !editable, onClick: () => this.addRow() },
     ], { minWidth: 230 });
   }
@@ -1591,9 +1610,34 @@ export class ResultGrid {
   private addRow(): void {
     if (!this.editable()) return;
     this.commitEdit();
-    this.inserts.push({ cells: this.cols.map(() => null), touched: new Set() });
+    this.showInserts([{ cells: this.cols.map(() => null), touched: new Set() }]);
+  }
+
+  /** New rows with the values of the selected ones; the primary key is left out (the database fills it, or the user). */
+  private duplicateSelected(): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    this.commitEdit();
+    const n = this.n();
+    const copies = this.selectedRows().map((ri): InsertRow => {
+      const row: InsertRow = { cells: this.cols.map(() => null), touched: new Set() };
+      ctx.colMap.forEach((name, c) => {
+        if (name === null || ctx.pk.includes(name)) return;
+        // left out = the column's default
+        if (ri >= n ? !this.inserts[ri - n].touched.has(c) : this.overrides.get(ri)?.get(c) === USE_DEFAULT) return;
+        row.cells[c] = this.getCell(ri, c);
+        row.touched.add(c);
+      });
+      return row;
+    });
+    if (copies.length) this.showInserts(copies);
+  }
+
+  /** Adds pending new rows and selects the first one. */
+  private showInserts(added: InsertRow[]): void {
+    this.inserts.push(...added);
     this.rebuildOrder();
-    const r = this.order.length - 1;
+    const r = this.order.length - added.length;
     const c = Math.max(0, (this.ctx as EditContext).colMap.findIndex((x) => x !== null));
     this.anchor = this.head = { r, c };
     this.scroller.scrollTop = this.scroller.scrollHeight;
@@ -1629,10 +1673,123 @@ export class ResultGrid {
     const sel = this.selRect();
     if (!sel || !this.editable()) return;
     this.commitEdit();
-    for (let r = sel.r0; r <= sel.r1; r++) {
-      const ri = this.order[r];
-      for (let c = sel.c0; c <= sel.c1; c++) if (this.cellEditable(ri, c)) this.setCell(ri, c, null);
+    for (const ri of this.selectedRows()) for (let c = sel.c0; c <= sel.c1; c++) if (this.cellEditable(ri, c)) this.setCell(ri, c, null);
+  }
+
+  /**
+   * The selected rows by index. Loops that change cells must take them up front: with a filter or a sort every change
+   * can re-order the shown rows, and the next display row would be another one than the user selected.
+   */
+  private selectedRows(): number[] {
+    const sel = this.selRect();
+    return sel ? this.order.slice(sel.r0, sel.r1 + 1) : [];
+  }
+
+  /** Menu items for the clicked column; each writes that column in every selected row. */
+  private columnItems(p: Pos): MenuItem[] {
+    const ctx = this.ctx;
+    const name = ctx?.colMap[p.c];
+    if (!ctx || !name || !this.exportInfo) return [];
+    const driver = this.exportInfo.driver;
+    const type = ctx.types[name] ?? "";
+    const ri = this.order[p.r];
+    const disabled = !this.cellEditable(ri, p.c);
+    const items: MenuItem[] = [];
+
+    const def = columnDefault(driver, ctx.defaults[name]);
+    const text = ctx.defaults[name] ?? "";
+    // a new row gets its default by leaving the column out, whatever it is
+    const why = "why" in def && !(ri >= this.n() && text) ? def.why : null;
+    items.push({
+      label: "Set Default",
+      icon: "refresh",
+      hint: text.length > 28 ? text.slice(0, 27) + "…" : text,
+      title: why ?? (text ? `DEFAULT ${text}` : undefined),
+      disabled: disabled || why !== null,
+      onClick: () => this.defaultSelected(p.c),
+    });
+    const at = new Date();
+    const now = nowValue(type, driver, at);
+    if (now !== null) {
+      items.push({ label: "Set Now", icon: "clock", hint: now, disabled, onClick: () => this.fillColumn(p.c, this.constant(() => nowValue(type, driver, new Date()))) });
+      const utc = nowValue(type, driver, at, true);
+      if (utc !== null && utc !== now) items.push({ label: "Set Now (UTC)", icon: "clock", hint: utc, disabled, onClick: () => this.fillColumn(p.c, this.constant(() => nowValue(type, driver, new Date(), true))) });
     }
+    if (isUuidType(type)) items.push({ label: "Generate UUID", icon: "key", disabled, onClick: () => this.fillColumn(p.c, () => newUuid()) });
+    if (isBoolType(type)) items.push({ label: "Toggle true / false", icon: "check", disabled, onClick: () => this.fillColumn(p.c, (v) => toggled(v, driver)) });
+    return items;
+  }
+
+  /** One value for every row of a fill. */
+  private constant(make: () => Cell): () => Cell {
+    const v = make();
+    return () => v;
+  }
+
+  /** Sets column `c` of the selected rows to `value(current)` (undefined = leave the cell). */
+  private fillColumn(c: number, value: (v: Cell) => Cell | undefined): void {
+    this.commitEdit();
+    for (const ri of this.selectedRows()) {
+      if (!this.cellEditable(ri, c)) continue;
+      const v = value(this.getCell(ri, c));
+      if (v !== undefined) this.setCell(ri, c, v);
+    }
+  }
+
+  private defaultSelected(c: number): void {
+    const name = this.ctx?.colMap[c];
+    if (!name || !this.exportInfo) return;
+    const def = columnDefault(this.exportInfo.driver, this.ctx?.defaults[name]);
+    this.commitEdit();
+    for (const ri of this.selectedRows()) {
+      if (!this.cellEditable(ri, c)) continue;
+      if (ri >= this.n()) this.clearPending(ri, c);
+      else if ("why" in def) continue;
+      else if (def.value !== USE_DEFAULT) this.setCell(ri, c, def.value);
+      else {
+        const o = this.overrides.get(ri) ?? new Map<number, Cell | typeof USE_DEFAULT>();
+        this.overrides.set(ri, o.set(c, USE_DEFAULT));
+      }
+    }
+    this.rebuildOrder();
+  }
+
+  private filterItems(p: Pos): MenuItem[] {
+    const f = p.c >= 0 ? this.cb.filterBy?.(p.c) : null;
+    if (!f) return [];
+    const v = this.getCell(this.order[p.r], p.c);
+    const why = "why" in f ? f.why : null;
+    return [{ sep: true }, { label: "Filter by this value", icon: "filter", disabled: why !== null, title: why ?? undefined, onClick: () => "run" in f && f.run(v) }];
+  }
+
+  /** Selected cells with a pending change, as [row, column]. */
+  private pendingCells(): [number, number][] {
+    const sel = this.selRect();
+    const out: [number, number][] = [];
+    if (!sel) return out;
+    const n = this.n();
+    for (const ri of this.selectedRows()) {
+      const changed = ri >= n ? this.inserts[ri - n].touched : this.overrides.get(ri);
+      for (let c = sel.c0; c <= sel.c1; c++) if (changed?.has(c)) out.push([ri, c]);
+    }
+    return out;
+  }
+
+  private clearPending(ri: number, c: number): void {
+    const n = this.n();
+    if (ri >= n) {
+      this.inserts[ri - n].cells[c] = null;
+      this.inserts[ri - n].touched.delete(c);
+      return;
+    }
+    const o = this.overrides.get(ri);
+    o?.delete(c);
+    if (o?.size === 0) this.overrides.delete(ri);
+  }
+
+  private revertCells(): void {
+    for (const [ri, c] of this.pendingCells()) this.clearPending(ri, c);
+    this.rebuildOrder();
   }
 
   private revert(): void {
@@ -1661,13 +1818,18 @@ export class ResultGrid {
       if (this.deleted.has(ri) || ri >= n) continue;
       const { key, types } = keyOf(ri);
       const changes: Record<string, Cell> = {};
+      const defaults: string[] = [];
       for (const [c, v] of o) {
         const name = ctx.colMap[c];
         if (name === null) continue;
+        if (v === USE_DEFAULT) {
+          defaults.push(name);
+          continue;
+        }
         changes[name] = v;
         types[name] = ctx.types[name] ?? "";
       }
-      if (Object.keys(changes).length) edits.push({ kind: "update", schema: ctx.schema, table: ctx.table, key, changes, columnTypes: types });
+      if (Object.keys(changes).length || defaults.length) edits.push({ kind: "update", schema: ctx.schema, table: ctx.table, key, changes, columnTypes: types, ...(defaults.length ? { defaults } : {}) });
     }
     for (const ins of this.inserts) {
       const changes: Record<string, Cell> = {};

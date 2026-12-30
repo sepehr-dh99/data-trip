@@ -730,6 +730,15 @@ test("quoting helpers", () => {
 
 const tbl = (name, cols, pk, kind = "table") => ({ name, kind, columns: cols.map(([n, t]) => ({ name: n, dataType: t ?? "int", nullable: true, defaultValue: null })), primaryKey: pk, indexes: [], foreignKeys: [], comment: null });
 
+test("filter by value: only columns the WHERE sees under that name", () => {
+  const w = (sql, ...names) => U.whereColumns(U.parseFilterable(sql, "postgres"), names);
+  assert.deepEqual(w("SELECT * FROM t WHERE a = 1", "a", "b"), ["a", "b"]);
+  assert.deepEqual(w("SELECT id, Name, t.x AS y, b AS B, lower(c) FROM t", "id", "name", "y", "b", "lower"), ["id", "name", null, "b", null]);
+  // `name AS id` next to *: "id" would filter the real id column
+  assert.deepEqual(w("SELECT *, name AS id FROM t", "id", "name", "id"), [null, "name", null]);
+  assert.deepEqual(w('SELECT a FROM t AS "x y"', "a"), [null]);
+});
+
 test("edit context: edits only ever target the table and row the SELECT read", () => {
   const schemas = [
     { name: "public", tables: [tbl("orders", [["id"], ["name", "text"], ["img", "bytea"]], ["id"]), tbl("Orders", [["id"], ["x"]], ["id"]), tbl("v", [["id"]], ["id"], "view"), tbl("nokey", [["a"]], [])], routines: [] },
@@ -738,7 +747,7 @@ test("edit context: edits only ever target the table and row the SELECT read", (
   const cm = (...names) => names.map((n) => ({ name: n, typeName: "x" }));
   const det = (sql, cols, d = "postgres", ro = false, def = "public") => U.detectEditContext(sql, cols, schemas, def, ro, d);
   let r = det("SELECT id, name, img FROM orders", cm("id", "name", "img"));
-  assert.deepEqual(r.ctx, { schema: "public", table: "orders", pk: ["id"], colMap: ["id", "name", null], pkIdx: [0], types: { id: "int", name: "text", img: "bytea" } });
+  assert.deepEqual(r.ctx, { schema: "public", table: "orders", pk: ["id"], colMap: ["id", "name", null], pkIdx: [0], types: { id: "int", name: "text", img: "bytea" }, defaults: { id: null, name: null, img: null } });
   // PostgreSQL: unquoted Orders is orders; quoted "Orders" is Orders
   assert.equal(det("SELECT id, x FROM Orders", cm("id", "x")).ctx.table, "orders");
   assert.equal(det('SELECT id, x FROM "Orders"', cm("id", "x")).ctx.table, "Orders");

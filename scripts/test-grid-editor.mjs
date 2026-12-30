@@ -27,6 +27,7 @@ export async function resolve(specifier, context, next) {
 const G = await import("../src/ui/gridSelection.ts");
 const S = await import("../src/sqlsplit.ts");
 const R = await import("../src/ui/runGutter.ts");
+const E = await import("../src/ui/rowEdits.ts");
 
 let failed = 0;
 let passed = 0;
@@ -467,6 +468,167 @@ test("Redis / Kafka: one ▶ per command line", () => {
     { text: "HGETALL h", from: 24, to: 33, reach: 33, content: 24 },
   ];
   assert.deepEqual(markerLines(text, R.layoutRunStmts(raw, lineAtOf(text))), [1, 4, 5]);
+});
+
+// ---------------------------------------------------------------- edited rows keep their place after Submit
+
+const upd = (key, changes) => ({ kind: "update", schema: "public", table: "t", key, changes, columnTypes: {} });
+const del = (key) => ({ kind: "delete", schema: "public", table: "t", key, changes: {}, columnTypes: {} });
+const ins = (changes) => ({ kind: "insert", schema: "public", table: "t", key: {}, changes, columnTypes: {} });
+const shown = (rows, over = {}) => ({ rows, pk: ["id"], pkIdx: [0], types: { id: "integer" }, ...over });
+
+test("PostgreSQL returns an updated row last: it goes back to where it was", () => {
+  const keys = E.keysAfterEdits(shown([[1, "a"], [2, "b"], [3, "c"]]), [upd({ id: 1 }, { name: "A" })]);
+  const fresh = [[2, "b"], [3, "c"], [1, "A"]];
+  assert.deepEqual(E.missingKeys(keys, fresh, [0]), []);
+  assert.deepEqual(E.keepRowOrder(keys, fresh, [0]), [[1, "A"], [2, "b"], [3, "c"]]);
+});
+
+test("deleted rows leave, inserted and unknown rows follow the known ones in server order", () => {
+  const keys = E.keysAfterEdits(shown([[1, "a"], [2, "b"], [3, "c"]]), [del({ id: 2 }), upd({ id: 1 }, { name: "A" }), ins({ id: 9 })]);
+  assert.deepEqual(keys, [[1], [3]]);
+  assert.deepEqual(E.keepRowOrder(keys, [[3, "c"], [9, "n"], [1, "A"], [8, "x"]], [0]), [[1, "A"], [3, "c"], [9, "n"], [8, "x"]]);
+});
+
+test("a changed primary key keeps the row's place; composite keys; number and text keys stay apart", () => {
+  const two = shown([["x", 1, "a"], ["x", 2, "b"]], { pk: ["k", "n"], pkIdx: [0, 1], types: { k: "text", n: "int" } });
+  const keys = E.keysAfterEdits(two, [upd({ k: "x", n: 1 }, { n: 7 })]);
+  assert.deepEqual(keys, [["x", 7], ["x", 2]]);
+  assert.deepEqual(E.keepRowOrder(keys, [["x", 2, "b"], ["x", 7, "a"]], [0, 1]), [["x", 7, "a"], ["x", 2, "b"]]);
+  assert.deepEqual(E.missingKeys([[1], ["1"]], [["1"]], [0]), [[1]]);
+});
+
+test("rows the reload pushed off the page are read by key, inside the statement's own WHERE", () => {
+  const s = shown([], { types: { id: "integer" } });
+  assert.equal(
+    E.rowsByKeySql("SELECT * FROM t WHERE a = 1 OR b = 2 LIMIT 10 OFFSET 5;", "postgres", s, [[1], [2]]),
+    'SELECT * FROM t\nWHERE (a = 1 OR b = 2) AND (("id" = 1) OR ("id" = 2))',
+  );
+  const two = shown([], { pk: ["k", "n"], types: { k: "text" } });
+  assert.equal(E.rowsByKeySql("SELECT * FROM t", "mysql", two, [["it's", 2]]), "SELECT * FROM t\nWHERE ((`k` = 'it''s' AND `n` = 2))");
+});
+
+test("nothing to read, a NULL key or a statement that isn't a plain SELECT: no key query", () => {
+  const s = shown([]);
+  assert.equal(E.rowsByKeySql("SELECT * FROM t", "postgres", s, []), null);
+  assert.equal(E.rowsByKeySql("SELECT * FROM t", "postgres", s, [[null]]), null);
+  assert.equal(E.rowsByKeySql("SELECT * FROM t JOIN u ON true", "postgres", s, [[1]]), null);
+});
+
+test("the order is only ours to keep when the statement has no ORDER BY", () => {
+  assert.equal(E.keepsRowOrder("SELECT * FROM t WHERE x = 'order by'", "postgres"), true);
+  assert.equal(E.keepsRowOrder("SELECT * FROM t ORDER BY updated_at", "postgres"), false);
+  assert.equal(E.keepsRowOrder("SELECT * FROM t JOIN u ON true", "postgres"), false);
+});
+
+// ---------------------------------------------------------------- Set Now
+
+test("Set Now: the value follows the column type and the server", () => {
+  const at = new Date(2026, 11, 30, 4, 5, 6);
+  const p2 = (n) => String(n).padStart(2, "0");
+  const utcD = `${at.getUTCFullYear()}-${p2(at.getUTCMonth() + 1)}-${p2(at.getUTCDate())}`;
+  const utcT = `${p2(at.getUTCHours())}:${p2(at.getUTCMinutes())}:${p2(at.getUTCSeconds())}`;
+  const now = (type, driver) => E.nowValue(type, driver, at);
+  // no zone in the column: this computer's clock
+  assert.equal(now("date", "postgres"), "2026-12-30");
+  assert.equal(now("time(3) without time zone", "postgres"), "04:05:06");
+  assert.equal(now("timestamp(3) without time zone", "postgres"), "2026-12-30 04:05:06");
+  assert.equal(now("datetime(6)", "mysql"), "2026-12-30 04:05:06");
+  assert.equal(now("DATETIME", "sqlite"), "2026-12-30 04:05:06");
+  assert.equal(now("TIMESTAMP", "sqlite"), "2026-12-30 04:05:06");
+  // SQL Server reads "YYYY-MM-DD hh:mm:ss" by the login's DATEFORMAT; the T form is unambiguous
+  assert.equal(now("datetime2", "mssql"), "2026-12-30T04:05:06");
+  assert.equal(now("smalldatetime", "mssql"), "2026-12-30T04:05:06");
+  // zone-aware: the exact instant (sessions run in UTC)
+  assert.equal(now("timestamp with time zone", "postgres"), `${utcD} ${utcT}+00`);
+  assert.equal(now("timestamptz", "postgres"), `${utcD} ${utcT}+00`);
+  assert.equal(now("time with time zone", "postgres"), `${utcT}+00`);
+  assert.equal(now("timestamp", "mysql"), `${utcD} ${utcT}`);
+  assert.equal(now("datetimeoffset", "mssql"), `${utcD}T${utcT}+00:00`);
+});
+
+test("Set Now: not offered for other types", () => {
+  const at = new Date();
+  for (const t of ["", "text", "integer", "interval", "daterange", "tstzrange", "timestamp without time zone[]", "year"]) assert.equal(E.nowValue(t, "postgres", at), null, t);
+  assert.equal(E.nowValue("timestamp", "mssql", at), null); // rowversion: the server writes it
+});
+
+test("Set Now (UTC): the UTC clock in a column without a zone, the same value where it is UTC already", () => {
+  const at = new Date(2026, 11, 30, 4, 5, 6);
+  assert.equal(E.nowValue("timestamp without time zone", "postgres", at, true), at.toISOString().slice(0, 19).replace("T", " "));
+  assert.equal(E.nowValue("date", "postgres", at, true), at.toISOString().slice(0, 10));
+  assert.equal(E.nowValue("timestamptz", "postgres", at, true), E.nowValue("timestamptz", "postgres", at));
+  assert.equal(E.nowValue("text", "postgres", at, true), null);
+});
+
+// ---------------------------------------------------------------- Set Default
+
+test("Set Default: the server's DEFAULT keyword, no default = not offered", () => {
+  assert.deepEqual(E.columnDefault("postgres", "now()"), { value: E.USE_DEFAULT });
+  assert.deepEqual(E.columnDefault("mysql", ""), { value: E.USE_DEFAULT }); // DEFAULT ''
+  assert.match(E.columnDefault("mssql", null).why, /no default/);
+  assert.match(E.columnDefault("sqlite", undefined).why, /no default/);
+});
+
+test("Set Default: SQLite has no DEFAULT in UPDATE: constants are written as values", () => {
+  const at = new Date(Date.UTC(2026, 11, 30, 4, 5, 6));
+  const d = (text) => E.columnDefault("sqlite", text, at).value;
+  assert.equal(d("0"), 0);
+  assert.equal(d("-1.5"), -1.5);
+  assert.equal(d("9007199254740993"), "9007199254740993"); // exact
+  assert.equal(d("'it''s'"), "it's");
+  assert.equal(d('"new"'), "new");
+  assert.equal(d("null"), null);
+  assert.equal(d("TRUE"), 1);
+  assert.equal(d("false"), 0);
+  assert.equal(d("CURRENT_TIMESTAMP"), "2026-12-30 04:05:06");
+  assert.equal(d("current_date"), "2026-12-30");
+  assert.equal(d("CURRENT_TIME"), "04:05:06");
+  for (const t of ["datetime('now')", "'a' || 'b'", "x'00'"]) assert.match(E.columnDefault("sqlite", t, at).why, /SQLite/, t);
+});
+
+test("a primary key set to its default has no known value: the row isn't searched by its old key", () => {
+  const e = { ...upd({ id: 1 }, {}), defaults: ["id"] };
+  assert.deepEqual(E.keysAfterEdits(shown([[1, "a"], [2, "b"]]), [e]), [[2]]);
+  assert.deepEqual(E.keysAfterEdits(shown([[1, "a"], [2, "b"]]), [{ ...e, defaults: ["name"] }]), [[1], [2]]);
+});
+
+// ---------------------------------------------------------------- UUID, booleans, filter by value
+
+test("Generate UUID: uuid columns only, valid version 4 values, all different", () => {
+  for (const t of ["uuid", "UNIQUEIDENTIFIER", "char(36)", "GUID"]) assert.equal(E.isUuidType(t), true, t);
+  for (const t of ["text", "uuid[]", "char(3)", "varchar(360)", ""]) assert.equal(E.isUuidType(t), false, t);
+  const ids = Array.from({ length: 200 }, () => E.newUuid());
+  for (const id of ids) assert.match(id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.equal(new Set(ids).size, ids.length);
+});
+
+test("Toggle: flips the value in the form the server uses, NULL becomes true", () => {
+  for (const t of ["boolean", "BOOL", "tinyint(1)", "bit"]) assert.equal(E.isBoolType(t), true, t);
+  for (const t of ["tinyint", "bit(8)", "bit varying", "boolean[]", "int"]) assert.equal(E.isBoolType(t), false, t);
+  assert.equal(E.toggled(true, "postgres"), false);
+  assert.equal(E.toggled(false, "postgres"), true);
+  assert.equal(E.toggled(1, "mysql"), 0);
+  assert.equal(E.toggled(0, "sqlite"), 1);
+  assert.equal(E.toggled("1", "mysql"), 0);
+  assert.equal(E.toggled("0", "mysql"), 1);
+  assert.equal(E.toggled(null, "postgres"), true);
+  assert.equal(E.toggled(null, "mssql"), true);
+  assert.equal(E.toggled(null, "mysql"), 1);
+  assert.equal(E.toggled("maybe", "sqlite"), undefined); // not a boolean: left alone
+});
+
+test("Filter by this value: joins the WHERE that is there", () => {
+  const f = (where, col, v, type, driver = "postgres") => E.whereWithValue(where, driver, col, v, type);
+  assert.equal(f("", "status", "it's", "text"), "status = 'it''s'");
+  assert.equal(f("a = 1", "id", 7, "int4"), "a = 1 AND id = 7");
+  assert.equal(f("a = 1 OR b = 2", "id", 7, "int4"), "(a = 1 OR b = 2) AND id = 7");
+  assert.equal(f("a = 1", "deleted_at", null, "timestamptz"), "a = 1 AND deleted_at IS NULL");
+  assert.equal(f("a = 1 AND id = 7", "id", 7, "int4"), "a = 1 AND id = 7"); // already there
+  assert.equal(f("grid = 7", "id", 7, "int4"), "grid = 7 AND id = 7"); // only a whole condition counts
+  assert.equal(f("", "Mixed Case", true, "bool"), '"Mixed Case" = TRUE');
+  assert.equal(f("", "r", 1.1, "float4"), "r = '1.1'"); // real = 1.1 compares as double precision: no match
+  assert.equal(f("", "order", 1, "int", "mysql"), "`order` = 1");
 });
 
 console.log(`${passed} passed, ${failed} failed`);

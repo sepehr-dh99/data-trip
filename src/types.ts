@@ -277,6 +277,8 @@ export interface RowEdit {
   key: Record<string, Cell>;
   changes: Record<string, Cell>;
   columnTypes: Record<string, string>;
+  /** Update only: columns set to their default (`SET c = DEFAULT`), none of them in `changes`. */
+  defaults?: string[];
 }
 
 export interface HistoryEntry {

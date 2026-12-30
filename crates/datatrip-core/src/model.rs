@@ -508,6 +508,9 @@ pub struct RowEdit {
     /// Column -> declared data type (from introspection), for every column in key and changes.
     #[serde(default)]
     pub column_types: BTreeMap<String, String>,
+    /// Update only: columns set to their default (`SET c = DEFAULT`), none of them in `changes`.
+    #[serde(default)]
+    pub defaults: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

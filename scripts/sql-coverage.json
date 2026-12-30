@@ -14,6 +14,7 @@
     "src/ui/federation.ts",
     "src/sqlsplit.ts",
     "src/ui/runGutter.ts",
+    "src/ui/rowEdits.ts",
     "src/ui/tableStatsCore.ts",
     "src/ui/perfSettings.ts",
     "src/ui/perfGuard.ts",

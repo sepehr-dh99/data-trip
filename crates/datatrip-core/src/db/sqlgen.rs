@@ -215,8 +215,13 @@ pub fn build_edit(d: Driver, e: &RowEdit) -> AppResult<(String, Vec<Value>)> {
                     "Cannot update a row without a key (table has no primary key?)",
                 ));
             }
-            if e.changes.is_empty() {
+            if e.changes.is_empty() && e.defaults.is_empty() {
                 return Err(AppError::new("Update has no changes"));
+            }
+            if d == Driver::Sqlite && !e.defaults.is_empty() {
+                return Err(AppError::new(
+                    "SQLite can't set a column of an existing row to its default",
+                ));
             }
             let mut sets: Vec<String> = Vec::new();
             for (c, v) in &e.changes {
@@ -226,6 +231,9 @@ pub fn build_edit(d: Driver, e: &RowEdit) -> AppResult<(String, Vec<Value>)> {
                     let p = pb.push(v, ty(c).as_deref())?;
                     sets.push(format!("{} = {}", quote_ident(d, c), p));
                 }
+            }
+            for c in &e.defaults {
+                sets.push(format!("{} = DEFAULT", quote_ident(d, c)));
             }
             let wh = build_where(d, e, &mut pb)?;
             format!("UPDATE {} SET {} WHERE {}", table, sets.join(", "), wh)

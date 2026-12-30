@@ -1101,6 +1101,9 @@ test("grid edits: the statements shown match the edits, values as literals, keys
   assert.equal(my[0], "UPDATE `public`.`orders` SET `status` = 'it''s', `total` = 12.50, `flag` = 1, `note` = 'ab' WHERE `id` = 7 AND `region` IS NULL");
   assert.equal(my[2], "INSERT INTO `t` () VALUES ()");
   assert.equal(W.editStatements([edits[3]], "mssql")[0], "DELETE FROM [s].[t] WHERE [id] = N'x''1'");
+  const def = { kind: "update", schema: null, table: "t", key: { id: 1 }, changes: { a: "x" }, defaults: ["st'at\"us"], columnTypes: { id: "int4" } };
+  assert.equal(W.editStatements([def], "postgres")[0], `UPDATE "t" SET "a" = 'x', "st'at""us" = DEFAULT WHERE "id" = 1`);
+  assert.equal(W.editStatements([{ ...def, changes: {}, defaults: ["a"] }], "mssql")[0], "UPDATE [t] SET [a] = DEFAULT WHERE [id] = 1");
   assert.equal(W.cellLiteral(false, "bool", "postgres"), "FALSE");
   assert.equal(W.cellLiteral(false, "bit", "mssql"), "0");
   assert.equal(W.cellLiteral(undefined, "x", "sqlite"), "NULL");

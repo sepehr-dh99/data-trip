@@ -430,7 +430,10 @@ export function editStatements(edits: RowEdit[], driver: Driver): string[] {
       if (!changes.length) return driver === "mysql" ? `INSERT INTO ${table} () VALUES ()` : `INSERT INTO ${table} DEFAULT VALUES`;
       return `INSERT INTO ${table} (${changes.map(([k]) => q(k)).join(", ")}) VALUES (${changes.map(([k, v]) => cellLiteral(v, e.columnTypes[k] ?? "", driver)).join(", ")})`;
     }
-    if (e.kind === "update") return `UPDATE ${table} SET ${changes.map(([k, v]) => `${q(k)} = ${cellLiteral(v, e.columnTypes[k] ?? "", driver)}`).join(", ")} WHERE ${where(e)}`;
+    if (e.kind === "update") {
+      const sets = changes.map(([k, v]) => `${q(k)} = ${cellLiteral(v, e.columnTypes[k] ?? "", driver)}`).concat((e.defaults ?? []).map((k) => `${q(k)} = DEFAULT`));
+      return `UPDATE ${table} SET ${sets.join(", ")} WHERE ${where(e)}`;
+    }
     return `DELETE FROM ${table} WHERE ${where(e)}`;
   });
 }

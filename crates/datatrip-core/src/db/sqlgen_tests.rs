@@ -31,6 +31,7 @@ fn edit(
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
+        defaults: Vec::new(),
     }
 }
 
@@ -184,6 +185,40 @@ fn update_golden_per_driver() {
         "UPDATE [public].[users] SET [email] = NULL, [name] = @P1 WHERE [id] = @P2"
     );
     assert_eq!(p.len(), 2);
+}
+
+#[test]
+fn update_to_the_column_default() {
+    let mut e = edit(
+        EditKind::Update,
+        None,
+        "t",
+        &[("id", json!(7))],
+        &[("a", json!("x"))],
+        &[],
+    );
+    e.defaults = vec!["we\"ird".into()];
+    let (sql, p) = build_edit(Driver::Postgres, &e).unwrap();
+    assert_eq!(
+        sql,
+        "UPDATE \"t\" SET \"a\" = $1, \"we\"\"ird\" = DEFAULT WHERE \"id\" = $2"
+    );
+    assert_eq!(p, vec![json!("x"), json!(7)]);
+    // Only defaults, no values.
+    e.changes.clear();
+    e.defaults = vec!["a".into()];
+    let (sql, p) = build_edit(Driver::Mysql, &e).unwrap();
+    assert_eq!(sql, "UPDATE `t` SET `a` = DEFAULT WHERE `id` = ?");
+    assert_eq!(p, vec![json!(7)]);
+    let (sql, _) = build_edit(Driver::Mssql, &e).unwrap();
+    assert_eq!(sql, "UPDATE [t] SET [a] = DEFAULT WHERE [id] = @P1");
+    // SQLite has no DEFAULT in UPDATE.
+    let err = build_edit(Driver::Sqlite, &e).unwrap_err().message;
+    assert!(err.contains("SQLite"), "{}", err);
+    // Older frontends send no `defaults`.
+    let e: RowEdit =
+        serde_json::from_value(json!({ "kind": "delete", "schema": null, "table": "t" })).unwrap();
+    assert!(e.defaults.is_empty());
 }
 
 #[test]
@@ -497,6 +532,7 @@ fn bind_parameter_counts_respect_each_server_limit() {
                 key: [("id".to_string(), json!(1))].into_iter().collect(),
                 changes,
                 column_types: BTreeMap::new(),
+                defaults: Vec::new(),
             }
         };
         let (sql, p) = build_edit(d, &make(limit - 1)).unwrap();

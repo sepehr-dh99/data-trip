@@ -12,12 +12,14 @@ import type { MenuItem } from "./menu";
 import { SqlEditor } from "./editor";
 import { kafkaNames, loadOverview } from "./kafka";
 import { ResultGrid } from "./grid";
-import type { GridViewState, PagingState } from "./grid";
+import type { GridCallbacks, GridViewState, PagingState } from "./grid";
 import { LIVE_CONSOLES, planHibernation } from "./hibernate";
 import type { HibConsole } from "./hibernate";
 import { store } from "./state";
-import { buildCompletionSchema, buildFilteredSql, connColor, countSql, detectEditContext, filterProblem, nextOrder, orderMarks, pagedSql, pagingFirstPageOnly, parseFilterable, qualifiedName, quoteIdent } from "./sqlutil";
+import { buildCompletionSchema, buildFilteredSql, connColor, countSql, detectEditContext, filterProblem, nextOrder, orderMarks, pagedSql, pagingFirstPageOnly, parseFilterable, qualifiedName, quoteIdent, whereColumns } from "./sqlutil";
+import { keepRowOrder, keepsRowOrder, keysAfterEdits, missingKeys, rowsByKeySql, whereWithValue } from "./rowEdits";
 import { getSettings } from "./settings";
+import { isBinaryType } from "./valueFormat";
 import type { GuardStatement, StillContext } from "./perfConsole";
 import { classifyStatement as classifyForGuard, prodOptions as prodFlagsForGuard } from "./prodSafety";
 import { handleActionError } from "./recovery";
@@ -155,6 +157,10 @@ interface FedAttach {
 /** Server-type drivers: an attached source can pick which database it reads from. */
 const SERVER_DRIVERS: ReadonlySet<Driver> = new Set<Driver>(["postgres", "mysql", "mssql"]);
 
+/** Rearranges a reloaded result before it is shown. */
+type ArrangeRows = (sessionId: string, res: QueryResult) => Promise<void>;
+/** Rows read back by key after a Submit, at most. */
+const KEEP_ROWS_MAX = 500;
 const MSSQL_PAGE_REASON = "SQL Server can't page a query that has ORDER BY without TOP — only the first page is shown";
 
 /** Conservative check for "the connection is gone" errors (worth a reconnect), not SQL errors. */
@@ -1551,7 +1557,7 @@ export class ConsolePane implements TabPane {
   }
 
   /** Pager: page `offset` with `size` rows (size 0 = all rows, unwrapped, up to the default row limit). */
-  private async loadPage(item: ResultItem, offset: number, size: number, force = false): Promise<void> {
+  private async loadPage(item: ResultItem, offset: number, size: number, force = false, arrange?: ArrangeRows): Promise<void> {
     if (!item.paging || this.running || !item.grid) return;
     if (!force && item.grid.hasPending()) {
       toast("Submit or revert pending changes first", "info");
@@ -1564,6 +1570,7 @@ export class ConsolePane implements TabPane {
       if (size <= 0) {
         item.maxRows = DEFAULT_MAX_ROWS;
         const res = await api.execute(sess.sessionId, item.sql, DEFAULT_MAX_ROWS);
+        await arrange?.(sess.sessionId, res);
         if (!this.alive) return;
         item.last = res;
         item.paging = { offset: 0, pageSize: 0, hasMore: false, total: prev.total, enabled: true };
@@ -1571,6 +1578,7 @@ export class ConsolePane implements TabPane {
         this.setItemLabel(item, res.rows.length, res.truncated);
       } else {
         const pg = await this.fetchPage(sess.sessionId, item.sql, offset, size);
+        await arrange?.(sess.sessionId, pg.res);
         if (!this.alive) return;
         const firstOnly = pagingFirstPageOnly(this.driver, item.sql);
         item.last = pg.res;
@@ -1723,6 +1731,7 @@ export class ConsolePane implements TabPane {
       },
       onExport: (fromMenu) => this.exportItem(item(), fromMenu === true),
       onHeaderSort: (col, append) => this.headerSort(item(), col, append),
+      filterBy: (c) => this.filterBy(item(), c),
       onChart: () => void import("./consoleSaved").then((m) => m.openChart(this, item())),
     });
     g.onPage((offset, size) => void this.loadPage(item(), offset, size));
@@ -2426,6 +2435,18 @@ export class ConsolePane implements TabPane {
     if (it?.filter) void this.applyFilter(it, where, order, "bar");
   }
 
+  /** "Filter by this value" of the cell menu: adds the condition to the filter bar's WHERE and runs it. */
+  private filterBy(item: ResultItem, c: number): ReturnType<NonNullable<GridCallbacks["filterBy"]>> {
+    const f = item.filter;
+    const p = f ? parseFilterable(item.sql, this.driver) : null;
+    const cols = item.last?.columns;
+    if (!f || !p || !cols) return null;
+    const name = whereColumns(p, cols.map((x) => x.name))[c];
+    if (!name) return { why: "Not a plain table column" };
+    if (isBinaryType(cols[c].typeName)) return { why: "Binary values can't be filtered from the grid" };
+    return { run: (v) => void this.applyFilter(item, whereWithValue(f.where, this.driver, name, v, cols[c].typeName), f.order, "bar") };
+  }
+
   /** Header click on a filterable result: sorts server-side by rewriting ORDER BY. */
   private headerSort(item: ResultItem, column: string, append: boolean): boolean {
     const f = item.filter;
@@ -2511,7 +2532,7 @@ export class ConsolePane implements TabPane {
     if (this.alive && f.error === null && item.paging && item.paging.pageSize > 0 && item.paging.enabled && getSettings().results.countRows) await this.countRows(item);
   }
 
-  private async rerun(item: ResultItem): Promise<void> {
+  private async rerun(item: ResultItem, arrange?: ArrangeRows): Promise<void> {
     if (item.fed) {
       // "Load more" on a cross-source result: run it again with the larger row limit.
       if (this.running || !item.grid || !item.fedSources) return;
@@ -2533,7 +2554,7 @@ export class ConsolePane implements TabPane {
       return;
     }
     if (item.paging && item.paging.pageSize > 0) {
-      await this.loadPage(item, item.paging.offset, item.paging.pageSize, true);
+      await this.loadPage(item, item.paging.offset, item.paging.pageSize, true, arrange);
       return;
     }
     if (this.running) return;
@@ -2542,6 +2563,7 @@ export class ConsolePane implements TabPane {
       // the session may have been closed after sitting idle (v0.15): reopen it
       const sess = await this.ensureSession();
       const res = await api.execute(sess.sessionId, item.sql, item.maxRows);
+      await arrange?.(sess.sessionId, res);
       item.last = res;
       if (item.grid) this.applyGrid(item.grid, res, item.maxRows);
       const label = item.tab.querySelector(".r-label");
@@ -2568,7 +2590,32 @@ export class ConsolePane implements TabPane {
       toast(errMsg(e), "error");
       return;
     }
-    await this.rerun(item);
+    // the reload keeps the shown rows where they are, and the scroll position and selection with them
+    const before = item.last;
+    const view = item.grid?.viewState();
+    await this.rerun(item, this.keepRows(item, edits));
+    if (this.alive && view && item.grid && item.last !== before) item.grid.restoreView({ ...view, meta: "" });
+  }
+
+  /**
+   * After Submit: without an ORDER BY the server may return an updated row elsewhere (PostgreSQL: last, or on another
+   * page). Puts the reloaded rows back in the order shown before; the ones pushed off the page are read by key.
+   */
+  private keepRows(item: ResultItem, edits: RowEdit[]): ArrangeRows | undefined {
+    const shown = item.grid?.keyedRows();
+    if (!shown || !keepsRowOrder(item.sql, this.driver)) return undefined;
+    const keys = keysAfterEdits(shown, edits);
+    return async (sessionId, res) => {
+      const sql = rowsByKeySql(item.sql, this.driver, shown, missingKeys(keys, res.rows, shown.pkIdx).slice(0, KEEP_ROWS_MAX));
+      if (sql) {
+        try {
+          res.rows = res.rows.concat((await api.execute(sessionId, sql, KEEP_ROWS_MAX, false)).rows);
+        } catch (e) {
+          console.warn("Could not read the rows that left the page", e);
+        }
+      }
+      res.rows = keepRowOrder(keys, res.rows, shown.pkIdx);
+    };
   }
 
   private exportItem(item: ResultItem, fromMenu: boolean): void {
